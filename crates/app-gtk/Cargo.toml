@@ -1,0 +1,15 @@
+[package]
+name = "app-gtk"
+description = "GTK4 front end for multipane-file-manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "mpfm"
+path = "src/main.rs"
+
+[dependencies]
+core-config = { path = "../core-config" }
+gtk = { package = "gtk4", version = "0.9" }

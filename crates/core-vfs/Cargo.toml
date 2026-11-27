@@ -1,0 +1,9 @@
+[package]
+name = "core-vfs"
+description = "UI-independent virtual file system layer for multipane-file-manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
