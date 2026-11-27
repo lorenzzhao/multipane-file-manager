@@ -1,0 +1,631 @@
+//! File operations: copy, move and delete with progress reporting,
+//! cooperative cancellation and a conflict policy.
+//!
+//! All functions are blocking. The GUI runs them on a worker thread and
+//! flips the `cancel` flag from the main thread.
+//!
+//! Safety rules:
+//! * Symlinks are never followed; they are copied as links.
+//! * A directory is never copied or moved into itself.
+//! * `Overwrite` refuses to replace a directory with a file or vice versa.
+//! * A moved source is only deleted when nothing in it was skipped.
+
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const CHUNK: usize = 256 * 1024;
+
+/// What to do when the destination already exists.
+/// Directories that exist on both sides are always merged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Conflict {
+    #[default]
+    Skip,
+    Overwrite,
+    /// Keep both: the new item becomes `name (1).ext`, `name (2).ext`, ...
+    KeepBoth,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct Progress {
+    pub items_done: u64,
+    pub items_total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub current: PathBuf,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Summary {
+    /// Files, directories and links that were created or removed.
+    pub processed: u64,
+    pub skipped: u64,
+    pub bytes: u64,
+}
+
+#[derive(Debug)]
+pub enum OpError {
+    Cancelled,
+    Io { path: PathBuf, source: io::Error },
+    Invalid(String),
+}
+
+impl fmt::Display for OpError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OpError::Cancelled => write!(f, "operation cancelled"),
+            OpError::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            OpError::Invalid(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+impl std::error::Error for OpError {}
+
+fn io_err(path: &Path) -> impl FnOnce(io::Error) -> OpError + '_ {
+    move |source| OpError::Io { path: path.to_path_buf(), source }
+}
+
+struct Ctx<'a> {
+    conflict: Conflict,
+    cancel: &'a AtomicBool,
+    on_progress: &'a mut dyn FnMut(&Progress),
+    progress: Progress,
+    summary: Summary,
+}
+
+impl<'a> Ctx<'a> {
+    fn new(
+        conflict: Conflict,
+        cancel: &'a AtomicBool,
+        on_progress: &'a mut dyn FnMut(&Progress),
+        sources: &[PathBuf],
+    ) -> Self {
+        let (items_total, bytes_total) = sources.iter().map(|s| scan(s)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let progress = Progress { items_total, bytes_total, ..Progress::default() };
+        Ctx { conflict, cancel, on_progress, progress, summary: Summary::default() }
+    }
+
+    fn check(&self) -> Result<(), OpError> {
+        if self.cancel.load(Ordering::Relaxed) {
+            Err(OpError::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn report(&mut self) {
+        (self.on_progress)(&self.progress);
+    }
+
+    fn item_done(&mut self) {
+        self.progress.items_done += 1;
+        self.summary.processed += 1;
+        self.report();
+    }
+}
+
+/// Number of items (files, dirs, links) and total file bytes below `path`.
+fn scan(path: &Path) -> (u64, u64) {
+    let Ok(meta) = fs::symlink_metadata(path) else { return (0, 0) };
+    if meta.is_dir() {
+        let mut total = (1, 0);
+        if let Ok(rd) = fs::read_dir(path) {
+            for entry in rd.flatten() {
+                let (i, b) = scan(&entry.path());
+                total.0 += i;
+                total.1 += b;
+            }
+        }
+        total
+    } else {
+        (1, if meta.is_file() { meta.len() } else { 0 })
+    }
+}
+
+fn exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+}
+
+fn same_file(a: &Path, b: &Path) -> bool {
+    matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+fn file_name(path: &Path) -> Result<&std::ffi::OsStr, OpError> {
+    path.file_name()
+        .ok_or_else(|| OpError::Invalid(format!("{} has no file name", path.display())))
+}
+
+fn check_dest_dir(dest_dir: &Path) -> Result<(), OpError> {
+    if is_real_dir(dest_dir) || fs::metadata(dest_dir).map(|m| m.is_dir()).unwrap_or(false) {
+        Ok(())
+    } else {
+        Err(OpError::Invalid(format!("{} is not a directory", dest_dir.display())))
+    }
+}
+
+fn check_not_into_itself(src: &Path, dest_dir: &Path) -> Result<(), OpError> {
+    if is_real_dir(src) {
+        if let (Ok(s), Ok(d)) = (fs::canonicalize(src), fs::canonicalize(dest_dir)) {
+            if d.starts_with(&s) {
+                return Err(OpError::Invalid(format!(
+                    "cannot copy or move {} into itself",
+                    src.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `name (1).ext`, `name (2).ext`, ... — the first one that does not exist.
+fn unique_name(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
+    (1u32..)
+        .map(|n| match &ext {
+            Some(ext) => parent.join(format!("{stem} ({n}).{ext}")),
+            None => parent.join(format!("{stem} ({n})")),
+        })
+        .find(|candidate| !exists(candidate))
+        .expect("u32 range exhausted")
+}
+
+fn remove_path(path: &Path) -> Result<(), OpError> {
+    let meta = fs::symlink_metadata(path).map_err(io_err(path))?;
+    if meta.is_dir() {
+        fs::remove_dir_all(path).map_err(io_err(path))
+    } else {
+        fs::remove_file(path).map_err(io_err(path))
+    }
+}
+
+fn copy_entry(ctx: &mut Ctx, src: &Path, dst: &Path) -> Result<(), OpError> {
+    ctx.check()?;
+    ctx.progress.current = src.to_path_buf();
+    let meta = fs::symlink_metadata(src).map_err(io_err(src))?;
+    let mut dst = dst.to_path_buf();
+
+    if exists(&dst) && !(meta.is_dir() && is_real_dir(&dst)) {
+        // Copying an item onto itself is only meaningful as "keep both".
+        if same_file(src, &dst) && ctx.conflict != Conflict::KeepBoth {
+            return Err(OpError::Invalid(format!(
+                "source and destination are the same: {}",
+                src.display()
+            )));
+        }
+        match ctx.conflict {
+            Conflict::Skip => {
+                let (items, bytes) = scan(src);
+                ctx.summary.skipped += items;
+                ctx.progress.items_done += items;
+                ctx.progress.bytes_done += bytes;
+                ctx.report();
+                return Ok(());
+            }
+            Conflict::Overwrite => {
+                if meta.is_dir() || is_real_dir(&dst) {
+                    return Err(OpError::Invalid(format!(
+                        "refusing to overwrite {} with an item of a different type",
+                        dst.display()
+                    )));
+                }
+                fs::remove_file(&dst).map_err(io_err(&dst))?;
+            }
+            Conflict::KeepBoth => dst = unique_name(&dst),
+        }
+    }
+
+    if meta.file_type().is_symlink() {
+        copy_symlink(src, &dst)?;
+        ctx.item_done();
+    } else if meta.is_dir() {
+        if !is_real_dir(&dst) {
+            fs::create_dir(&dst).map_err(io_err(&dst))?;
+        }
+        for entry in fs::read_dir(src).map_err(io_err(src))? {
+            let entry = entry.map_err(io_err(src))?;
+            copy_entry(ctx, &entry.path(), &dst.join(entry.file_name()))?;
+        }
+        let _ = fs::set_permissions(&dst, meta.permissions());
+        ctx.item_done();
+    } else if meta.is_file() {
+        copy_file(ctx, src, &dst, &meta)?;
+        ctx.item_done();
+    } else {
+        // Sockets, devices, fifos: not copied.
+        ctx.summary.skipped += 1;
+        ctx.progress.items_done += 1;
+        ctx.report();
+    }
+    Ok(())
+}
+
+fn copy_file(ctx: &mut Ctx, src: &Path, dst: &Path, meta: &fs::Metadata) -> Result<(), OpError> {
+    let mut input = File::open(src).map_err(io_err(src))?;
+    let mut output = File::create(dst).map_err(io_err(dst))?;
+    let mut buf = vec![0u8; CHUNK];
+    loop {
+        if let Err(e) = ctx.check() {
+            drop(output);
+            let _ = fs::remove_file(dst);
+            return Err(e);
+        }
+        let n = input.read(&mut buf).map_err(io_err(src))?;
+        if n == 0 {
+            break;
+        }
+        output.write_all(&buf[..n]).map_err(io_err(dst))?;
+        ctx.progress.bytes_done += n as u64;
+        ctx.summary.bytes += n as u64;
+        ctx.report();
+    }
+    drop(output);
+    let _ = fs::set_permissions(dst, meta.permissions());
+    Ok(())
+}
+
+#[cfg(unix)]
+fn copy_symlink(src: &Path, dst: &Path) -> Result<(), OpError> {
+    let target = fs::read_link(src).map_err(io_err(src))?;
+    std::os::unix::fs::symlink(target, dst).map_err(io_err(dst))
+}
+
+#[cfg(not(unix))]
+fn copy_symlink(src: &Path, _dst: &Path) -> Result<(), OpError> {
+    Err(OpError::Invalid(format!("copying symlinks is not supported here: {}", src.display())))
+}
+
+/// Copies `sources` into `dest_dir`.
+pub fn copy(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    conflict: Conflict,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> Result<Summary, OpError> {
+    check_dest_dir(dest_dir)?;
+    let mut ctx = Ctx::new(conflict, cancel, on_progress, sources);
+    for src in sources {
+        check_not_into_itself(src, dest_dir)?;
+        let dst = dest_dir.join(file_name(src)?);
+        copy_entry(&mut ctx, src, &dst)?;
+    }
+    Ok(ctx.summary)
+}
+
+/// Moves `sources` into `dest_dir`: rename when possible, otherwise
+/// copy and then delete the source (only if nothing was skipped).
+pub fn move_items(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    conflict: Conflict,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> Result<Summary, OpError> {
+    check_dest_dir(dest_dir)?;
+    let mut ctx = Ctx::new(conflict, cancel, on_progress, sources);
+    for src in sources {
+        ctx.check()?;
+        check_not_into_itself(src, dest_dir)?;
+        let dst = dest_dir.join(file_name(src)?);
+        let (items, bytes) = scan(src);
+
+        if exists(&dst) && same_file(src, &dst) {
+            // Moving an item into the folder it is already in.
+            ctx.summary.skipped += items;
+            ctx.progress.items_done += items;
+            ctx.progress.bytes_done += bytes;
+            ctx.report();
+            continue;
+        }
+
+        if !exists(&dst) {
+            match fs::rename(src, &dst) {
+                Ok(()) => {
+                    ctx.progress.items_done += items;
+                    ctx.progress.bytes_done += bytes;
+                    ctx.summary.processed += items;
+                    ctx.report();
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {}
+                Err(e) => return Err(OpError::Io { path: src.clone(), source: e }),
+            }
+        }
+
+        let skipped_before = ctx.summary.skipped;
+        copy_entry(&mut ctx, src, &dst)?;
+        if ctx.summary.skipped == skipped_before {
+            remove_path(src)?;
+        }
+    }
+    Ok(ctx.summary)
+}
+
+/// Permanently deletes `paths` (directories recursively, links not followed).
+pub fn delete(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> Result<Summary, OpError> {
+    let mut ctx = Ctx::new(Conflict::Skip, cancel, on_progress, paths);
+    for path in paths {
+        delete_tree(&mut ctx, path)?;
+    }
+    Ok(ctx.summary)
+}
+
+fn delete_tree(ctx: &mut Ctx, path: &Path) -> Result<(), OpError> {
+    ctx.check()?;
+    ctx.progress.current = path.to_path_buf();
+    let meta = fs::symlink_metadata(path).map_err(io_err(path))?;
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).map_err(io_err(path))? {
+            let entry = entry.map_err(io_err(path))?;
+            delete_tree(ctx, &entry.path())?;
+        }
+        fs::remove_dir(path).map_err(io_err(path))?;
+    } else {
+        fs::remove_file(path).map_err(io_err(path))?;
+        ctx.progress.bytes_done += if meta.is_file() { meta.len() } else { 0 };
+    }
+    ctx.item_done();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mpfm-ops-{}-{}", tag, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn no_cancel() -> AtomicBool {
+        AtomicBool::new(false)
+    }
+
+    fn read(p: impl AsRef<Path>) -> String {
+        fs::read_to_string(p).unwrap()
+    }
+
+    #[test]
+    fn copies_file_and_reports_progress() {
+        let root = scratch("copy-file");
+        fs::write(root.join("a.txt"), "hello").unwrap();
+        fs::create_dir(root.join("dest")).unwrap();
+        let mut last = Progress::default();
+        let summary = copy(
+            &[root.join("a.txt")],
+            &root.join("dest"),
+            Conflict::Skip,
+            &no_cancel(),
+            &mut |p| last = p.clone(),
+        )
+        .unwrap();
+        assert_eq!(read(root.join("dest/a.txt")), "hello");
+        assert_eq!(summary, Summary { processed: 1, skipped: 0, bytes: 5 });
+        assert_eq!((last.items_done, last.items_total), (1, 1));
+        assert_eq!((last.bytes_done, last.bytes_total), (5, 5));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copies_directory_tree() {
+        let root = scratch("copy-tree");
+        fs::create_dir_all(root.join("src/sub")).unwrap();
+        fs::write(root.join("src/one"), "1").unwrap();
+        fs::write(root.join("src/sub/two"), "22").unwrap();
+        fs::create_dir(root.join("dest")).unwrap();
+        let s = copy(&[root.join("src")], &root.join("dest"), Conflict::Skip, &no_cancel(), &mut |_| {})
+            .unwrap();
+        assert_eq!(read(root.join("dest/src/one")), "1");
+        assert_eq!(read(root.join("dest/src/sub/two")), "22");
+        assert_eq!(s.processed, 4); // src, sub, one, two
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conflict_skip_keeps_existing() {
+        let root = scratch("skip");
+        fs::write(root.join("a"), "new").unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        fs::write(root.join("d/a"), "old").unwrap();
+        let s = copy(&[root.join("a")], &root.join("d"), Conflict::Skip, &no_cancel(), &mut |_| {}).unwrap();
+        assert_eq!(read(root.join("d/a")), "old");
+        assert_eq!((s.processed, s.skipped), (0, 1));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conflict_overwrite_replaces() {
+        let root = scratch("overwrite");
+        fs::write(root.join("a"), "new").unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        fs::write(root.join("d/a"), "old").unwrap();
+        copy(&[root.join("a")], &root.join("d"), Conflict::Overwrite, &no_cancel(), &mut |_| {}).unwrap();
+        assert_eq!(read(root.join("d/a")), "new");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overwrite_refuses_type_mismatch() {
+        let root = scratch("mismatch");
+        fs::write(root.join("x"), "file").unwrap();
+        fs::create_dir_all(root.join("d/x")).unwrap();
+        fs::write(root.join("d/x/keep"), "keep").unwrap();
+        let r = copy(&[root.join("x")], &root.join("d"), Conflict::Overwrite, &no_cancel(), &mut |_| {});
+        assert!(matches!(r, Err(OpError::Invalid(_))));
+        assert_eq!(read(root.join("d/x/keep")), "keep");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conflict_keep_both_numbers_the_copy() {
+        let root = scratch("keepboth");
+        fs::write(root.join("a.txt"), "new").unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        fs::write(root.join("d/a.txt"), "old").unwrap();
+        fs::write(root.join("d/a (1).txt"), "older").unwrap();
+        copy(&[root.join("a.txt")], &root.join("d"), Conflict::KeepBoth, &no_cancel(), &mut |_| {}).unwrap();
+        assert_eq!(read(root.join("d/a.txt")), "old");
+        assert_eq!(read(root.join("d/a (1).txt")), "older");
+        assert_eq!(read(root.join("d/a (2).txt")), "new");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn existing_directories_are_merged() {
+        let root = scratch("merge");
+        fs::create_dir_all(root.join("src/d")).unwrap();
+        fs::write(root.join("src/d/new"), "n").unwrap();
+        fs::create_dir_all(root.join("dest/d")).unwrap();
+        fs::write(root.join("dest/d/old"), "o").unwrap();
+        copy(&[root.join("src/d")], &root.join("dest"), Conflict::Skip, &no_cancel(), &mut |_| {}).unwrap();
+        assert_eq!(read(root.join("dest/d/new")), "n");
+        assert_eq!(read(root.join("dest/d/old")), "o");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn directory_into_itself_is_rejected() {
+        let root = scratch("self");
+        fs::create_dir_all(root.join("d/inner")).unwrap();
+        let r = copy(&[root.join("d")], &root.join("d/inner"), Conflict::Skip, &no_cancel(), &mut |_| {});
+        assert!(matches!(r, Err(OpError::Invalid(_))));
+        let r = move_items(&[root.join("d")], &root.join("d/inner"), Conflict::Skip, &no_cancel(), &mut |_| {});
+        assert!(matches!(r, Err(OpError::Invalid(_))));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overwrite_onto_itself_never_destroys_the_file() {
+        let root = scratch("same");
+        fs::write(root.join("a"), "data").unwrap();
+        let r = copy(&[root.join("a")], &root, Conflict::Overwrite, &no_cancel(), &mut |_| {});
+        assert!(matches!(r, Err(OpError::Invalid(_))));
+        assert_eq!(read(root.join("a")), "data");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_copied_as_links_not_followed() {
+        let root = scratch("symlink");
+        fs::create_dir(root.join("dest")).unwrap();
+        fs::write(root.join("target"), "t").unwrap();
+        std::os::unix::fs::symlink("target", root.join("link")).unwrap();
+        copy(&[root.join("link")], &root.join("dest"), Conflict::Skip, &no_cancel(), &mut |_| {}).unwrap();
+        let meta = fs::symlink_metadata(root.join("dest/link")).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(fs::read_link(root.join("dest/link")).unwrap(), PathBuf::from("target"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_renames_and_removes_source() {
+        let root = scratch("move");
+        fs::create_dir_all(root.join("src/sub")).unwrap();
+        fs::write(root.join("src/sub/f"), "x").unwrap();
+        fs::create_dir(root.join("dest")).unwrap();
+        let s = move_items(&[root.join("src")], &root.join("dest"), Conflict::Skip, &no_cancel(), &mut |_| {})
+            .unwrap();
+        assert!(!exists(&root.join("src")));
+        assert_eq!(read(root.join("dest/src/sub/f")), "x");
+        assert_eq!(s.processed, 3);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_with_skipped_conflict_keeps_source() {
+        let root = scratch("move-skip");
+        fs::write(root.join("a"), "new").unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        fs::write(root.join("d/a"), "old").unwrap();
+        move_items(&[root.join("a")], &root.join("d"), Conflict::Skip, &no_cancel(), &mut |_| {}).unwrap();
+        assert_eq!(read(root.join("a")), "new");
+        assert_eq!(read(root.join("d/a")), "old");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_with_overwrite_replaces_and_removes_source() {
+        let root = scratch("move-over");
+        fs::write(root.join("a"), "new").unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        fs::write(root.join("d/a"), "old").unwrap();
+        move_items(&[root.join("a")], &root.join("d"), Conflict::Overwrite, &no_cancel(), &mut |_| {})
+            .unwrap();
+        assert!(!exists(&root.join("a")));
+        assert_eq!(read(root.join("d/a")), "new");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_into_own_folder_is_a_noop() {
+        let root = scratch("move-same");
+        fs::write(root.join("a"), "data").unwrap();
+        let s = move_items(&[root.join("a")], &root, Conflict::KeepBoth, &no_cancel(), &mut |_| {}).unwrap();
+        assert_eq!(read(root.join("a")), "data");
+        assert_eq!((s.processed, s.skipped), (0, 1));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delete_removes_trees_without_following_links() {
+        let root = scratch("delete");
+        fs::create_dir_all(root.join("outside")).unwrap();
+        fs::write(root.join("outside/precious"), "keep").unwrap();
+        fs::create_dir_all(root.join("victim/sub")).unwrap();
+        fs::write(root.join("victim/sub/f"), "x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(root.join("outside"), root.join("victim/link")).unwrap();
+        let mut last = Progress::default();
+        delete(&[root.join("victim")], &no_cancel(), &mut |p| last = p.clone()).unwrap();
+        assert!(!exists(&root.join("victim")));
+        assert_eq!(read(root.join("outside/precious")), "keep");
+        assert_eq!(last.items_done, last.items_total);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_stops_before_anything_is_created() {
+        let root = scratch("cancel");
+        fs::write(root.join("a"), "x").unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        let cancel = AtomicBool::new(true);
+        let r = copy(&[root.join("a")], &root.join("d"), Conflict::Skip, &cancel, &mut |_| {});
+        assert!(matches!(r, Err(OpError::Cancelled)));
+        assert!(!exists(&root.join("d/a")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cancel_mid_copy_removes_partial_file() {
+        let root = scratch("cancel-mid");
+        fs::write(root.join("big"), vec![7u8; CHUNK * 4]).unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        let cancel = AtomicBool::new(false);
+        let r = copy(&[root.join("big")], &root.join("d"), Conflict::Skip, &cancel, &mut |p| {
+            if p.bytes_done >= CHUNK as u64 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(matches!(r, Err(OpError::Cancelled)));
+        assert!(!exists(&root.join("d/big")));
+        assert!(exists(&root.join("big")));
+        let _ = fs::remove_dir_all(&root);
+    }
+}
