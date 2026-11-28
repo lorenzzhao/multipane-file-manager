@@ -11,7 +11,7 @@ A lightweight, keyboard-driven two-pane file manager written in Rust with GTK4.
 - Quick filter (Ctrl+F) and type-ahead (just type a name)
 - Bookmarks, recent folders, mounted devices
 - SFTP / SMB / FTP via GVfs (see Requirements)
-- Zip and tar archives: Enter browses them (read-only copy), extract, create zip
+- Zip, 7z and tar archives: Enter browses them (read-only copy), extract; create a zip or add files to an existing zip
 - Find files by name pattern, content and size
 - Multi-rename with template, counter, find/replace, case
 - Compare folders and one-way sync (never deletes)
@@ -65,6 +65,7 @@ mount dialog; never put one in the address.
 | Ctrl+G | SHA-256 of selection, or verify a `.sha256` / `SHA256SUMS` file |
 | Ctrl+Shift+P | create zip from selection (into the other pane) |
 | Ctrl+Shift+E | extract selected archives (into the other pane) |
+| Ctrl+Shift+A | add the selection to the .zip selected in the other pane |
 | Ctrl+T / Ctrl+W | new tab / close tab |
 | Ctrl+PageDown / Ctrl+PageUp | next / previous tab |
 | Ctrl+D / Ctrl+B | bookmark current folder / bookmarks and recent |
@@ -85,7 +86,7 @@ parent_dir = "<Alt>Up"
 # action names: toggle_hidden, parent_dir, switch_pane, copy, move, make_dir,
 # delete, delete_permanent, rename, new_tab, close_tab, next_tab, prev_tab,
 # filter, view, find, multi_rename, compare, checksum, bookmark_add, bookmarks,
-# mounts, connect, open_with, user_actions, pack, extract
+# mounts, connect, open_with, user_actions, pack, extract, add_to_archive
 
 [[actions]]
 name = "Edit in gedit"
@@ -99,7 +100,8 @@ Bookmarks and recent folders are stored in `bookmarks.toml` next to it.
 
 - Archives opened with Enter are extracted to a cache folder and shown
   read-only; changes are not written back. There is no size limit on
-  extraction.
+  extraction. Password-protected 7z and rar are not supported; only .zip
+  can be modified (via Ctrl+Shift+A, which rewrites through a temporary copy).
 - Content search folds case for ASCII only and skips binary files and files
   over 32 MiB.
 - Sync copies newer and missing files; it never deletes.

@@ -11,3 +11,7 @@ core-ops = { path = "../core-ops" }
 zip = { version = "2", default-features = false, features = ["deflate"] }
 tar = "0.4"
 flate2 = "1"
+sevenz-rust = { version = "0.6", default-features = false }
+
+[dev-dependencies]
+sevenz-rust = "0.6"

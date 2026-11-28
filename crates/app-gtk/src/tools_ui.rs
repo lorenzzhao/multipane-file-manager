@@ -636,7 +636,7 @@ fn verify_sums(ctx: &ActionCtx, sums: PathBuf) {
 /// "name.tar.gz" -> "name"
 fn archive_stem(name: &str) -> String {
     let lower = name.to_lowercase();
-    for suffix in [".tar.gz", ".tgz", ".tar", ".zip", ".jar"] {
+    for suffix in [".tar.gz", ".tgz", ".tar", ".zip", ".jar", ".7z"] {
         if lower.ends_with(suffix) {
             return name[..name.len() - suffix.len()].to_owned();
         }
@@ -674,6 +674,43 @@ pub fn pack(ctx: &ActionCtx) {
         let job: Job = Box::new(move |cancel, report| archive::create_zip(&sources, &out, cancel, report));
         let done_window = window.clone();
         ops_ui::run_job(&window, "Creating archive", job, move |result| ops_ui::report_failure(&done_window, &result));
+    });
+}
+
+/// Ctrl+Shift+A: add the selection to the .zip selected in the other pane.
+pub fn add_to_archive(ctx: &ActionCtx) {
+    let sources = ctx.src().selected_paths();
+    if sources.is_empty() {
+        return;
+    }
+    let targets: Vec<PathBuf> =
+        ctx.dst().selected_paths().into_iter().filter(|p| p.is_file() && archive::is_archive(p)).collect();
+    let [target] = targets.as_slice() else {
+        return ops_ui::show_info(
+            &ctx.window,
+            "Select one archive in the other pane",
+            "The items selected in this pane are added to the .zip archive selected in the other pane.",
+        );
+    };
+    let is_zip = target
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .is_some_and(|e| e == "zip" || e == "jar");
+    if !is_zip {
+        return ops_ui::show_info(
+            &ctx.window,
+            "Only .zip archives can be modified",
+            "Tar and 7z archives can be browsed and extracted, but not changed.",
+        );
+    }
+    let target = target.clone();
+    let detail = format!("{} item(s) will be added to {}.", sources.len(), file_name_of(&target));
+    let window = ctx.window.clone();
+    ops_ui::confirm(&ctx.window, "Add to archive?", &detail, "Add", move || {
+        let job_target = target.clone();
+        let job: Job = Box::new(move |cancel, report| archive::add_to_zip(&job_target, &sources, cancel, report));
+        let done_window = window.clone();
+        ops_ui::run_job(&window, "Adding to archive", job, move |result| ops_ui::report_failure(&done_window, &result));
     });
 }
 
@@ -793,6 +830,7 @@ mod tests {
         assert_eq!(archive_stem("photos.tar.gz"), "photos");
         assert_eq!(archive_stem("Photos.TGZ"), "Photos");
         assert_eq!(archive_stem("a.b.zip"), "a.b");
+        assert_eq!(archive_stem("Backup.7Z"), "Backup");
         assert_eq!(archive_stem("plain"), "plain");
     }
 

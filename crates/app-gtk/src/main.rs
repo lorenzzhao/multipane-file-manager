@@ -49,12 +49,13 @@ enum Action {
     UserActions,
     Pack,
     Extract,
+    AddToArchive,
     /// Index into `Config::actions`.
     User(usize),
 }
 
 /// Action -> name used in the `[keybindings]` config table.
-const ACTIONS: [(Action, &str); 27] = [
+const ACTIONS: [(Action, &str); 28] = [
     (Action::ToggleHidden, "toggle_hidden"),
     (Action::ParentDir, "parent_dir"),
     (Action::SwitchPane, "switch_pane"),
@@ -82,6 +83,7 @@ const ACTIONS: [(Action, &str); 27] = [
     (Action::UserActions, "user_actions"),
     (Action::Pack, "pack"),
     (Action::Extract, "extract"),
+    (Action::AddToArchive, "add_to_archive"),
 ];
 
 fn accelerator(binding: &str) -> Option<(gdk::Key, gdk::ModifierType)> {
@@ -132,6 +134,7 @@ fn perform(action: Action, ctx: &ActionCtx) {
         Action::UserActions => tools_ui::user_actions_menu(ctx),
         Action::Pack => tools_ui::pack(ctx),
         Action::Extract => tools_ui::extract(ctx),
+        Action::AddToArchive => tools_ui::add_to_archive(ctx),
         Action::User(index) => {
             if let Some(user_action) = ctx.state.config.actions.get(index) {
                 tools_ui::run_user_action(ctx, user_action);

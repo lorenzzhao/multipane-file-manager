@@ -67,6 +67,7 @@ impl Default for Config {
             ("user_actions", "F9"),
             ("pack", "<Control><Shift>p"),
             ("extract", "<Control><Shift>e"),
+            ("add_to_archive", "<Control><Shift>a"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))

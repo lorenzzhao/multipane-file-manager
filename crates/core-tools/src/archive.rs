@@ -1,4 +1,5 @@
-//! Extract `.zip`, `.jar`, `.tar`, `.tar.gz` / `.tgz` and create `.zip`.
+//! Extract `.zip`, `.jar`, `.7z`, `.tar`, `.tar.gz` / `.tgz`; create `.zip`
+//! and add files to an existing `.zip`. Password-protected 7z is not supported.
 //!
 //! Safety: entries that would land outside the destination are skipped
 //! (zip: `enclosed_name`, tar: `unpack_in`), and symlinks and hard links
@@ -16,6 +17,7 @@ const CHUNK: usize = 256 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Zip,
+    SevenZ,
     Tar,
     TarGz,
 }
@@ -24,6 +26,8 @@ fn kind_of(path: &Path) -> Option<Kind> {
     let name = path.file_name()?.to_string_lossy().to_lowercase();
     if name.ends_with(".zip") || name.ends_with(".jar") {
         Some(Kind::Zip)
+    } else if name.ends_with(".7z") {
+        Some(Kind::SevenZ)
     } else if name.ends_with(".tar.gz") || name.ends_with(".tgz") {
         Some(Kind::TarGz)
     } else if name.ends_with(".tar") {
@@ -62,6 +66,7 @@ pub fn extract(
 ) -> Result<Summary, OpError> {
     match kind_of(archive) {
         Some(Kind::Zip) => extract_zip(archive, dest, cancel, on_progress),
+        Some(Kind::SevenZ) => extract_7z(archive, dest, cancel, on_progress),
         Some(kind) => extract_tar(archive, dest, kind == Kind::TarGz, cancel, on_progress),
         None => Err(OpError::Invalid(format!("{} is not a supported archive", archive.display()))),
     }
@@ -108,6 +113,77 @@ fn extract_zip(
         progress.current = out;
         on_progress(&progress);
     }
+    Ok(summary)
+}
+
+/// A relative path made only of normal components (no `..`, no root).
+fn safe_relative(name: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let path = Path::new(name);
+    let ok = path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+    (ok && path.components().any(|c| matches!(c, Component::Normal(_)))).then(|| path.to_path_buf())
+}
+
+fn extract_7z(
+    archive: &Path,
+    dest: &Path,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> Result<Summary, OpError> {
+    let mut reader = sevenz_rust::SevenZReader::open(archive, sevenz_rust::Password::empty())
+        .map_err(|e| bad_archive(archive, e))?;
+    let mut summary = Summary::default();
+    let mut progress = Progress::default();
+    let mut failure: Option<OpError> = None;
+    let mut cancelled = false;
+
+    let result = reader.for_each_entries(|entry, data| {
+        if cancel.load(Ordering::Relaxed) {
+            cancelled = true;
+            return Ok(false);
+        }
+        // Unix mode lives in the high 16 bits when bit 0x8000 is set.
+        let is_symlink = entry.has_windows_attributes
+            && entry.windows_attributes & 0x8000 != 0
+            && (entry.windows_attributes >> 16) & 0o170000 == 0o120000;
+        let rel = safe_relative(&entry.name).filter(|_| !is_symlink);
+        let Some(rel) = rel else {
+            // Solid archives: the data must still be read to reach the next entry.
+            io::copy(data, &mut io::sink()).map_err(sevenz_rust::Error::io)?;
+            summary.skipped += 1;
+            return Ok(true);
+        };
+        let out = dest.join(rel);
+        let step = (|| -> Result<(), OpError> {
+            if entry.is_directory() {
+                fs::create_dir_all(&out).map_err(io_err(&out))?;
+            } else {
+                if let Some(parent) = out.parent() {
+                    fs::create_dir_all(parent).map_err(io_err(parent))?;
+                }
+                let mut file = File::create(&out).map_err(io_err(&out))?;
+                summary.bytes += io::copy(data, &mut file).map_err(io_err(&out))?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = step {
+            failure = Some(e);
+            return Ok(false);
+        }
+        summary.processed += 1;
+        progress.items_done += 1;
+        progress.current = out;
+        on_progress(&progress);
+        Ok(true)
+    });
+
+    if cancelled {
+        return Err(OpError::Cancelled);
+    }
+    if let Some(e) = failure {
+        return Err(e);
+    }
+    result.map_err(|e| bad_archive(archive, e))?;
     Ok(summary)
 }
 
@@ -166,7 +242,9 @@ pub fn create_zip(
     partial.push(".partial");
     let partial = PathBuf::from(partial);
 
-    let result = write_zip(sources, out, &partial, cancel, on_progress);
+    let result = File::create(&partial)
+        .map_err(io_err(&partial))
+        .and_then(|file| write_zip(zip::ZipWriter::new(file), sources, out, &partial, cancel, on_progress));
     match result {
         Ok(summary) => {
             fs::rename(&partial, out).map_err(io_err(out))?;
@@ -176,6 +254,80 @@ pub fn create_zip(
             let _ = fs::remove_file(&partial);
             Err(e)
         }
+    }
+}
+
+/// Adds `sources` to the existing zip `archive`. The archive is rewritten via
+/// a copy (`<archive>.partial`) and only replaced when everything worked.
+/// Refuses to add an entry whose name already exists in the archive.
+pub fn add_to_zip(
+    archive: &Path,
+    sources: &[PathBuf],
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> Result<Summary, OpError> {
+    if kind_of(archive) != Some(Kind::Zip) {
+        return Err(OpError::Invalid(format!("only .zip archives can be modified: {}", archive.display())));
+    }
+    let mut new_names = Vec::new();
+    for source in sources {
+        let name = source
+            .file_name()
+            .ok_or_else(|| OpError::Invalid(format!("{} has no file name", source.display())))?
+            .to_string_lossy()
+            .into_owned();
+        collect_names(source, &name, &mut new_names);
+    }
+    let existing: std::collections::HashSet<String> = {
+        let file = File::open(archive).map_err(io_err(archive))?;
+        let zip = zip::ZipArchive::new(file).map_err(|e| bad_archive(archive, e))?;
+        zip.file_names().map(str::to_owned).collect()
+    };
+    if let Some(dup) = new_names.iter().find(|n| existing.contains(*n)) {
+        return Err(OpError::Invalid(format!("{dup} already exists in {}", archive.display())));
+    }
+
+    let mut partial = archive.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    fs::copy(archive, &partial).map_err(io_err(&partial))?;
+    let result = append_zip(&partial, sources, archive, cancel, on_progress);
+    match result {
+        Ok(summary) => {
+            fs::rename(&partial, archive).map_err(io_err(archive))?;
+            Ok(summary)
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&partial);
+            Err(e)
+        }
+    }
+}
+
+fn append_zip(
+    partial: &Path,
+    sources: &[PathBuf],
+    archive: &Path,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> Result<Summary, OpError> {
+    let file = fs::OpenOptions::new().read(true).write(true).open(partial).map_err(io_err(partial))?;
+    let writer = zip::ZipWriter::new_append(file).map_err(|e| bad_archive(archive, e))?;
+    write_zip(writer, sources, archive, partial, cancel, on_progress)
+}
+
+/// The zip entry names `add_entry` will create for `path`.
+fn collect_names(path: &Path, name: &str, out: &mut Vec<String>) {
+    let Ok(meta) = fs::symlink_metadata(path) else { return };
+    if meta.is_dir() {
+        out.push(format!("{name}/"));
+        if let Ok(entries) = fs::read_dir(path) {
+            for entry in entries.flatten() {
+                collect_names(&entry.path(), &format!("{name}/{}", entry.file_name().to_string_lossy()), out);
+            }
+        }
+    } else if meta.is_file() {
+        out.push(name.to_owned());
     }
 }
 
@@ -190,19 +342,19 @@ struct ZipJob<'a> {
 }
 
 fn write_zip(
+    writer: zip::ZipWriter<File>,
     sources: &[PathBuf],
     out: &Path,
     partial: &Path,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(&Progress),
 ) -> Result<Summary, OpError> {
-    let file = File::create(partial).map_err(io_err(partial))?;
     let (items_total, bytes_total) = sources
         .iter()
         .map(|s| core_ops::scan_tree(s))
         .fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     let mut job = ZipJob {
-        writer: zip::ZipWriter::new(file),
+        writer,
         out,
         partial,
         cancel,
@@ -287,7 +439,7 @@ mod tests {
 
     #[test]
     fn detects_archive_names() {
-        for yes in ["a.zip", "A.ZIP", "x.tar.gz", "x.tgz", "x.tar", "app.jar"] {
+        for yes in ["a.zip", "A.ZIP", "x.tar.gz", "x.tgz", "x.tar", "app.jar", "p.7z"] {
             assert!(is_archive(Path::new(yes)), "{yes}");
         }
         for no in ["a.txt", "zip", "a.gz"] {
@@ -352,6 +504,119 @@ mod tests {
         assert_eq!(s.skipped, 1);
         assert!(!root.join("escaped.txt").exists());
         assert_eq!(fs::read_to_string(dest.join("ok.txt")).unwrap(), "good");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn make_7z(src_dir: &Path, out: &Path) {
+        sevenz_rust::compress_to_path(src_dir, out).unwrap();
+    }
+
+    #[test]
+    fn sevenz_round_trip_including_solid_archives() {
+        let root = scratch("7z-rt");
+        fs::create_dir_all(root.join("data/sub")).unwrap();
+        fs::write(root.join("data/a.txt"), "alpha").unwrap();
+        fs::write(root.join("data/sub/b.txt"), "bravo bravo").unwrap();
+        fs::write(root.join("data/empty"), "").unwrap();
+        make_7z(&root.join("data"), &root.join("pack.7z"));
+        assert!(is_archive(&root.join("pack.7z")));
+
+        let dest = root.join("out");
+        fs::create_dir(&dest).unwrap();
+        let s = extract(&root.join("pack.7z"), &dest, &no_cancel(), &mut |_| {}).unwrap();
+        assert_eq!(fs::read_to_string(dest.join("a.txt")).unwrap(), "alpha");
+        assert_eq!(fs::read_to_string(dest.join("sub/b.txt")).unwrap(), "bravo bravo");
+        assert!(dest.join("empty").exists());
+        assert_eq!(s.bytes, 16);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sevenz_path_traversal_is_skipped_and_following_entries_survive() {
+        let root = scratch("7z-slip");
+        let archive = root.join("evil.7z");
+        {
+            let mut w = sevenz_rust::SevenZWriter::create(&archive).unwrap();
+            let (mut entries, mut readers) = (Vec::new(), Vec::new());
+            for (i, (name, body)) in [("../escaped.txt", "bad"), ("ok.txt", "good")].into_iter().enumerate() {
+                let src = root.join(format!("tmp_entry{i}"));
+                fs::write(&src, body).unwrap();
+                entries.push(sevenz_rust::SevenZArchiveEntry::from_path(&src, name.to_owned()));
+                readers.push(sevenz_rust::SourceReader::new(File::open(&src).unwrap()));
+            }
+            // One call = one solid block: skipped data must still be consumed.
+            w.push_archive_entries(entries, sevenz_rust::SeqReader::new(readers)).unwrap();
+            w.finish().unwrap();
+        }
+        let dest = root.join("dest");
+        fs::create_dir(&dest).unwrap();
+        let s = extract(&archive, &dest, &no_cancel(), &mut |_| {}).unwrap();
+        assert_eq!(s.skipped, 1);
+        assert!(!root.join("escaped.txt").exists());
+        assert_eq!(fs::read_to_string(dest.join("ok.txt")).unwrap(), "good");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sevenz_corrupt_file_errors_and_cancel_works() {
+        let root = scratch("7z-bad");
+        fs::write(root.join("broken.7z"), "not a 7z archive at all").unwrap();
+        assert!(extract(&root.join("broken.7z"), &root, &no_cancel(), &mut |_| {}).is_err());
+        fs::create_dir_all(root.join("d")).unwrap();
+        fs::write(root.join("d/a"), "x").unwrap();
+        make_7z(&root.join("d"), &root.join("ok.7z"));
+        let r = extract(&root.join("ok.7z"), &root, &AtomicBool::new(true), &mut |_| {});
+        assert!(matches!(r, Err(OpError::Cancelled)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_to_zip_appends_and_keeps_old_entries() {
+        let root = scratch("zip-add");
+        fs::write(root.join("old.txt"), "old").unwrap();
+        fs::write(root.join("new.txt"), "new").unwrap();
+        fs::create_dir_all(root.join("dir/inner")).unwrap();
+        fs::write(root.join("dir/inner/f.txt"), "deep").unwrap();
+        let zip = root.join("a.zip");
+        create_zip(&[root.join("old.txt")], &zip, &no_cancel(), &mut |_| {}).unwrap();
+
+        let s = add_to_zip(&zip, &[root.join("new.txt"), root.join("dir")], &no_cancel(), &mut |_| {}).unwrap();
+        assert_eq!(s.bytes, 3 + 4);
+        assert!(!root.join("a.zip.partial").exists());
+
+        let dest = root.join("out");
+        fs::create_dir(&dest).unwrap();
+        extract(&zip, &dest, &no_cancel(), &mut |_| {}).unwrap();
+        assert_eq!(fs::read_to_string(dest.join("old.txt")).unwrap(), "old");
+        assert_eq!(fs::read_to_string(dest.join("new.txt")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(dest.join("dir/inner/f.txt")).unwrap(), "deep");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn add_to_zip_refuses_duplicates_and_other_formats_and_leaves_archive_intact() {
+        let root = scratch("zip-add-guard");
+        fs::write(root.join("a.txt"), "first").unwrap();
+        let zip = root.join("a.zip");
+        create_zip(&[root.join("a.txt")], &zip, &no_cancel(), &mut |_| {}).unwrap();
+        let before = fs::read(&zip).unwrap();
+
+        // Same name again -> refused, archive unchanged, no leftovers.
+        let r = add_to_zip(&zip, &[root.join("a.txt")], &no_cancel(), &mut |_| {});
+        assert!(matches!(r, Err(OpError::Invalid(_))));
+        assert_eq!(fs::read(&zip).unwrap(), before);
+        assert!(!root.join("a.zip.partial").exists());
+
+        // Cancel mid-way -> archive unchanged, partial removed.
+        fs::write(root.join("b.txt"), "second").unwrap();
+        let r = add_to_zip(&zip, &[root.join("b.txt")], &AtomicBool::new(true), &mut |_| {});
+        assert!(matches!(r, Err(OpError::Cancelled)));
+        assert_eq!(fs::read(&zip).unwrap(), before);
+        assert!(!root.join("a.zip.partial").exists());
+
+        // Not a zip.
+        fs::write(root.join("x.7z"), "").unwrap();
+        assert!(matches!(add_to_zip(&root.join("x.7z"), &[root.join("b.txt")], &no_cancel(), &mut |_| {}), Err(OpError::Invalid(_))));
         let _ = fs::remove_dir_all(&root);
     }
 
