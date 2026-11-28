@@ -30,6 +30,10 @@ impl Default for Config {
             ("delete", "F8"),
             ("delete_permanent", "<Shift>F8"),
             ("rename", "F2"),
+            ("new_tab", "<Control>t"),
+            ("close_tab", "<Control>w"),
+            ("next_tab", "<Control>Page_Down"),
+            ("prev_tab", "<Control>Page_Up"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))

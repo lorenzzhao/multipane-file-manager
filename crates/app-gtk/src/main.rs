@@ -1,4 +1,4 @@
-//! GTK4 front end: two panes, keyboard driven.
+//! GTK4 front end: two panes with tabs, keyboard driven.
 //!
 //! Directory listing currently uses GTK's own `DirectoryList`; file
 //! operations go through `core-ops`.
@@ -19,8 +19,10 @@ const APP_ID: &str = "org.multipane.FileManager";
 const ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,\
 standard::size,standard::is-hidden,time::modified";
 
-struct Pane {
+/// One folder view (a tab inside a pane).
+struct Tab {
     root: gtk::Box,
+    title: gtk::Label,
     view: gtk::ColumnView,
     label: gtk::Label,
     list: gtk::DirectoryList,
@@ -29,7 +31,7 @@ struct Pane {
     cwd: RefCell<PathBuf>,
 }
 
-impl Pane {
+impl Tab {
     fn new(start: PathBuf, show_hidden: Rc<Cell<bool>>) -> Rc<Self> {
         let list = gtk::DirectoryList::new(Some(ATTRIBUTES), Some(&gio::File::for_path(&start)));
         // Pick up changes made by file operations and other programs.
@@ -67,8 +69,13 @@ impl Pane {
         root.append(&label);
         root.append(&scrolled);
 
-        let pane = Rc::new(Pane {
+        let title = gtk::Label::new(Some(&tab_title(&start)));
+        title.set_max_width_chars(20);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+
+        let pane = Rc::new(Tab {
             root,
+            title,
             view,
             label,
             list,
@@ -100,6 +107,7 @@ impl Pane {
     fn navigate(&self, target: PathBuf) {
         self.list.set_file(Some(&gio::File::for_path(&target)));
         self.label.set_text(&target.to_string_lossy());
+        self.title.set_text(&tab_title(&target));
         *self.cwd.borrow_mut() = target;
     }
 
@@ -122,6 +130,75 @@ impl Pane {
 
     fn refilter(&self) {
         self.filter.changed(gtk::FilterChange::Different);
+    }
+}
+
+fn tab_title(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/".to_owned())
+}
+
+/// A pane: a notebook of tabs. Notebook page index == index in `tabs`.
+struct Pane {
+    root: gtk::Notebook,
+    tabs: RefCell<Vec<Rc<Tab>>>,
+    show_hidden: Rc<Cell<bool>>,
+}
+
+impl Pane {
+    fn new(start: PathBuf, show_hidden: Rc<Cell<bool>>) -> Rc<Self> {
+        let root = gtk::Notebook::new();
+        root.set_scrollable(true);
+        root.set_show_tabs(false);
+        let pane = Rc::new(Pane { root, tabs: RefCell::new(Vec::new()), show_hidden });
+        pane.add_tab(start);
+        pane
+    }
+
+    fn add_tab(&self, path: PathBuf) {
+        let tab = Tab::new(path, self.show_hidden.clone());
+        let index = self.root.append_page(&tab.root, Some(&tab.title));
+        self.tabs.borrow_mut().push(tab.clone());
+        self.root.set_show_tabs(self.tabs.borrow().len() > 1);
+        self.root.set_current_page(Some(index));
+        // The page is only mapped after this call returns.
+        glib::idle_add_local_once(move || {
+            tab.view.grab_focus();
+        });
+    }
+
+    fn current_index(&self) -> usize {
+        let last = self.tabs.borrow().len().saturating_sub(1);
+        (self.root.current_page().unwrap_or(0) as usize).min(last)
+    }
+
+    fn current(&self) -> Rc<Tab> {
+        self.tabs.borrow()[self.current_index()].clone()
+    }
+
+    /// Closes the current tab; the last remaining tab is never closed.
+    fn close_tab(&self) {
+        if self.tabs.borrow().len() <= 1 {
+            return;
+        }
+        let index = self.current_index();
+        self.root.remove_page(Some(index as u32));
+        self.tabs.borrow_mut().remove(index);
+        self.root.set_show_tabs(self.tabs.borrow().len() > 1);
+        self.current().view.grab_focus();
+    }
+
+    /// Switches tab by `step` (wraps around).
+    fn cycle_tab(&self, step: isize) {
+        let len = self.tabs.borrow().len() as isize;
+        let next = (self.current_index() as isize + step).rem_euclid(len);
+        self.root.set_current_page(Some(next as u32));
+        self.current().view.grab_focus();
+    }
+
+    fn refilter(&self) {
+        self.tabs.borrow().iter().for_each(|t| t.refilter());
     }
 }
 
@@ -197,10 +274,14 @@ enum Action {
     Trash,
     Delete,
     Rename,
+    NewTab,
+    CloseTab,
+    NextTab,
+    PrevTab,
 }
 
 /// Action -> name used in the `[keybindings]` config table.
-const ACTIONS: [(Action, &str); 9] = [
+const ACTIONS: [(Action, &str); 13] = [
     (Action::ToggleHidden, "toggle_hidden"),
     (Action::ParentDir, "parent_dir"),
     (Action::SwitchPane, "switch_pane"),
@@ -210,6 +291,10 @@ const ACTIONS: [(Action, &str); 9] = [
     (Action::Trash, "delete"),
     (Action::Delete, "delete_permanent"),
     (Action::Rename, "rename"),
+    (Action::NewTab, "new_tab"),
+    (Action::CloseTab, "close_tab"),
+    (Action::NextTab, "next_tab"),
+    (Action::PrevTab, "prev_tab"),
 ];
 
 /// Index of the pane that currently holds keyboard focus.
@@ -225,8 +310,8 @@ fn valid_name(name: &str) -> bool {
 fn perform(action: Action, window: &gtk::ApplicationWindow, panes: &[Rc<Pane>], show_hidden: &Cell<bool>) {
     let active = active_pane(window, panes);
     let current = active.unwrap_or(0);
-    let src = &panes[current];
-    let dst = &panes[(current + 1) % panes.len()];
+    let src = panes[current].current();
+    let dst = panes[(current + 1) % panes.len()].current();
 
     match action {
         Action::ToggleHidden => {
@@ -235,10 +320,14 @@ fn perform(action: Action, window: &gtk::ApplicationWindow, panes: &[Rc<Pane>], 
         }
         Action::ParentDir => src.go_parent(),
         Action::SwitchPane => {
-            panes[active.map_or(0, |i| (i + 1) % panes.len())].view.grab_focus();
+            panes[active.map_or(0, |i| (i + 1) % panes.len())].current().view.grab_focus();
         }
-        Action::Copy => transfer(window, OpKind::Copy, src, dst),
-        Action::Move => transfer(window, OpKind::Move, src, dst),
+        Action::Copy => transfer(window, OpKind::Copy, &src, &dst),
+        Action::Move => transfer(window, OpKind::Move, &src, &dst),
+        Action::NewTab => panes[current].add_tab(src.cwd.borrow().clone()),
+        Action::CloseTab => panes[current].close_tab(),
+        Action::NextTab => panes[current].cycle_tab(1),
+        Action::PrevTab => panes[current].cycle_tab(-1),
         Action::MakeDir => {
             let cwd = src.cwd.borrow().clone();
             let win = window.clone();
@@ -305,7 +394,7 @@ fn perform(action: Action, window: &gtk::ApplicationWindow, panes: &[Rc<Pane>], 
 }
 
 /// Copy or move the selection of `src` into the folder shown in `dst`.
-fn transfer(window: &gtk::ApplicationWindow, kind: OpKind, src: &Pane, dst: &Pane) {
+fn transfer(window: &gtk::ApplicationWindow, kind: OpKind, src: &Tab, dst: &Tab) {
     let sources = src.selected_paths();
     let dest = dst.cwd.borrow().clone();
     if sources.is_empty() || dest == *src.cwd.borrow() {
@@ -384,7 +473,7 @@ fn build_ui(app: &gtk::Application) {
     window.add_controller(keys);
 
     window.present();
-    panes[0].view.grab_focus();
+    panes[0].current().view.grab_focus();
 }
 
 fn main() -> glib::ExitCode {

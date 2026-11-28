@@ -2,7 +2,7 @@
 
 A lightweight, keyboard-driven two-pane file manager written in Rust with GTK4.
 
-Status: early. Two panes, directory navigation, sorting, hidden-file toggle,
+Status: early. Two panes with tabs, directory navigation, sorting, hidden-file toggle,
 copy/move/delete/rename/mkdir with progress and conflict handling,
 configurable keybindings. Delete goes to the trash.
 
@@ -36,6 +36,8 @@ cargo test --workspace
 | F8 | move to trash |
 | Shift+F8 | delete permanently (asks first) |
 | F2 | rename (single selection) |
+| Ctrl+T / Ctrl+W | new tab (same folder) / close tab |
+| Ctrl+PageDown / Ctrl+PageUp | next / previous tab |
 
 Override in `~/.config/multipane-file-manager/config.toml`:
 
@@ -45,7 +47,8 @@ show_hidden = false
 [keybindings]
 parent_dir = "<Alt>Up"
 copy = "<Control>c"   # action names: toggle_hidden, parent_dir, switch_pane,
-                      # copy, move, make_dir, delete, delete_permanent, rename
+                      # copy, move, make_dir, delete, delete_permanent, rename,
+                      # new_tab, close_tab, next_tab, prev_tab
 ```
 
 ## License
