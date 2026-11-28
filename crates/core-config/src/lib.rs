@@ -24,6 +24,11 @@ impl Default for Config {
             ("toggle_hidden", "<Control>h"),
             ("parent_dir", "BackSpace"),
             ("switch_pane", "Tab"),
+            ("copy", "F5"),
+            ("move", "F6"),
+            ("make_dir", "F7"),
+            ("delete", "F8"),
+            ("rename", "F2"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))

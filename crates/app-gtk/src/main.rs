@@ -1,14 +1,19 @@
 //! GTK4 front end: two panes, keyboard driven.
 //!
-//! Phase 1 skeleton. Directory listing currently uses GTK's own
-//! `DirectoryList`; it moves onto `core-vfs` once copy/move/delete land.
+//! Directory listing currently uses GTK's own `DirectoryList`; file
+//! operations go through `core-ops`.
+
+mod ops_ui;
 
 use core_config::Config;
+use core_ops::Conflict;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+
+use ops_ui::OpKind;
 
 const APP_ID: &str = "org.multipane.FileManager";
 const ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,\
@@ -20,12 +25,15 @@ struct Pane {
     label: gtk::Label,
     list: gtk::DirectoryList,
     filter: gtk::CustomFilter,
+    selection: gtk::MultiSelection,
     cwd: RefCell<PathBuf>,
 }
 
 impl Pane {
     fn new(start: PathBuf, show_hidden: Rc<Cell<bool>>) -> Rc<Self> {
         let list = gtk::DirectoryList::new(Some(ATTRIBUTES), Some(&gio::File::for_path(&start)));
+        // Pick up changes made by file operations and other programs.
+        list.set_monitored(true);
 
         let filter = gtk::CustomFilter::new(move |obj| {
             show_hidden.get()
@@ -38,7 +46,7 @@ impl Pane {
         let sorted = gtk::SortListModel::new(Some(filtered), Some(gtk::CustomSorter::new(compare)));
         let selection = gtk::MultiSelection::new(Some(sorted));
 
-        let view = gtk::ColumnView::new(Some(selection));
+        let view = gtk::ColumnView::new(Some(selection.clone()));
         view.set_hexpand(true);
         view.set_vexpand(true);
         view.set_show_row_separators(false);
@@ -65,6 +73,7 @@ impl Pane {
             label,
             list,
             filter,
+            selection,
             cwd: RefCell::new(start.clone()),
         });
         pane.label.set_text(&start.to_string_lossy());
@@ -99,6 +108,16 @@ impl Pane {
         if let Some(parent) = parent {
             self.navigate(parent);
         }
+    }
+
+    /// Full paths of the selected rows, in display order.
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        let cwd = self.cwd.borrow();
+        (0..self.selection.n_items())
+            .filter(|&i| self.selection.is_selected(i))
+            .filter_map(|i| self.selection.item(i).and_downcast::<gio::FileInfo>())
+            .map(|info| cwd.join(info.name()))
+            .collect()
     }
 
     fn refilter(&self) {
@@ -167,6 +186,136 @@ fn accelerator(config: &Config, action: &str) -> Option<(gdk::Key, gdk::Modifier
     config.keybindings.get(action).and_then(|s| gtk::accelerator_parse(s))
 }
 
+#[derive(Clone, Copy)]
+enum Action {
+    ToggleHidden,
+    ParentDir,
+    SwitchPane,
+    Copy,
+    Move,
+    MakeDir,
+    Delete,
+    Rename,
+}
+
+/// Action -> name used in the `[keybindings]` config table.
+const ACTIONS: [(Action, &str); 8] = [
+    (Action::ToggleHidden, "toggle_hidden"),
+    (Action::ParentDir, "parent_dir"),
+    (Action::SwitchPane, "switch_pane"),
+    (Action::Copy, "copy"),
+    (Action::Move, "move"),
+    (Action::MakeDir, "make_dir"),
+    (Action::Delete, "delete"),
+    (Action::Rename, "rename"),
+];
+
+/// Index of the pane that currently holds keyboard focus.
+fn active_pane(window: &gtk::ApplicationWindow, panes: &[Rc<Pane>]) -> Option<usize> {
+    let focus = gtk::prelude::GtkWindowExt::focus(window)?;
+    panes.iter().position(|p| focus.is_ancestor(&p.root) || focus == p.root)
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+}
+
+fn perform(action: Action, window: &gtk::ApplicationWindow, panes: &[Rc<Pane>], show_hidden: &Cell<bool>) {
+    let active = active_pane(window, panes);
+    let current = active.unwrap_or(0);
+    let src = &panes[current];
+    let dst = &panes[(current + 1) % panes.len()];
+
+    match action {
+        Action::ToggleHidden => {
+            show_hidden.set(!show_hidden.get());
+            panes.iter().for_each(|p| p.refilter());
+        }
+        Action::ParentDir => src.go_parent(),
+        Action::SwitchPane => {
+            panes[active.map_or(0, |i| (i + 1) % panes.len())].view.grab_focus();
+        }
+        Action::Copy => transfer(window, OpKind::Copy, src, dst),
+        Action::Move => transfer(window, OpKind::Move, src, dst),
+        Action::MakeDir => {
+            let cwd = src.cwd.borrow().clone();
+            let win = window.clone();
+            ops_ui::ask_text(window, "New folder", "Folder name:", "", move |name| {
+                if !valid_name(&name) {
+                    ops_ui::show_error(&win, "That is not a valid folder name.");
+                } else if let Err(e) = std::fs::create_dir(cwd.join(&name)) {
+                    ops_ui::show_error(&win, &e.to_string());
+                }
+            });
+        }
+        Action::Rename => {
+            let selected = src.selected_paths();
+            let [path] = selected.as_slice() else { return };
+            let path = path.clone();
+            let initial = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let win = window.clone();
+            ops_ui::ask_text(window, "Rename", "New name:", &initial, move |name| {
+                let target = path.with_file_name(&name);
+                if !valid_name(&name) {
+                    ops_ui::show_error(&win, "That is not a valid name.");
+                } else if target == path {
+                    // unchanged
+                } else if target.symlink_metadata().is_ok() {
+                    ops_ui::show_error(&win, &format!("{name} already exists."));
+                } else if let Err(e) = std::fs::rename(&path, &target) {
+                    ops_ui::show_error(&win, &e.to_string());
+                }
+            });
+        }
+        Action::Delete => {
+            let sources = src.selected_paths();
+            if sources.is_empty() {
+                return;
+            }
+            let cwd = src.cwd.borrow().clone();
+            let mut detail: Vec<String> = sources
+                .iter()
+                .take(8)
+                .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+                .collect();
+            if sources.len() > 8 {
+                detail.push(format!("... and {} more", sources.len() - 8));
+            }
+            let detail = format!("{}\n\nThis cannot be undone.", detail.join("\n"));
+            let win = window.clone();
+            ops_ui::confirm(
+                window,
+                &format!("Permanently delete {} item(s)?", sources.len()),
+                &detail,
+                "Delete",
+                move || ops_ui::run(&win, OpKind::Delete, sources, cwd, Conflict::Skip),
+            );
+        }
+    }
+}
+
+/// Copy or move the selection of `src` into the folder shown in `dst`.
+fn transfer(window: &gtk::ApplicationWindow, kind: OpKind, src: &Pane, dst: &Pane) {
+    let sources = src.selected_paths();
+    let dest = dst.cwd.borrow().clone();
+    if sources.is_empty() || dest == *src.cwd.borrow() {
+        return;
+    }
+    let conflicts: Vec<String> = sources
+        .iter()
+        .filter_map(|s| s.file_name())
+        .filter(|name| dest.join(name).symlink_metadata().is_ok())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    let win = window.clone();
+    let start = move |conflict: Conflict| ops_ui::run(&win, kind, sources, dest, conflict);
+    if conflicts.is_empty() {
+        start(Conflict::Skip);
+    } else {
+        ops_ui::choose_conflict(window, &conflicts, start);
+    }
+}
+
 fn build_ui(app: &gtk::Application) {
     let config = match Config::default_path() {
         Some(path) => Config::load(&path).unwrap_or_else(|e| {
@@ -200,34 +349,26 @@ fn build_ui(app: &gtk::Application) {
         .build();
 
     // Keyboard handling: capture phase so it works regardless of the focused child.
-    let toggle_hidden = accelerator(&config, "toggle_hidden");
-    let parent_dir = accelerator(&config, "parent_dir");
-    let switch_pane = accelerator(&config, "switch_pane");
+    let bindings: Vec<(Action, gdk::Key, gdk::ModifierType)> = ACTIONS
+        .iter()
+        .filter_map(|(action, name)| accelerator(&config, name).map(|(k, m)| (*action, k, m)))
+        .collect();
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let panes_for_keys = panes.clone();
+    let window_weak = window.downgrade();
     keys.connect_key_pressed(move |_, key, _, state| {
         let state = state & gtk::accelerator_get_default_mod_mask();
-        let matches = |binding: Option<(gdk::Key, gdk::ModifierType)>| {
-            binding.is_some_and(|(k, m)| k == key.to_lower() && m == state)
-        };
-        let active = panes_for_keys.iter().position(|p| p.view.has_focus());
-
-        if matches(toggle_hidden) {
-            show_hidden.set(!show_hidden.get());
-            panes_for_keys.iter().for_each(|p| p.refilter());
-            glib::Propagation::Stop
-        } else if matches(parent_dir) {
-            if let Some(i) = active {
-                panes_for_keys[i].go_parent();
+        let action = bindings
+            .iter()
+            .find(|(_, k, m)| *k == key.to_lower() && *m == state)
+            .map(|(action, _, _)| *action);
+        match (action, window_weak.upgrade()) {
+            (Some(action), Some(window)) => {
+                perform(action, &window, &panes_for_keys, &show_hidden);
+                glib::Propagation::Stop
             }
-            glib::Propagation::Stop
-        } else if matches(switch_pane) {
-            let next = active.map_or(0, |i| (i + 1) % panes_for_keys.len());
-            panes_for_keys[next].view.grab_focus();
-            glib::Propagation::Stop
-        } else {
-            glib::Propagation::Proceed
+            _ => glib::Propagation::Proceed,
         }
     });
     window.add_controller(keys);
