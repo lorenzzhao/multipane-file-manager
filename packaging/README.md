@@ -2,7 +2,8 @@
 
 | Target | How | Status |
 |---|---|---|
-| Linux `tar.gz` and `.deb` (x86_64) | `cargo build --release -p app-gtk && packaging/build-linux.sh` | built and checked on Ubuntu (see below) |
+| Linux `tar.gz` (x86_64, uses the system GTK) | `cargo build --release -p app-gtk && packaging/build-linux.sh` | built and checked on Ubuntu (see below) |
+| Linux AppImage (x86_64, bundles GTK) | `SOURCE_OFFER_CONTACT=... packaging/build-appimage.sh` | AppDir built and self-tested (70/70) on Ubuntu 26.04; **the .AppImage file itself is not built**: `~/.local/bin/appimagetool` is a 9-byte "Not Found" file from a failed download |
 | Windows `zip` (x86_64) | `packaging/windows/build-windows.sh` inside an MSYS2 MINGW64 shell, or the GitHub workflow `.github/workflows/windows.yml` | **not built or run**: needs a Windows (or MSYS2) environment |
 
 Outputs go to `dist/` (not tracked by git).
@@ -13,7 +14,6 @@ Outputs go to `dist/` (not tracked by git).
   (`cargo tree` for that target), with each component's own license files, plus a section for system or bundled
   components. Components without a license file upstream are listed with a clearly marked standard text
   (`packaging/licenses/`). The script exits with status 2 if a license is not on its allow-list.
-- `.deb`: `usr/share/doc/multipane-file-manager/{copyright,LICENSE,THIRD_PARTY_NOTICES.md}`.
 - Windows: also a `licenses/<package>/` folder per bundled library package, and a table of bundled components with
   versions and where to get their source.
 
@@ -39,3 +39,13 @@ The Windows script stops (exit 1) instead of producing a package when
 4. The app uses `%APPDATA%` (settings, bookmarks, session) and `%LOCALAPPDATA%` (temporary archive views). SFTP/SMB through
    GVfs is not available on Windows; SMB shares can be opened as UNC paths (`\\server\share`) in the address bar.
 5. Trash uses the Recycle Bin. Symbolic links inside folders are skipped when copying (creating them needs privileges).
+
+## AppImage notes
+- The bundle holds the GTK stack of the build system (not glibc, not the graphics driver stack), so it runs on systems with
+  at least the build system's glibc. Build on the oldest system you want to support.
+- `build-appimage.sh` stops when `SOURCE_OFFER_CONTACT` is missing, when a bundled file belongs to no package, when a package has
+  no copyright file, or when a package is neither accepted by the license gate nor listed in
+  `packaging/linux-reviewed-packages.txt` (that list is a first review by Claude, not signed off, marked (?)).
+- The AppImage contains two GPL-2+ libraries (liblzo2, libjbig) that GTK/libtiff pull in; see `packaging/linux-appimage-extra.md`.
+- `AppRun` sets `LD_LIBRARY_PATH`, which child processes started from the app inherit.
+- GVfs mounts (SFTP/SMB) need the GVfs daemon of the host; image loading through glycin uses the host's glycin loaders (unverified).

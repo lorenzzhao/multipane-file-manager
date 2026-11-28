@@ -1,0 +1,111 @@
+# Bundled Ubuntu/Debian packages of the AppImage whose licenses were looked at (Debian copyright files
+# are free-form, so the automatic gate cannot judge them). A package that is NOT listed here and does not pass
+# the SPDX gate stops the build until someone reads its copyright file and adds it.
+# Review status (?): classification made by Claude from the copyright files and package knowledge,
+# not yet signed off by the maintainer. Text after # = license of the library itself ('Files: *').
+# Reviewed against Ubuntu 26.04 package versions; re-check when the build system changes.
+dconf-gsettings-backend  # LGPL-2+
+glib-networking  # LGPL-2+ and LGPL-2.1+
+gsettings-desktop-schemas  # LGPL-2.1+
+gvfs  # LGPL-2+
+gvfs-libs  # LGPL-2+
+libatomic1  # free-form copyright file
+libavahi-client3  # free-form copyright file
+libavahi-common3  # free-form copyright file
+libblkid1  # GPL-2+
+libbrotli1  # MIT
+libbz2-1.0  # BSD-variant
+libcairo2  # free-form copyright file
+libcairo-gobject2  # free-form copyright file
+libcairo-script-interpreter2  # free-form copyright file
+libcolord2  # GPL-2+
+libcom-err2  # GPL-2
+libcups2t64  # Apache-2.0-with-GPL2-LGPL2-Exception
+libcurl3t64-gnutls  # curl
+libdatrie1  # LGPL-2.1+
+libdbus-1-3  # GPL-2+ or AFL-2.1, and Expat and Tcl-BSDish
+libdeflate0  # Expat
+libduktape207  # expat
+libepoxy0  # Expat
+libexpat1  # MIT
+libffi8  # Expat
+libfontconfig1  # free-form copyright file
+libfreetype6  # FTL
+libfribidi0  # LGPL-2.1+
+libgcc-s1  # free-form copyright file
+libgdk-pixbuf-2.0-0  # LGPL-2+ and LGPL-2.1+ and CC0-1.0
+libglib2.0-0t64  # LGPL-2.1+
+libglycin-2-0  # LGPL-2.1+ or MPL-2.0
+libgmp10  # GPL-2+ or LGPL-3+
+libgnutls30t64  # free-form copyright file
+libgraphene-1.0-0  # Expat
+libgraphite2-3  # LGPL-2.1+ or MPL-1.1 or GPL-2+
+libgssapi-krb5-2  # free-form copyright file
+libgstreamer1.0-0  # LGPL-2+
+libgstreamer-gl1.0-0  # LGPL-2+
+libgstreamer-plugins-base1.0-0  # LGPL-2+
+libgstreamer-plugins-extra1.0-0  # LGPL-2+
+libgtk-3-common  # LGPL-2+ and LGPL-2.1+ and Expat
+libgtk-4-1  # LGPL-2+ and LGPL-2.1+ and sun-permissive and lcs-telegraphics-permissive and X11R5-permissive and Expat and BSD-3-clause-Google and Apache-2.0 and CC0-1.0 and ZPL-2.1
+libgtk-4-common  # LGPL-2+ and LGPL-2.1+ and sun-permissive and lcs-telegraphics-permissive and X11R5-permissive and Expat and BSD-3-clause-Google and Apache-2.0 and CC0-1.0 and ZPL-2.1
+libgudev-1.0-0  # LGPL-2+
+libharfbuzz0b  # MIT
+libharfbuzz-subset0  # MIT
+libhogweed6t64  # LGPL-3+ or GPL-2+
+libidn2-0  # GPL-3+
+libjbig0  # GPL-2+ ONLY (no exception): needed by libtiff6; see linux-appimage-extra.md
+libjpeg-turbo8  # free-form copyright file
+libk5crypto3  # free-form copyright file
+libkeyutils1  # GPL-2+
+libkrb5-3  # free-form copyright file
+libkrb5support0  # free-form copyright file
+liblcms2-2  # MIT
+libldap2  # OpenLDAP-2.8
+liblerc4  # Apache-2.0
+liblzma5  # 0BSD
+liblzo2-2  # GPL-2+ ONLY (no exception): needed by libcairo-script-interpreter, which libgtk-4 links; see linux-appimage-extra.md
+libmount1  # GPL-2+
+libnettle8t64  # LGPL-3+ or GPL-2+
+libnghttp2-14  # Expat
+liborc-0.4-0t64  # free-form copyright file
+libp11-kit0  # BSD-3-clause
+libpango-1.0-0  # LGPL-2+ and LGPL-2.1+
+libpangocairo-1.0-0  # LGPL-2+ and LGPL-2.1+
+libpangoft2-1.0-0  # LGPL-2+ and LGPL-2.1+
+libpcre2-8-0  # BSD-3-clause-Cambridge with BINARY LIBRARY-LIKE PACKAGES exception
+libpixman-1-0  # Expat
+libpng16-16t64  # libpng
+libproxy1v5  # LGPL-2.1+
+libpsl5t64  # MIT
+librtmp1  # GPL-2+
+libsasl2-2  # BSD-3-Clause-Attribution
+libseccomp2  # LGPL-2.1
+libsharpyuv0  # BSD-3-Clause
+libssh2-1t64  # BSD3
+libssl3t64  # Apache-2.0
+libstdc++6  # free-form copyright file
+libtasn1-6  # free-form copyright file
+libthai0  # LGPL-2.1+
+libtiff6  # Hylafax
+libunistring5  # GPL-3+
+libwayland-client0  # X11
+libwayland-cursor0  # X11
+libwebp7  # BSD-3-Clause
+libx11-6  # free-form copyright file
+libx11-xcb1  # free-form copyright file
+libxau6  # free-form copyright file
+libxcb1  # free-form copyright file
+libxcb-render0  # free-form copyright file
+libxcb-shm0  # free-form copyright file
+libxcursor1  # free-form copyright file
+libxdamage1  # Xorg
+libxdmcp6  # OpenGroup-MIT
+libxext6  # free-form copyright file
+libxfixes3  # free-form copyright file
+libxi6  # free-form copyright file
+libxinerama1  # free-form copyright file
+libxkbcommon0  # free-form copyright file
+libxrandr2  # free-form copyright file
+libxrender1  # free-form copyright file
+libzstd1  # BSD-3-clause or GPL-2
+zlib1g  # Zlib

@@ -177,7 +177,7 @@ MPFM_SCREENSHOT=/some/folder cargo run -p app-gtk   # render the window and dial
 
 ## Packaging
 
-Linux (`tar.gz`, `.deb`) and Windows (`zip`) packages: see `packaging/README.md` in the source repository. Every package
+Linux (`tar.gz`, AppImage) and Windows (`zip`) packages: see `packaging/README.md` in the source repository. Every package
 carries `LICENSE` and a generated `THIRD_PARTY_NOTICES.md` for the exact dependencies of that build.
 
 ## License
