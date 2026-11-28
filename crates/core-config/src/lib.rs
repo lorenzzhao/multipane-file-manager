@@ -88,6 +88,8 @@ impl Default for Config {
         let keybindings = [
             ("toggle_hidden", "<Control>h"),
             ("parent_dir", "BackSpace"),
+            ("back", "<Alt>Left"),
+            ("forward", "<Alt>Right"),
             ("switch_pane", "Tab"),
             ("copy", "F5"),
             ("move", "F6"),
@@ -124,7 +126,7 @@ impl Default for Config {
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
-        Self { show_hidden: false, restore_session: true, verify_after_copy: false, actions: Vec::new(), keybindings }
+        Self { show_hidden: true, restore_session: true, verify_after_copy: false, actions: Vec::new(), keybindings }
     }
 }
 

@@ -70,7 +70,9 @@ fn double_click_sash(paned: &gtk::Paned) -> bool {
         if let Some(click) = click.filter(|c| c.propagation_phase() == gtk::PropagationPhase::Capture) {
             // Two presses of a real double click: GTK reports both with n_press 1 (see add_sash_reset).
             click.emit_by_name::<()>("pressed", &[&1i32, &x, &y]);
+            click.emit_by_name::<()>("released", &[&1i32, &x, &y]);
             click.emit_by_name::<()>("pressed", &[&1i32, &x, &y]);
+            click.emit_by_name::<()>("released", &[&1i32, &x, &y]);
             return true;
         }
     }
@@ -110,6 +112,8 @@ fn setup_tree() -> PathBuf {
 }
 
 pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
+    // The listing checks below start from the old default (hidden files not shown).
+    state.show_hidden.set(false);
     glib::log_set_default_handler(|domain, level, message| {
         if matches!(level, glib::LogLevel::Critical | glib::LogLevel::Warning | glib::LogLevel::Error) {
             GTK_ISSUES.fetch_add(1, Ordering::Relaxed);
@@ -346,6 +350,44 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         }));
     }
     {
+        // Back/forward per tab, the favorites menu and the tab menu.
+        let (layout, state, dir) = (layout.clone(), state.clone(), dir.clone());
+        steps.push_back(step("history and menus", 1, move |r| {
+            let pane = layout.panes()[0].clone();
+            let tab = pane.current();
+            let start = tab.cwd.borrow().clone();
+            tab.navigate(dir.join("sub"));
+            r.check("after navigating, Back is possible and Forward is not", tab.can_go_back() && !tab.can_go_forward(), || "history".into());
+            tab.go_history(-1);
+            let back_ok = *tab.cwd.borrow() == start && tab.can_go_forward();
+            r.check("Back returns to the previous folder", back_ok, || format!("{:?}", tab.cwd.borrow()));
+            tab.go_history(1);
+            r.check("Forward returns to the folder left by Back", *tab.cwd.borrow() == dir.join("sub"), || format!("{:?}", tab.cwd.borrow()));
+            tab.navigate(start);
+
+            state.bookmarks.borrow_mut().add(&dir.to_string_lossy());
+            let popover = pane.favorites_popover();
+            let (_, natural, _, _) = popover.child().expect("content").measure(gtk::Orientation::Horizontal, -1);
+            r.check("the favorites menu is wide enough to show its entries", natural >= 200, || format!("natural width {natural}"));
+
+            pane.tab_menu(pane.root.upcast_ref(), 0, 10.0, 10.0);
+            let mut menu = None;
+            let mut child = pane.root.first_child();
+            while let Some(c) = child {
+                child = c.next_sibling();
+                if let Ok(p) = c.downcast::<gtk::Popover>() {
+                    menu = Some(p);
+                }
+            }
+            let item = menu.as_ref().and_then(|p| p.child()).and_then(|c| c.first_child()).and_then(|c| c.downcast::<gtk::Button>().ok());
+            r.check("the tab menu has a usable 'New tab here' entry", item.is_some_and(|b| b.is_sensitive() && b.label().is_some_and(|l| l == "New tab here")), || "missing or insensitive".into());
+            if let Some(menu) = menu {
+                menu.popdown();
+            }
+            true
+        }));
+    }
+    {
         // A server's share list is shown in the pane like a folder; file operations are refused there.
         let layout = layout.clone();
         steps.push_back(step("share list in the pane", 1, move |r| {
@@ -481,6 +523,25 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             let width = row.width();
             r.check("double click on a left/right sash restores 50:50", clicked && (row.position() - (width - crate::pane::PAIR_SASH) / 2).abs() <= 2, || format!("clicked={clicked} pos={} width={width}", row.position()));
 
+            // GTK's own drag handling moves the sash back to where the pointer is while the button
+            // is still down: the reset has to survive that.
+            row.set_position(150);
+            let wanted = (width - crate::pane::PAIR_SASH) / 2;
+            {
+                let controllers = row.observe_controllers();
+                for i in 0..controllers.n_items() {
+                    let click = controllers.item(i).and_then(|o| o.downcast::<gtk::GestureClick>().ok());
+                    if let Some(click) = click.filter(|c| c.propagation_phase() == gtk::PropagationPhase::Capture) {
+                        let x = f64::from(row.start_child().and_then(|c| c.compute_bounds(&row)).map_or(0.0, |b| b.x() + b.width())) + 2.0;
+                        click.emit_by_name::<()>("pressed", &[&1i32, &x, &50.0f64]);
+                        click.emit_by_name::<()>("released", &[&1i32, &x, &50.0f64]);
+                        click.emit_by_name::<()>("pressed", &[&1i32, &x, &50.0f64]);
+                        row.set_position(150); // what the paned's drag update does
+                        r.check("the sash reset is not undone by a drag update while the button is down", (row.position() - wanted).abs() <= 2, || format!("pos={} wanted {wanted}", row.position()));
+                        click.emit_by_name::<()>("released", &[&1i32, &x, &50.0f64]);
+                    }
+                }
+            }
             let relayout = || {
                 for _ in 0..2 {
                     content.allocate(w, h, -1, None);

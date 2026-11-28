@@ -30,6 +30,8 @@ const SHORTCUTS_CONTROLLER: &str = "mpfm-shortcuts";
 enum Action {
     ToggleHidden,
     ParentDir,
+    Back,
+    Forward,
     FocusAddress,
     NextPane,
     PrevPane,
@@ -105,7 +107,7 @@ const fn info(action: Action, name: &'static str, label: &'static str, menu: Men
     ActionInfo { action, name, label, menu, group }
 }
 
-const ACTIONS: [ActionInfo; 35] = [
+const ACTIONS: [ActionInfo; 37] = [
     // File
     info(Action::MakeDir, "make_dir", "New folder", Menu::File, 0),
     info(Action::Rename, "rename", "Rename", Menu::File, 0),
@@ -133,6 +135,8 @@ const ACTIONS: [ActionInfo; 35] = [
     info(Action::ClosePair, "close_pair", "Close pair of panes", Menu::View, 2),
     // Go
     info(Action::ParentDir, "parent_dir", "Parent folder", Menu::Go, 0),
+    info(Action::Back, "back", "Back", Menu::Go, 0),
+    info(Action::Forward, "forward", "Forward", Menu::Go, 0),
     info(Action::FocusAddress, "focus_address", "Edit address", Menu::Go, 0),
     info(Action::Bookmarks, "bookmarks", "Bookmarks...", Menu::Go, 1),
     info(Action::BookmarkAdd, "bookmark_add", "Bookmark this folder", Menu::Go, 1),
@@ -306,6 +310,8 @@ fn perform(action: Action, ctx: &ActionCtx) {
             ctx.panes.iter().for_each(|p| p.refilter());
         }
         Action::ParentDir => src.go_parent(),
+        Action::Back => src.go_history(-1),
+        Action::Forward => src.go_history(1),
         Action::FocusAddress => src.focus_address(),
         Action::NextPane => {
             ctx.panes[(ctx.active + 1) % ctx.panes.len()].current().view.grab_focus();
@@ -668,6 +674,8 @@ fn main() -> glib::ExitCode {
         gio::ApplicationFlags::default()
     };
     let app = gtk::Application::builder().application_id(APP_ID).flags(flags).build();
+    // The icon of the windows (and of the dash, once packaging/install-desktop-entry.sh was run).
+    app.connect_startup(|_| gtk::Window::set_default_icon_name(APP_ID));
     {
         let state = state.clone();
         app.connect_activate(move |app| {

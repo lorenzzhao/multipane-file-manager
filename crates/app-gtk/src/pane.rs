@@ -165,6 +165,13 @@ struct CompletionCycle {
     index: Option<usize>,
 }
 
+/// A place a tab has shown: a folder, or the share list of a server.
+#[derive(Clone, PartialEq)]
+enum Location {
+    Path(PathBuf),
+    Server(String),
+}
+
 /// One folder view (a tab inside a pane).
 pub struct Tab {
     pub root: gtk::Box,
@@ -180,6 +187,13 @@ pub struct Tab {
     /// Set while the pane lists the shares of an SMB server (`smb://server/`) instead of a folder;
     /// `cwd` then still holds the folder shown before and file operations are refused.
     virtual_uri: RefCell<Option<String>>,
+    /// Folders visited in this tab (for Back/Forward) and the position in that list.
+    history: RefCell<Vec<Location>>,
+    history_pos: Cell<usize>,
+    /// True while Back/Forward itself navigates, so that it does not add history entries.
+    walking: Cell<bool>,
+    /// Called when the history changed (updates the Back/Forward buttons).
+    history_changed: RefCell<Option<Box<dyn Fn()>>>,
     /// After navigating with the keyboard focus in the list: put it back once the new listing
     /// replaced the rows (GTK would otherwise move it to some other widget, maybe another pane).
     refocus: Cell<bool>,
@@ -274,6 +288,10 @@ impl Tab {
             selection,
             cwd: RefCell::new(start.clone()),
             virtual_uri: RefCell::new(None),
+            history: RefCell::new(vec![Location::Path(start.clone())]),
+            history_pos: Cell::new(0),
+            walking: Cell::new(false),
+            history_changed: RefCell::new(None),
             refocus: Cell::new(false),
             state,
             archive_origin: RefCell::new(None),
@@ -663,8 +681,58 @@ impl Tab {
         if self.filter_entry.is_visible() {
             self.filter_entry.set_text("");
         }
-        *self.virtual_uri.borrow_mut() = Some(uri);
+        *self.virtual_uri.borrow_mut() = Some(uri.clone());
+        self.record(Location::Server(uri));
         self.keep_focus_for_new_listing(had_focus);
+    }
+
+    /// Adds a place to the history (not while Back/Forward is walking through it).
+    fn record(&self, place: Location) {
+        if self.walking.get() {
+            return;
+        }
+        {
+            let mut history = self.history.borrow_mut();
+            let pos = self.history_pos.get();
+            history.truncate(pos + 1);
+            if history.last() != Some(&place) {
+                history.push(place);
+                if history.len() > 200 {
+                    history.remove(0);
+                }
+            }
+            self.history_pos.set(history.len() - 1);
+        }
+        self.notify_history();
+    }
+
+    fn notify_history(&self) {
+        if let Some(callback) = &*self.history_changed.borrow() {
+            callback();
+        }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        self.history_pos.get() > 0
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        self.history_pos.get() + 1 < self.history.borrow().len()
+    }
+
+    /// Back (-1) or forward (+1) through the folders this tab has shown.
+    pub fn go_history(self: &Rc<Self>, step: isize) {
+        let target = self.history_pos.get() as isize + step;
+        let place = usize::try_from(target).ok().and_then(|i| self.history.borrow().get(i).cloned());
+        let Some(place) = place else { return };
+        self.history_pos.set(target as usize);
+        self.walking.set(true);
+        match place {
+            Location::Path(path) => self.navigate(path),
+            Location::Server(uri) => self.show_uri(uri),
+        }
+        self.walking.set(false);
+        self.notify_history();
     }
 
     pub fn navigate(self: &Rc<Self>, target: PathBuf) {
@@ -680,7 +748,8 @@ impl Tab {
         if self.filter_entry.is_visible() {
             self.filter_entry.set_text("");
         }
-        *self.cwd.borrow_mut() = target;
+        *self.cwd.borrow_mut() = target.clone();
+        self.record(Location::Path(target));
     }
 
     /// The folder to restore this tab to: inside a browsed archive that is
@@ -788,6 +857,8 @@ fn tab_title_of(shown: &str) -> String {
 /// A pane: a notebook of tabs. Notebook page index == index in `tabs`.
 pub struct Pane {
     pub root: gtk::Notebook,
+    back_button: gtk::Button,
+    forward_button: gtk::Button,
     tabs: RefCell<Vec<Rc<Tab>>>,
     state: Rc<AppState>,
 }
@@ -799,9 +870,20 @@ impl Pane {
         // Always shown, also for a single tab: the two panes of a pair then line up.
         root.set_show_tabs(true);
         root.add_css_class("pane-frame");
-        let pane = Rc::new(Pane { root, tabs: RefCell::new(Vec::new()), state });
+        let flat_button = |icon: &str, tip: &str| {
+            let b = gtk::Button::from_icon_name(icon);
+            b.set_tooltip_text(Some(tip));
+            b.set_focusable(false);
+            b.set_focus_on_click(false);
+            b.add_css_class("flat");
+            b
+        };
+        let back_button = flat_button("go-previous-symbolic", "Back in this tab (Alt+Left)");
+        let forward_button = flat_button("go-next-symbolic", "Forward in this tab (Alt+Right)");
+        let pane = Rc::new(Pane { root, back_button, forward_button, tabs: RefCell::new(Vec::new()), state });
         pane.add_tab_with_focus(start, false);
         pane.install_favorites_button();
+        pane.install_history_buttons();
         pane
     }
 
@@ -834,6 +916,14 @@ impl Pane {
     fn add_tab_with_focus(self: &Rc<Self>, path: PathBuf, focus: bool) {
         let tab = Tab::new(path, self.state.clone());
         let label = self.tab_label(&tab);
+        {
+            let weak = Rc::downgrade(self);
+            *tab.history_changed.borrow_mut() = Some(Box::new(move || {
+                if let Some(pane) = weak.upgrade() {
+                    pane.update_history_buttons();
+                }
+            }));
+        }
         let index = self.root.append_page(&tab.root, Some(&label));
         self.tabs.borrow_mut().push(tab.clone());
         self.root.set_current_page(Some(index));
@@ -875,7 +965,11 @@ impl Pane {
                 gdk::BUTTON_SECONDARY => {
                     gesture.set_state(gtk::EventSequenceState::Claimed);
                     if let Some(widget) = gesture.widget() {
-                        pane.tab_menu(&widget, index, x, y);
+                        // Position relative to the notebook (the menu must not inherit the
+                        // dimmed look of an unselected tab).
+                        let at = widget.compute_point(&pane.root, &gtk::graphene::Point::new(x as f32, y as f32));
+                        let at = at.map_or((x, y), |p| (f64::from(p.x()), f64::from(p.y())));
+                        pane.tab_menu(pane.root.upcast_ref(), index, at.0, at.1);
                     }
                 }
                 _ => {}
@@ -885,12 +979,48 @@ impl Pane {
         label
     }
 
+    /// "<" and ">" at the left end of the tab row: back and forward in the current tab only.
+    fn install_history_buttons(self: &Rc<Self>) {
+        let nav = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        nav.append(&self.back_button);
+        nav.append(&self.forward_button);
+        self.root.set_action_widget(&nav, gtk::PackType::Start);
+        for (button, step) in [(&self.back_button, -1), (&self.forward_button, 1)] {
+            let weak = Rc::downgrade(self);
+            button.connect_clicked(move |_| {
+                if let Some(pane) = weak.upgrade() {
+                    pane.current().go_history(step);
+                }
+            });
+        }
+        let weak = Rc::downgrade(self);
+        self.root.connect_switch_page(move |_, _, _| {
+            // The current page is only updated after this signal.
+            let weak = weak.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(pane) = weak.upgrade() {
+                    pane.update_history_buttons();
+                }
+            });
+        });
+        self.update_history_buttons();
+    }
+
+    fn update_history_buttons(&self) {
+        if self.tabs.borrow().is_empty() {
+            return;
+        }
+        let tab = self.current();
+        self.back_button.set_sensitive(tab.can_go_back());
+        self.forward_button.set_sensitive(tab.can_go_forward());
+    }
+
     fn index_of(&self, tab: &Rc<Tab>) -> Option<usize> {
         self.tabs.borrow().iter().position(|t| Rc::ptr_eq(t, tab))
     }
 
     /// Right-click menu of a tab.
-    fn tab_menu(self: &Rc<Self>, anchor: &gtk::Widget, index: usize, x: f64, y: f64) {
+    pub fn tab_menu(self: &Rc<Self>, anchor: &gtk::Widget, index: usize, x: f64, y: f64) {
         let popover = gtk::Popover::new();
         popover.set_parent(anchor);
         popover.set_has_arrow(false);
@@ -933,6 +1063,73 @@ impl Pane {
         popover.popup();
     }
 
+    /// The menu of the favorites button: the bookmarks, and a way to add the current folder.
+    pub fn favorites_popover(self: &Rc<Self>) -> gtk::Popover {
+        let pane = self.clone();
+        let popover = gtk::Popover::new();
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let add_item = |title: &str, tooltip: Option<&str>, action: Box<dyn Fn()>| {
+            let item = gtk::Button::with_label(title);
+            item.add_css_class("flat");
+            item.set_tooltip_text(tooltip);
+            if let Some(child) = item.child().and_downcast::<gtk::Label>() {
+                child.set_xalign(0.0);
+                child.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                child.set_max_width_chars(48);
+            }
+            let popover = popover.clone();
+            item.connect_clicked(move |_| {
+                popover.popdown();
+                action();
+            });
+            list.append(&item);
+        };
+        let bookmarks = pane.state.bookmarks.borrow().bookmarks.clone();
+        for folder in bookmarks {
+            let target = folder.clone();
+            let weak = Rc::downgrade(&pane);
+            let shown = core_tools::address::display_address(Path::new(&folder));
+            add_item(&shown, Some(&folder), Box::new(move || {
+                let weak = weak.clone();
+                let target = target.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(pane) = weak.upgrade() {
+                        pane.current().open_text(&target);
+                    }
+                });
+            }));
+        }
+        if list.first_child().is_none() {
+            let none = gtk::Label::new(Some("No favorites yet"));
+            none.add_css_class("dim-label");
+            none.set_margin_top(6);
+            none.set_margin_bottom(6);
+            none.set_margin_start(10);
+            none.set_margin_end(10);
+            list.append(&none);
+        }
+        list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let weak = Rc::downgrade(&pane);
+        add_item("Add this folder to the favorites", None, Box::new(move || {
+            if let Some(pane) = weak.upgrade() {
+                let folder = pane.current().persistent_dir().to_string_lossy().into_owned();
+                if pane.state.bookmarks.borrow_mut().add(&folder) {
+                    pane.state.save_bookmarks();
+                }
+            }
+        }));
+        let scroll = gtk::ScrolledWindow::builder()
+            .child(&list)
+            .propagate_natural_height(true)
+            .propagate_natural_width(true)
+            .max_content_height(380)
+            .min_content_width(260)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build();
+        popover.set_child(Some(&scroll));
+        popover
+    }
+
     /// The star at the right end of the tab row: a menu of the favorites (bookmarks).
     fn install_favorites_button(self: &Rc<Self>) {
         let button = gtk::MenuButton::new();
@@ -943,62 +1140,9 @@ impl Pane {
         button.add_css_class("flat");
         let weak = Rc::downgrade(self);
         button.set_create_popup_func(move |button| {
-            let Some(pane) = weak.upgrade() else { return };
-            let popover = gtk::Popover::new();
-            let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
-            let add_item = |title: &str, tooltip: Option<&str>, action: Box<dyn Fn()>| {
-                let item = gtk::Button::with_label(title);
-                item.add_css_class("flat");
-                item.set_tooltip_text(tooltip);
-                if let Some(child) = item.child().and_downcast::<gtk::Label>() {
-                    child.set_xalign(0.0);
-                    child.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-                    child.set_max_width_chars(48);
-                }
-                let popover = popover.clone();
-                item.connect_clicked(move |_| {
-                    popover.popdown();
-                    action();
-                });
-                list.append(&item);
-            };
-            let bookmarks = pane.state.bookmarks.borrow().bookmarks.clone();
-            for folder in bookmarks {
-                let target = folder.clone();
-                let weak = Rc::downgrade(&pane);
-                let shown = core_tools::address::display_address(Path::new(&folder));
-                add_item(&shown, Some(&folder), Box::new(move || {
-                    let weak = weak.clone();
-                    let target = target.clone();
-                    glib::idle_add_local_once(move || {
-                        if let Some(pane) = weak.upgrade() {
-                            pane.current().open_text(&target);
-                        }
-                    });
-                }));
+            if let Some(pane) = weak.upgrade() {
+                button.set_popover(Some(&pane.favorites_popover()));
             }
-            if list.first_child().is_none() {
-                let none = gtk::Label::new(Some("No favorites yet"));
-                none.add_css_class("dim-label");
-                none.set_margin_top(6);
-                none.set_margin_bottom(6);
-                none.set_margin_start(10);
-                none.set_margin_end(10);
-                list.append(&none);
-            }
-            list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-            let weak = Rc::downgrade(&pane);
-            add_item("Add this folder to the favorites", None, Box::new(move || {
-                if let Some(pane) = weak.upgrade() {
-                    let folder = pane.current().persistent_dir().to_string_lossy().into_owned();
-                    if pane.state.bookmarks.borrow_mut().add(&folder) {
-                        pane.state.save_bookmarks();
-                    }
-                }
-            }));
-            let scroll = gtk::ScrolledWindow::builder().child(&list).propagate_natural_height(true).max_content_height(380).build();
-            popover.set_child(Some(&scroll));
-            button.set_popover(Some(&popover));
         });
         self.root.set_action_widget(&button, gtk::PackType::End);
     }
@@ -1258,8 +1402,28 @@ fn add_sash_reset(paned: &gtk::Paned, reset: impl Fn(&gtk::Paned) + 'static) {
     click.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak = paned.downgrade();
     let last: Cell<Option<(std::time::Instant, f64, f64)>> = Cell::new(None);
-    let reset = Rc::new(reset);
-    click.connect_pressed(move |gesture, _, x, y| {
+    // GTK's own drag gesture on the paned runs first and has already read the old handle
+    // position when we get the press; its next update (even a pixel of mouse movement before the
+    // button goes up) would put the sash back there. So the new position is held until the button
+    // is released (at most 600 ms).
+    let pinned: Rc<Cell<Option<(std::time::Instant, i32)>>> = Rc::new(Cell::new(None));
+    {
+        let pinned = pinned.clone();
+        paned.connect_notify_local(Some("position"), move |paned, _| {
+            if let Some((until, wanted)) = pinned.get() {
+                if std::time::Instant::now() < until && paned.position() != wanted {
+                    paned.set_position(wanted);
+                }
+            }
+        });
+    }
+    // The hold ends with the mouse button (released, or the gesture being cancelled).
+    {
+        let (a, b) = (pinned.clone(), pinned.clone());
+        click.connect_released(move |_, _, _, _| a.set(None));
+        click.connect_stopped(move |_| b.set(None));
+    }
+    click.connect_pressed(move |_, _, x, y| {
         let Some(paned) = weak.upgrade() else { return };
         if !is_on_sash(&paned, x, y) {
             last.set(None);
@@ -1269,20 +1433,9 @@ fn add_sash_reset(paned: &gtk::Paned, reset: impl Fn(&gtk::Paned) + 'static) {
         let max_ms = gtk::Settings::default().map_or(400, |s| s.gtk_double_click_time().max(0) as u64);
         if is_double_press(last.get(), now, x, y, max_ms) {
             last.set(None);
-            // Claimed: otherwise the paned's own drag gesture starts with the old handle
-            // position and puts the sash back at the first mouse movement.
-            gesture.set_state(gtk::EventSequenceState::Claimed);
+            pinned.set(None);
             reset(&paned);
-            // Once more after GTK has settled (only for the left/right sash: the reset of a
-            // vertical sash is relative to the current layout and must run exactly once).
-            if paned.orientation() == gtk::Orientation::Horizontal {
-                let (weak, reset) = (paned.downgrade(), reset.clone());
-                glib::idle_add_local_once(move || {
-                    if let Some(paned) = weak.upgrade() {
-                        reset(&paned);
-                    }
-                });
-            }
+            pinned.set(Some((std::time::Instant::now() + Duration::from_millis(600), paned.position())));
         } else {
             last.set(Some((now, x, y)));
         }
