@@ -1,6 +1,7 @@
 //! UI-independent tools: find, multi-rename, directory compare/sync,
 //! checksums, archives and file preview.
 
+pub mod address;
 pub mod archive;
 pub mod checksum;
 pub mod compare;

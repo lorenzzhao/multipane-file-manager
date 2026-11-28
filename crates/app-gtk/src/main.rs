@@ -22,6 +22,9 @@ use std::rc::Rc;
 
 const APP_ID: &str = "org.multipane.FileManager";
 
+/// Name of the window-level shortcut controller, so tests can find it.
+const SHORTCUTS_CONTROLLER: &str = "mpfm-shortcuts";
+
 #[derive(Clone, Copy)]
 enum Action {
     ToggleHidden,
@@ -429,6 +432,57 @@ fn ctx_for(window: &gtk::ApplicationWindow, layout: &Rc<Layout>, state: &Rc<AppS
     ActionCtx::new(window.clone(), layout, state, active)
 }
 
+/// The window-level shortcut handler: runs in the capture phase so that
+/// shortcuts work whatever has the focus. Shared by the real app and the
+/// test modes, so they exercise the same code.
+fn install_keys(window: &gtk::ApplicationWindow, layout: &Rc<Layout>, state: &Rc<AppState>) {
+    // Built-in actions first, then user-defined ones that have a key.
+    let mut bindings: Vec<(Action, gdk::Key, gdk::ModifierType)> = ACTIONS
+        .iter()
+        .filter_map(|entry| {
+            let binding = state.config.keybindings.get(entry.name)?;
+            accelerator(binding).map(|(k, m)| (entry.action, k, m))
+        })
+        .collect();
+    for (index, user_action) in state.config.actions.iter().enumerate() {
+        match user_action.key.as_deref().and_then(accelerator) {
+            Some((key, mods)) => bindings.push((Action::User(index), key, mods)),
+            None if user_action.key.is_some() => {
+                eprintln!("mpfm: invalid key for action \"{}\"", user_action.name)
+            }
+            None => {}
+        }
+    }
+
+    // Capture phase so shortcuts work regardless of the focused child.
+    let keys = gtk::EventControllerKey::new();
+    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+    keys.set_name(Some(SHORTCUTS_CONTROLLER));
+    let window_weak = window.downgrade();
+    let state = state.clone();
+    let layout_for_keys = layout.clone();
+    keys.connect_key_pressed(move |_, key, _, modifiers| {
+        let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
+        // Shift+Tab arrives as ISO_Left_Tab; bindings are written as <Shift>Tab.
+        let pressed = if key == gdk::Key::ISO_Left_Tab { gdk::Key::Tab } else { key.to_lower() };
+        let action = bindings
+            .iter()
+            .find(|(_, k, m)| *k == pressed && *m == modifiers)
+            .map(|(action, _, _)| *action);
+        match (action, window_weak.upgrade()) {
+            (Some(_), Some(window)) if typing_in_text_field(&window) && !binding_allowed_while_typing(pressed, modifiers) => {
+                glib::Propagation::Proceed
+            }
+            (Some(action), Some(window)) => {
+                perform(action, &ctx_for(&window, &layout_for_keys, &state));
+                glib::Propagation::Stop
+            }
+            _ => glib::Propagation::Proceed,
+        }
+    });
+    window.add_controller(keys);
+}
+
 fn make_window(app: &gtk::Application, layout: &Rc<Layout>, state: &Rc<AppState>) -> gtk::ApplicationWindow {
     let menubar = gtk::PopoverMenuBar::from_model(Some(&build_menu_model(&state.config)));
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -470,6 +524,7 @@ fn make_window(app: &gtk::Application, layout: &Rc<Layout>, state: &Rc<AppState>
             layout.update_active(window);
         }
     });
+    install_keys(&window, layout, state);
     window
 }
 
@@ -478,50 +533,6 @@ fn build_ui(app: &gtk::Application, state: &Rc<AppState>) {
     let layout = Layout::new(state, &state.initial_session(&home));
     let window = make_window(app, &layout, state);
 
-    // Built-in actions first, then user-defined ones that have a key.
-    let mut bindings: Vec<(Action, gdk::Key, gdk::ModifierType)> = ACTIONS
-        .iter()
-        .filter_map(|entry| {
-            let binding = state.config.keybindings.get(entry.name)?;
-            accelerator(binding).map(|(k, m)| (entry.action, k, m))
-        })
-        .collect();
-    for (index, user_action) in state.config.actions.iter().enumerate() {
-        match user_action.key.as_deref().and_then(accelerator) {
-            Some((key, mods)) => bindings.push((Action::User(index), key, mods)),
-            None if user_action.key.is_some() => {
-                eprintln!("mpfm: invalid key for action \"{}\"", user_action.name)
-            }
-            None => {}
-        }
-    }
-
-    // Capture phase so shortcuts work regardless of the focused child.
-    let keys = gtk::EventControllerKey::new();
-    keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let window_weak = window.downgrade();
-    let state = state.clone();
-    let layout_for_keys = layout.clone();
-    keys.connect_key_pressed(move |_, key, _, modifiers| {
-        let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
-        // Shift+Tab arrives as ISO_Left_Tab; bindings are written as <Shift>Tab.
-        let pressed = if key == gdk::Key::ISO_Left_Tab { gdk::Key::Tab } else { key.to_lower() };
-        let action = bindings
-            .iter()
-            .find(|(_, k, m)| *k == pressed && *m == modifiers)
-            .map(|(action, _, _)| *action);
-        match (action, window_weak.upgrade()) {
-            (Some(_), Some(window)) if typing_in_text_field(&window) && !binding_allowed_while_typing(pressed, modifiers) => {
-                glib::Propagation::Proceed
-            }
-            (Some(action), Some(window)) => {
-                perform(action, &ctx_for(&window, &layout_for_keys, &state));
-                glib::Propagation::Stop
-            }
-            _ => glib::Propagation::Proceed,
-        }
-    });
-    window.add_controller(keys);
     window.present();
     // After the window is mapped; also shows the active-pane highlight.
     let first = layout.panes()[0].current();

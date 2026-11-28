@@ -13,7 +13,8 @@ Panes come in left/right pairs; pairs are stacked vertically (up to 8).
 - The pane with the focus has a thick accent frame and a filled path bar;
   tabs are separate bordered shapes
 - Editable address bar per pane (Ctrl+L): type a folder (absolute, relative,
-  `~`, `..`) or an sftp:// / smb:// / ftp:// address, Enter opens, Esc cancels
+  `~`, `..`) or an sftp:// / smb:// / ftp:// address, Enter opens, Esc cancels;
+  Tab completes folder names like a shell
 - Double click on a sash: left/right back to 50:50; between rows, the two
   neighbouring panes get equal height and the other rows stay as they are
 - Copy, move, rename, new folder, trash (F8) or permanent delete (Shift+F8),
@@ -60,12 +61,12 @@ mount dialog; never put one in the address.
 |---|---|
 | Enter / double click | open folder, browse archive, open file |
 | Backspace | parent folder (leaves an archive) |
-| Tab / Shift+Tab | next / previous pane (left, right, next pair's left, right, ... wraps around) |
+| Tab / Shift+Tab | next / previous pane (left, right, next pair's left, right, ... wraps around); in the address bar they complete folders instead, Esc leaves the bar |
 | Ctrl+N | new pair below the current one (same two folders) |
 | Ctrl+Shift+W | close the current pair (the last one stays) |
 | F1 | keyboard shortcuts (all actions with their keys) |
 | Ctrl+Q | quit |
-| Ctrl+L | edit the address bar of the current pane |
+| Ctrl+L | edit the address bar of the current pane (Tab completes: one match is completed, several first extend to the common prefix, then Tab / Shift+Tab step through them; typing starts over) |
 | Double click on a sash | left/right: back to 50:50; between rows: the two neighbouring panes get equal height |
 | Ctrl+H | toggle hidden files |
 | Ctrl+F | quick filter (Esc closes) |
@@ -125,6 +126,9 @@ Bookmarks and recent folders are stored in `bookmarks.toml`, the layout in
 - Content search folds case for ASCII only and skips binary files and files
   over 32 MiB.
 - Sync copies newer and missing files; it never deletes.
+- Address completion offers folders only; hidden folders appear when hidden
+  files are shown or the typed name starts with a dot. After stepping to a
+  match, type a character to continue into it.
 - While a text field has the focus (address bar, filter, dialogs), plain keys
   such as Backspace and Tab edit text; only Ctrl/Alt shortcuts and F-keys
   still act.

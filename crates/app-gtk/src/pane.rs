@@ -160,6 +160,15 @@ pub fn open_with_default(window: &gtk::ApplicationWindow, path: &Path, always_as
     });
 }
 
+/// Matches being cycled through with repeated Tab in the address bar.
+struct CompletionCycle {
+    /// Typed text up to and including the last `/`.
+    base: String,
+    candidates: Vec<String>,
+    /// The candidate currently shown; `None` before the first cycle step.
+    index: Option<usize>,
+}
+
 /// One folder view (a tab inside a pane).
 pub struct Tab {
     pub root: gtk::Box,
@@ -175,6 +184,9 @@ pub struct Tab {
     state: Rc<AppState>,
     /// While browsing an extracted archive: (extracted root, folder to return to).
     archive_origin: RefCell<Option<(PathBuf, PathBuf)>>,
+    completion: RefCell<Option<CompletionCycle>>,
+    /// True while the program itself changes the address text.
+    completing: Cell<bool>,
 }
 
 impl Tab {
@@ -215,7 +227,7 @@ impl Tab {
         address.set_hexpand(true);
         address.set_width_chars(1);
         address.add_css_class("pane-path");
-        address.set_tooltip_text(Some("Address: Ctrl+L to edit, Enter to open, Esc to cancel"));
+        address.set_tooltip_text(Some("Address: Ctrl+L to edit, Tab completes folders, Enter opens, Esc cancels"));
 
         let filter_entry = gtk::SearchEntry::new();
         filter_entry.set_placeholder_text(Some("Filter (Esc to close)"));
@@ -251,6 +263,8 @@ impl Tab {
             cwd: RefCell::new(start.clone()),
             state,
             archive_origin: RefCell::new(None),
+            completion: RefCell::new(None),
+            completing: Cell::new(false),
         });
         tab.address.set_text(&start.to_string_lossy());
 
@@ -299,6 +313,34 @@ impl Tab {
         });
         tab.address.add_controller(escape);
 
+        // Tab / Shift+Tab complete folder names while the address bar has the
+        // focus (capture phase, before GTK moves the focus). Any edit by the
+        // user ends the current cycle.
+        let weak = Rc::downgrade(&tab);
+        let complete_keys = gtk::EventControllerKey::new();
+        complete_keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        complete_keys.connect_key_pressed(move |_, key, _, state| {
+            let command = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK;
+            let is_tab = matches!(key, gdk::Key::Tab | gdk::Key::ISO_Left_Tab);
+            if !is_tab || state.intersects(command) {
+                return glib::Propagation::Proceed;
+            }
+            let backwards = key == gdk::Key::ISO_Left_Tab || state.contains(gdk::ModifierType::SHIFT_MASK);
+            if let Some(tab) = weak.upgrade() {
+                tab.complete_address(backwards);
+            }
+            glib::Propagation::Stop
+        });
+        tab.address.add_controller(complete_keys);
+        let weak = Rc::downgrade(&tab);
+        tab.address.connect_changed(move |_| {
+            if let Some(tab) = weak.upgrade() {
+                if !tab.completing.get() {
+                    tab.completion.borrow_mut().take();
+                }
+            }
+        });
+
         tab
     }
 
@@ -306,6 +348,59 @@ impl Tab {
     pub fn focus_address(&self) {
         self.address.grab_focus();
         self.address.select_region(0, -1);
+    }
+
+    fn set_address_text(&self, text: &str) {
+        self.completing.set(true);
+        self.address.set_text(text);
+        self.address.set_position(-1);
+        self.completing.set(false);
+    }
+
+    /// Tab in the address bar. One match: complete it and add `/`. Several:
+    /// first extend to the common prefix, then each further Tab shows the next
+    /// match (Shift+Tab the previous one). Typing anything starts over.
+    pub fn complete_address(&self, backwards: bool) {
+        let text = self.address.text().to_string();
+        let mut cycle = self.completion.borrow_mut();
+        if cycle.is_none() {
+            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let found = core_tools::address::complete_folders(
+                &text,
+                &self.cwd.borrow(),
+                home.as_deref(),
+                self.state.show_hidden.get(),
+            );
+            let Some(found) = found else {
+                #[allow(deprecated)]
+                self.address.error_bell();
+                return;
+            };
+            if let [only] = found.candidates.as_slice() {
+                self.set_address_text(&format!("{}{}/", found.base, only));
+                return;
+            }
+            let typed = text.chars().count() - found.base.chars().count();
+            let extends = found.common.chars().count() > typed;
+            let extended = format!("{}{}", found.base, found.common);
+            *cycle = Some(CompletionCycle { base: found.base, candidates: found.candidates, index: None });
+            if extends {
+                self.set_address_text(&extended);
+                return;
+            }
+        }
+        let Some(state) = cycle.as_mut() else { return };
+        let count = state.candidates.len();
+        let next = match (state.index, backwards) {
+            (None, false) => 0,
+            (None, true) => count - 1,
+            (Some(i), false) => (i + 1) % count,
+            (Some(i), true) => (i + count - 1) % count,
+        };
+        state.index = Some(next);
+        let shown = format!("{}{}/", state.base, state.candidates[next]);
+        drop(cycle);
+        self.set_address_text(&shown);
     }
 
     /// Forgets what was typed and gives the focus back to the list.
@@ -330,7 +425,7 @@ impl Tab {
             return;
         }
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let target = resolve_address(&text, &self.cwd.borrow(), home.as_deref());
+        let target = core_tools::address::resolve_address(&text, &self.cwd.borrow(), home.as_deref());
         match target {
             Some(path) if path.is_dir() => {
                 self.navigate(path);
@@ -1034,37 +1129,6 @@ fn add_type_ahead(view: &gtk::ColumnView, selection: &gtk::MultiSelection) {
     view.add_controller(keys);
 }
 
-/// Turns text typed into the address bar into an absolute, lexically
-/// normalised path: `~` and `~/x` use `home`, relative paths start at `cwd`,
-/// `.` and `..` are resolved without touching the file system. `None` for
-/// empty input.
-pub fn resolve_address(text: &str, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
-    use std::path::Component;
-    let text = text.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let expanded: PathBuf = if text == "~" {
-        home?.to_path_buf()
-    } else if let Some(rest) = text.strip_prefix("~/") {
-        home?.join(rest)
-    } else {
-        PathBuf::from(text)
-    };
-    let absolute = if expanded.is_absolute() { expanded } else { cwd.join(expanded) };
-    let mut out = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    Some(out)
-}
-
 /// Directories first, then case-insensitive by display name.
 fn compare(a: &glib::Object, b: &glib::Object) -> gtk::Ordering {
     let (Some(a), Some(b)) = (a.downcast_ref::<gio::FileInfo>(), b.downcast_ref::<gio::FileInfo>())
@@ -1124,8 +1188,7 @@ fn text_column(
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_address, sash_hit};
-    use std::path::{Path, PathBuf};
+    use super::sash_hit;
 
     #[test]
     fn sash_hit_has_a_little_slack_but_not_much() {
@@ -1135,24 +1198,5 @@ mod tests {
         assert!(sash_hit(100.0, 106.0, 109.0));
         assert!(!sash_hit(100.0, 106.0, 90.0));
         assert!(!sash_hit(100.0, 106.0, 120.0));
-    }
-
-    #[test]
-    fn address_resolution() {
-        let (cwd, home) = (Path::new("/work/proj"), Some(Path::new("/home/me")));
-        let r = |t: &str| resolve_address(t, cwd, home);
-        assert_eq!(r("/etc/"), Some(PathBuf::from("/etc")));
-        assert_eq!(r("  /usr//lib  "), Some(PathBuf::from("/usr/lib")));
-        assert_eq!(r("~"), Some(PathBuf::from("/home/me")));
-        assert_eq!(r("~/docs"), Some(PathBuf::from("/home/me/docs")));
-        assert_eq!(r("sub/dir"), Some(PathBuf::from("/work/proj/sub/dir")));
-        assert_eq!(r(".."), Some(PathBuf::from("/work")));
-        assert_eq!(r("./a/../b"), Some(PathBuf::from("/work/proj/b")));
-        assert_eq!(r("/a/b/../../.."), Some(PathBuf::from("/")));
-        assert_eq!(r("/"), Some(PathBuf::from("/")));
-        assert_eq!(r(""), None);
-        assert_eq!(r("   "), None);
-        // Without a home folder `~` cannot be resolved.
-        assert_eq!(resolve_address("~", cwd, None), None);
     }
 }

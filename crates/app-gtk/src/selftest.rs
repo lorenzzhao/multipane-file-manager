@@ -530,6 +530,127 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         }));
     }
     {
+        let (layout, dir) = (layout.clone(), dir.clone());
+        steps.push_back(step("address completion", 1, move |r| {
+            fs::create_dir_all(dir.join("zeta1")).unwrap();
+            fs::create_dir_all(dir.join("zeta2")).unwrap();
+            let tab = layout.panes()[0].current();
+            tab.navigate(dir.clone());
+            let d = dir.display().to_string();
+            // Typing = set_text (a change the program did not make itself).
+            let typed = |text: String| tab.address.set_text(&text);
+            let shown = || tab.address.text().to_string();
+
+            typed(format!("{d}/s"));
+            tab.complete_address(false);
+            r.check("Tab: a single match is completed with a slash", shown() == format!("{d}/sub/"), shown);
+
+            typed(format!("{d}/zet"));
+            tab.complete_address(false);
+            r.check("Tab: several matches first extend to the common prefix", shown() == format!("{d}/zeta"), shown);
+            tab.complete_address(false);
+            let first = shown();
+            tab.complete_address(false);
+            let second = shown();
+            tab.complete_address(false);
+            let wrapped = shown();
+            tab.complete_address(true);
+            let back = shown();
+            r.check(
+                "Tab cycles through the matches, wraps, and Shift+Tab goes back",
+                first == format!("{d}/zeta1/") && second == format!("{d}/zeta2/") && wrapped == first && back == second,
+                || format!("{first} {second} {wrapped} {back}"),
+            );
+
+            typed(format!("{d}/zeta"));
+            tab.complete_address(false);
+            r.check("typing resets the cycle (nothing left to extend: first match)", shown() == format!("{d}/zeta1/"), shown);
+
+            typed(format!("{d}/qqq"));
+            tab.complete_address(false);
+            r.check("Tab without a match leaves the text alone", shown() == format!("{d}/qqq"), shown);
+
+            tab.navigate(dir.clone());
+            typed("su".to_owned());
+            tab.complete_address(false);
+            r.check("Tab completes relative to the pane's folder", shown() == "sub/", shown);
+
+            // The real key path: a Tab key press reaching the address bar is consumed.
+            typed(format!("{d}/s"));
+            let controllers = tab.address.observe_controllers();
+            let mut handled = None;
+            for i in 0..controllers.n_items() {
+                let key = controllers.item(i).and_then(|o| o.downcast::<gtk::EventControllerKey>().ok());
+                if let Some(key) = key.filter(|k| k.propagation_phase() == gtk::PropagationPhase::Capture) {
+                    handled = Some(key.emit_by_name::<bool>("key-pressed", &[&gtk::gdk::Key::Tab, &0u32, &gtk::gdk::ModifierType::empty()]));
+                }
+            }
+            r.check(
+                "a Tab key press in the address bar completes and is not passed on",
+                handled == Some(true) && shown() == format!("{d}/sub/"),
+                || format!("handled={handled:?} text={}", shown()),
+            );
+            true
+        }));
+    }
+    {
+        let (layout, window) = (layout.clone(), window.clone());
+        steps.push_back(step("tab routing", 1, move |r| {
+            // The window-level key handler, called as GTK would for a key press.
+            let press = |pressed: gtk::gdk::Key| -> Option<bool> {
+                // GTK has internal key controllers too: find ours by its name.
+                let controllers = window.observe_controllers();
+                let ours = (0..controllers.n_items())
+                    .filter_map(|i| controllers.item(i).and_then(|o| o.downcast::<gtk::EventControllerKey>().ok()))
+                    .find(|k| k.name().is_some_and(|n| n == crate::SHORTCUTS_CONTROLLER))?;
+                Some(ours.emit_by_name::<bool>("key-pressed", &[&pressed, &0u32, &gtk::gdk::ModifierType::empty()]))
+            };
+            let press_tab = || press(gtk::gdk::Key::Tab);
+            let panes = layout.panes();
+            panes[0].current().focus_address();
+            let in_bar = press_tab();
+            r.check(
+                "Tab with the cursor in the address bar is not taken by the pane shortcut",
+                in_bar == Some(false) && active_pane(&window, &panes) == Some(0),
+                || format!("handled={in_bar:?} active={:?}", active_pane(&window, &panes)),
+            );
+            panes[0].current().view.grab_focus();
+            let in_list = press_tab();
+            r.check(
+                "Tab in the file list still cycles to the next pane",
+                in_list == Some(true) && active_pane(&window, &panes) == Some(1),
+                || format!("handled={in_list:?} active={:?}", active_pane(&window, &panes)),
+            );
+
+            // Backspace = parent folder, but not while typing in a text field.
+            let tab = panes[0].current();
+            let here = tab.cwd.borrow().clone();
+            tab.focus_address();
+            let in_bar = press(gtk::gdk::Key::BackSpace);
+            r.check(
+                "Backspace in the address bar edits the text instead of going up a folder",
+                in_bar == Some(false) && *tab.cwd.borrow() == here,
+                || format!("handled={in_bar:?} cwd={:?}", tab.cwd.borrow()),
+            );
+            tab.toggle_filter();
+            let in_filter = press(gtk::gdk::Key::BackSpace);
+            r.check(
+                "Backspace in the filter box edits the text instead of going up a folder",
+                in_filter == Some(false) && *tab.cwd.borrow() == here,
+                || format!("handled={in_filter:?} cwd={:?}", tab.cwd.borrow()),
+            );
+            tab.toggle_filter(); // closes the filter again and refocuses the list
+            let in_list = press(gtk::gdk::Key::BackSpace);
+            r.check(
+                "Backspace in the file list still goes up a folder",
+                in_list == Some(true) && *tab.cwd.borrow() == here.parent().unwrap(),
+                || format!("handled={in_list:?} cwd={:?}", tab.cwd.borrow()),
+            );
+            tab.navigate(here);
+            true
+        }));
+    }
+    {
         let (state, dir) = (ctx.state.clone(), dir.clone());
         steps.push_back(step("session restore", 1, move |r| {
             let s = |p: PathBuf| p.to_string_lossy().into_owned();
