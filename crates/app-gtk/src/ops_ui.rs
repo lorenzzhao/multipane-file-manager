@@ -1,9 +1,9 @@
-//! Dialogs and background execution for file operations.
+//! Dialogs and background execution for long-running work.
 //!
-//! Operations run on a worker thread; the GTK main thread polls a channel
-//! to update the progress window, so the UI never blocks.
+//! Jobs run on a worker thread; the GTK main thread polls a channel to
+//! update the progress window, so the UI never blocks.
 
-use core_ops::{Conflict, OpError, Progress, Summary};
+use core_ops::{Conflict, OpError, Options, Progress, Summary};
 use gtk::prelude::*;
 use gtk::{gio, glib};
 use std::path::PathBuf;
@@ -30,21 +30,60 @@ impl OpKind {
     }
 }
 
+/// Work for the worker thread: gets the cancel flag and a progress callback.
+pub type Job = Box<dyn FnOnce(&AtomicBool, &mut dyn FnMut(&Progress)) -> Result<Summary, OpError> + Send>;
+
 enum Msg {
     Progress(Progress),
     Done(Result<Summary, OpError>),
 }
 
-/// Starts `kind` on a worker thread and shows a progress window with Cancel.
-/// For `Delete` and `Trash`, `dest` is ignored.
-pub fn run(window: &gtk::ApplicationWindow, kind: OpKind, sources: Vec<PathBuf>, dest: PathBuf, conflict: Conflict) {
+/// Copy, move, trash or delete `sources`. `dest` is ignored for trash/delete.
+/// `verify` re-reads copied files and compares checksums.
+pub fn run(
+    window: &gtk::ApplicationWindow,
+    kind: OpKind,
+    sources: Vec<PathBuf>,
+    dest: PathBuf,
+    conflict: Conflict,
+    verify: bool,
+) {
+    let job: Job = Box::new(move |cancel, report| {
+        let opts = Options { conflict, verify };
+        match kind {
+            OpKind::Copy => core_ops::copy_with(&sources, &dest, opts, cancel, report),
+            OpKind::Move => core_ops::move_with(&sources, &dest, opts, cancel, report),
+            OpKind::Delete => core_ops::delete(&sources, cancel, report),
+            OpKind::Trash => core_ops::trash_items(&sources, cancel, report),
+        }
+    });
+    let parent = window.clone();
+    run_job(window, kind.title(), job, move |result| report_failure(&parent, &result));
+}
+
+/// Shows an error dialog unless the job succeeded or was cancelled.
+pub fn report_failure(window: &gtk::ApplicationWindow, result: &Result<Summary, OpError>) {
+    match result {
+        Ok(_) | Err(OpError::Cancelled) => {}
+        Err(e) => show_error(window, &e.to_string()),
+    }
+}
+
+/// Runs `job` on a worker thread behind a progress window with Cancel.
+/// `on_done` runs on the main thread when the job has finished.
+pub fn run_job(
+    window: &gtk::ApplicationWindow,
+    title: &str,
+    job: Job,
+    on_done: impl FnOnce(Result<Summary, OpError>) + 'static,
+) {
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<Msg>();
 
     {
         let cancel = cancel.clone();
         std::thread::spawn(move || {
-            let mut last_sent = Instant::now() - Duration::from_secs(1);
+            let mut last_sent = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
             let mut report = |p: &Progress| {
                 // Throttle: at most ~20 updates per second.
                 if last_sent.elapsed() >= Duration::from_millis(50) {
@@ -52,29 +91,15 @@ pub fn run(window: &gtk::ApplicationWindow, kind: OpKind, sources: Vec<PathBuf>,
                     let _ = tx.send(Msg::Progress(p.clone()));
                 }
             };
-            let result = match kind {
-                OpKind::Copy => core_ops::copy(&sources, &dest, conflict, &cancel, &mut report),
-                OpKind::Move => core_ops::move_items(&sources, &dest, conflict, &cancel, &mut report),
-                OpKind::Delete => core_ops::delete(&sources, &cancel, &mut report),
-                OpKind::Trash => core_ops::trash_items(&sources, &cancel, &mut report),
-            };
+            let result = job(&cancel, &mut report);
             let _ = tx.send(Msg::Done(result));
         });
     }
 
-    let dialog = gtk::Window::builder()
-        .transient_for(window)
-        .modal(true)
-        .title(kind.title())
-        .default_width(440)
-        .resizable(false)
-        .build();
-    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    vbox.set_margin_top(14);
-    vbox.set_margin_bottom(14);
-    vbox.set_margin_start(14);
-    vbox.set_margin_end(14);
-    let label = gtk::Label::new(Some(kind.title()));
+    let dialog = dialog_window(window, title, 440, 0, true);
+    dialog.set_resizable(false);
+    let vbox = padded_box(10);
+    let label = gtk::Label::new(Some(title));
     label.set_xalign(0.0);
     label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     let bar = gtk::ProgressBar::new();
@@ -103,41 +128,88 @@ pub fn run(window: &gtk::ApplicationWindow, kind: OpKind, sources: Vec<PathBuf>,
     }
     dialog.present();
 
-    let parent = window.clone();
+    let mut on_done = Some(on_done);
     glib::timeout_add_local(Duration::from_millis(50), move || loop {
         match rx.try_recv() {
             Ok(Msg::Progress(p)) => {
-                let fraction = if p.bytes_total > 0 && matches!(kind, OpKind::Copy | OpKind::Move) {
-                    p.bytes_done as f64 / p.bytes_total as f64
+                if p.bytes_total > 0 {
+                    bar.set_fraction((p.bytes_done as f64 / p.bytes_total as f64).clamp(0.0, 1.0));
                 } else if p.items_total > 0 {
-                    p.items_done as f64 / p.items_total as f64
+                    bar.set_fraction((p.items_done as f64 / p.items_total as f64).clamp(0.0, 1.0));
                 } else {
-                    0.0
-                };
-                bar.set_fraction(fraction.clamp(0.0, 1.0));
-                bar.set_text(Some(&format!("{} / {} items", p.items_done, p.items_total)));
-                label.set_text(&p.current.to_string_lossy());
+                    bar.pulse();
+                }
+                if p.items_total > 0 {
+                    bar.set_text(Some(&format!("{} / {} items", p.items_done, p.items_total)));
+                } else if p.items_done > 0 {
+                    bar.set_text(Some(&format!("{} items", p.items_done)));
+                }
+                if !p.current.as_os_str().is_empty() {
+                    label.set_text(&p.current.to_string_lossy());
+                }
             }
             Ok(Msg::Done(result)) => {
                 dialog.destroy();
-                match result {
-                    Ok(_) | Err(OpError::Cancelled) => {}
-                    Err(e) => show_error(&parent, &e.to_string()),
+                if let Some(done) = on_done.take() {
+                    done(result);
                 }
                 return glib::ControlFlow::Break;
             }
             Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
             Err(mpsc::TryRecvError::Disconnected) => {
                 dialog.destroy();
-                show_error(&parent, "The operation stopped unexpectedly.");
+                if let Some(done) = on_done.take() {
+                    done(Err(OpError::Invalid("The operation stopped unexpectedly.".into())));
+                }
                 return glib::ControlFlow::Break;
             }
         }
     });
 }
 
+pub fn padded_box(spacing: i32) -> gtk::Box {
+    let vbox = gtk::Box::new(gtk::Orientation::Vertical, spacing);
+    vbox.set_margin_top(12);
+    vbox.set_margin_bottom(12);
+    vbox.set_margin_start(12);
+    vbox.set_margin_end(12);
+    vbox
+}
+
+pub fn dialog_window(parent: &gtk::ApplicationWindow, title: &str, width: i32, height: i32, modal: bool) -> gtk::Window {
+    gtk::Window::builder()
+        .transient_for(parent)
+        .modal(modal)
+        .title(title)
+        .default_width(width)
+        .default_height(height)
+        .build()
+}
+
+/// Escape closes the window.
+pub fn close_on_escape(window: &gtk::Window) {
+    let weak = window.downgrade();
+    let keys = gtk::EventControllerKey::new();
+    keys.connect_key_pressed(move |_, key, _, _| {
+        if key == gtk::gdk::Key::Escape {
+            if let Some(window) = weak.upgrade() {
+                window.destroy();
+            }
+            glib::Propagation::Stop
+        } else {
+            glib::Propagation::Proceed
+        }
+    });
+    window.add_controller(keys);
+}
+
 pub fn show_error(window: &gtk::ApplicationWindow, detail: &str) {
     let dialog = gtk::AlertDialog::builder().message("Operation failed").detail(detail).build();
+    dialog.show(Some(window));
+}
+
+pub fn show_info(window: &gtk::ApplicationWindow, message: &str, detail: &str) {
+    let dialog = gtk::AlertDialog::builder().message(message).detail(detail).build();
     dialog.show(Some(window));
 }
 
@@ -194,20 +266,12 @@ pub fn ask_text(
     initial: &str,
     on_ok: impl Fn(String) + 'static,
 ) {
-    let dialog = gtk::Window::builder()
-        .transient_for(window)
-        .modal(true)
-        .title(title)
-        .default_width(380)
-        .resizable(false)
-        .build();
-    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 10);
-    vbox.set_margin_top(14);
-    vbox.set_margin_bottom(14);
-    vbox.set_margin_start(14);
-    vbox.set_margin_end(14);
+    let dialog = dialog_window(window, title, 380, 0, true);
+    dialog.set_resizable(false);
+    let vbox = padded_box(10);
     let label = gtk::Label::new(Some(prompt));
     label.set_xalign(0.0);
+    label.set_wrap(true);
     let entry = gtk::Entry::builder().text(initial).hexpand(true).activates_default(true).build();
     let ok = gtk::Button::with_label("OK");
     ok.add_css_class("suggested-action");
@@ -235,20 +299,7 @@ pub fn ask_text(
             on_ok(text);
         });
     }
-    // Escape cancels.
-    let keys = gtk::EventControllerKey::new();
-    {
-        let dialog = dialog.clone();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            if key == gtk::gdk::Key::Escape {
-                dialog.destroy();
-                glib::Propagation::Stop
-            } else {
-                glib::Propagation::Proceed
-            }
-        });
-    }
-    dialog.add_controller(keys);
+    close_on_escape(&dialog);
 
     dialog.present();
     entry.grab_focus();

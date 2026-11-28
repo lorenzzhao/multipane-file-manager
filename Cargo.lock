@@ -14,6 +14,7 @@ version = "0.1.0"
 dependencies = [
  "core-config",
  "core-ops",
+ "core-tools",
  "gtk4",
 ]
 

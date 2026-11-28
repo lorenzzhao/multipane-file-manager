@@ -13,4 +13,5 @@ path = "src/main.rs"
 [dependencies]
 core-config = { path = "../core-config" }
 core-ops = { path = "../core-ops" }
-gtk = { package = "gtk4", version = "0.9", features = ["v4_10"] }
+core-tools = { path = "../core-tools" }
+gtk = { package = "gtk4", version = "0.9", features = ["v4_12"] }

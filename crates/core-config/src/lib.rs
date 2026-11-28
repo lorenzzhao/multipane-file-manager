@@ -10,10 +10,29 @@ use std::path::{Path, PathBuf};
 
 pub const APP_DIR: &str = "multipane-file-manager";
 
+/// A user-defined command run on the selection. The command is an argument
+/// list, never a shell line, so file names cannot inject shell syntax.
+///
+/// Placeholders inside an argument: `{file}` (first selected file),
+/// `{dir}` (current folder), `{other}` (folder of the other pane). An
+/// argument that is exactly `{files}` expands to all selected files.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UserAction {
+    pub name: String,
+    pub command: Vec<String>,
+    /// Optional GTK accelerator, e.g. `<Control>e`.
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub show_hidden: bool,
+    /// Re-read and compare every copied file (slower, safer).
+    pub verify_after_copy: bool,
+    /// User-defined commands, `[[actions]]` tables in the config file.
+    pub actions: Vec<UserAction>,
     /// Action name -> key accelerator (GTK syntax, e.g. `<Control>h`).
     pub keybindings: BTreeMap<String, String>,
 }
@@ -34,11 +53,25 @@ impl Default for Config {
             ("close_tab", "<Control>w"),
             ("next_tab", "<Control>Page_Down"),
             ("prev_tab", "<Control>Page_Up"),
+            ("filter", "<Control>f"),
+            ("view", "F3"),
+            ("find", "<Alt>F7"),
+            ("multi_rename", "<Control>m"),
+            ("compare", "<Control><Shift>d"),
+            ("checksum", "<Control>g"),
+            ("bookmark_add", "<Control>d"),
+            ("bookmarks", "<Control>b"),
+            ("mounts", "<Control><Shift>m"),
+            ("connect", "<Control>k"),
+            ("open_with", "<Control>o"),
+            ("user_actions", "F9"),
+            ("pack", "<Control><Shift>p"),
+            ("extract", "<Control><Shift>e"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
-        Self { show_hidden: false, keybindings }
+        Self { show_hidden: false, verify_after_copy: false, actions: Vec::new(), keybindings }
     }
 }
 
@@ -66,6 +99,10 @@ impl Config {
         if let Some(v) = user.show_hidden {
             cfg.show_hidden = v;
         }
+        if let Some(v) = user.verify_after_copy {
+            cfg.verify_after_copy = v;
+        }
+        cfg.actions = user.actions.unwrap_or_default();
         // User keybindings override individual defaults instead of replacing all of them.
         cfg.keybindings.extend(user.keybindings.unwrap_or_default());
         Ok(cfg)
@@ -89,9 +126,111 @@ impl Config {
     }
 }
 
+/// Expands a [`UserAction`] command template into an argument list.
+///
+/// An argument that is exactly `{file}`, `{dir}` or `{other}` becomes that
+/// path unchanged (also for non-UTF-8 paths); exactly `{files}` becomes all
+/// selected files. Placeholders embedded in longer arguments are replaced
+/// using the lossy UTF-8 form of the path.
+///
+/// Returns `None` if the template is empty or needs a selected file
+/// (`{file}`/`{files}`) but none is selected.
+pub fn expand_command(
+    template: &[String],
+    files: &[PathBuf],
+    dir: &Path,
+    other: &Path,
+) -> Option<Vec<std::ffi::OsString>> {
+    use std::ffi::OsString;
+    if template.is_empty() {
+        return None;
+    }
+    let needs_file = template.iter().any(|a| a.contains("{file}") || a.contains("{files}"));
+    if needs_file && files.is_empty() {
+        return None;
+    }
+    let first = files.first().map(PathBuf::as_path).unwrap_or_else(|| Path::new(""));
+    let mut out: Vec<OsString> = Vec::new();
+    for arg in template {
+        match arg.as_str() {
+            "{files}" => out.extend(files.iter().map(|f| f.as_os_str().to_owned())),
+            "{file}" => out.push(first.as_os_str().to_owned()),
+            "{dir}" => out.push(dir.as_os_str().to_owned()),
+            "{other}" => out.push(other.as_os_str().to_owned()),
+            _ => out.push(
+                arg.replace("{file}", &first.to_string_lossy())
+                    .replace("{dir}", &dir.to_string_lossy())
+                    .replace("{other}", &other.to_string_lossy())
+                    .into(),
+            ),
+        }
+    }
+    Some(out)
+}
+
+const RECENT_LIMIT: usize = 20;
+
+/// Saved folders plus the most recently visited ones, stored in
+/// `bookmarks.toml` next to the config file.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Bookmarks {
+    pub bookmarks: Vec<String>,
+    pub recent: Vec<String>,
+}
+
+impl Bookmarks {
+    pub fn default_path() -> Option<PathBuf> {
+        Config::default_path().map(|p| p.with_file_name("bookmarks.toml"))
+    }
+
+    /// A missing or unreadable file yields empty bookmarks: losing a hotlist
+    /// must never stop the program from starting.
+    pub fn load(path: &Path) -> Self {
+        fs::read_to_string(path).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    /// Writes atomically (temp file + rename).
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let text = toml::to_string_pretty(self).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, path)
+    }
+
+    pub fn is_bookmarked(&self, folder: &str) -> bool {
+        self.bookmarks.iter().any(|b| b == folder)
+    }
+
+    /// Returns false if the folder was already bookmarked.
+    pub fn add(&mut self, folder: &str) -> bool {
+        if self.is_bookmarked(folder) {
+            return false;
+        }
+        self.bookmarks.push(folder.to_owned());
+        true
+    }
+
+    pub fn remove(&mut self, folder: &str) {
+        self.bookmarks.retain(|b| b != folder);
+    }
+
+    /// Most recent first, no duplicates, capped.
+    pub fn push_recent(&mut self, folder: &str) {
+        self.recent.retain(|r| r != folder);
+        self.recent.insert(0, folder.to_owned());
+        self.recent.truncate(RECENT_LIMIT);
+    }
+}
+
 #[derive(Deserialize)]
 struct PartialConfig {
     show_hidden: Option<bool>,
+    verify_after_copy: Option<bool>,
+    actions: Option<Vec<UserAction>>,
     keybindings: Option<BTreeMap<String, String>>,
 }
 
@@ -114,6 +253,71 @@ mod tests {
         assert_eq!(cfg.keybindings["parent_dir"], "<Alt>Up");
         assert_eq!(cfg.keybindings["toggle_hidden"], "<Control>h");
         assert_eq!(cfg.keybindings["new_action"], "F9");
+    }
+
+    #[test]
+    fn user_actions_and_verify_flag_parse() {
+        let cfg = Config::parse(
+            "verify_after_copy = true\n[[actions]]\nname = \"Edit\"\ncommand = [\"gedit\", \"{files}\"]\nkey = \"<Control>e\"\n\n[[actions]]\nname = \"Term\"\ncommand = [\"xterm\"]\n",
+        )
+        .unwrap();
+        assert!(cfg.verify_after_copy);
+        assert_eq!(cfg.actions.len(), 2);
+        assert_eq!(cfg.actions[0].command, ["gedit", "{files}"]);
+        assert_eq!(cfg.actions[0].key.as_deref(), Some("<Control>e"));
+        assert_eq!(cfg.actions[1].key, None);
+    }
+
+    #[test]
+    fn expand_command_placeholders() {
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let files = vec![PathBuf::from("/d/a b.txt"), PathBuf::from("/d/c.txt")];
+        let (dir, other) = (Path::new("/d"), Path::new("/o"));
+        let args = expand_command(&t(&["ed", "{files}", "--to={other}"]), &files, dir, other).unwrap();
+        assert_eq!(args, ["ed", "/d/a b.txt", "/d/c.txt", "--to=/o"]);
+        let args = expand_command(&t(&["x", "{file}", "{dir}"]), &files, dir, other).unwrap();
+        assert_eq!(args, ["x", "/d/a b.txt", "/d"]);
+        // A file name with shell syntax stays a single, literal argument.
+        let evil = vec![PathBuf::from("/d/; rm -rf ~")];
+        let args = expand_command(&t(&["x", "{file}"]), &evil, dir, other).unwrap();
+        assert_eq!(args, ["x", "/d/; rm -rf ~"]);
+        // Needs a file but none selected, or empty template.
+        assert!(expand_command(&t(&["x", "{file}"]), &[], dir, other).is_none());
+        assert!(expand_command(&t(&["x", "{dir}"]), &[], dir, other).is_some());
+        assert!(expand_command(&[], &files, dir, other).is_none());
+    }
+
+    #[test]
+    fn bookmarks_add_remove_and_recent_order() {
+        let mut b = Bookmarks::default();
+        assert!(b.add("/a"));
+        assert!(!b.add("/a"));
+        assert!(b.add("/b"));
+        b.remove("/a");
+        assert_eq!(b.bookmarks, ["/b"]);
+
+        for i in 0..30 {
+            b.push_recent(&format!("/r{i}"));
+        }
+        b.push_recent("/r25");
+        assert_eq!(b.recent.len(), 20);
+        assert_eq!(b.recent[0], "/r25");
+        assert_eq!(b.recent.iter().filter(|r| *r == "/r25").count(), 1);
+    }
+
+    #[test]
+    fn bookmarks_save_and_load_round_trip() {
+        let dir = std::env::temp_dir().join(format!("mpfm-bm-{}", std::process::id()));
+        let path = dir.join("bookmarks.toml");
+        let mut b = Bookmarks::default();
+        b.add("/home/x/docs");
+        b.push_recent("/tmp");
+        b.save(&path).unwrap();
+        assert_eq!(Bookmarks::load(&path), b);
+        std::fs::write(&path, "this is [not toml").unwrap();
+        assert_eq!(Bookmarks::load(&path), Bookmarks::default());
+        assert_eq!(Bookmarks::load(&dir.join("missing.toml")), Bookmarks::default());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

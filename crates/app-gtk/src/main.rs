@@ -1,267 +1,24 @@
 //! GTK4 front end: two panes with tabs, keyboard driven.
 //!
-//! Directory listing currently uses GTK's own `DirectoryList`; file
-//! operations go through `core-ops`.
+//! Folder listing uses GTK's `DirectoryList`; long-running work goes
+//! through `core-ops` / `core-tools` on a worker thread.
 
 mod ops_ui;
+mod pane;
+mod places_ui;
+mod selftest;
+mod tools_ui;
 
 use core_config::Config;
 use core_ops::Conflict;
 use gtk::prelude::*;
-use gtk::{gdk, gio, glib};
-use std::cell::{Cell, RefCell};
+use gtk::{gdk, glib};
+use ops_ui::OpKind;
+use pane::{ActionCtx, AppState, Pane, Tab};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use ops_ui::OpKind;
-
 const APP_ID: &str = "org.multipane.FileManager";
-const ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,\
-standard::size,standard::is-hidden,time::modified";
-
-/// One folder view (a tab inside a pane).
-struct Tab {
-    root: gtk::Box,
-    title: gtk::Label,
-    view: gtk::ColumnView,
-    label: gtk::Label,
-    list: gtk::DirectoryList,
-    filter: gtk::CustomFilter,
-    selection: gtk::MultiSelection,
-    cwd: RefCell<PathBuf>,
-}
-
-impl Tab {
-    fn new(start: PathBuf, show_hidden: Rc<Cell<bool>>) -> Rc<Self> {
-        let list = gtk::DirectoryList::new(Some(ATTRIBUTES), Some(&gio::File::for_path(&start)));
-        // Pick up changes made by file operations and other programs.
-        list.set_monitored(true);
-
-        let filter = gtk::CustomFilter::new(move |obj| {
-            show_hidden.get()
-                || !obj
-                    .downcast_ref::<gio::FileInfo>()
-                    .map(|info| info.is_hidden())
-                    .unwrap_or(false)
-        });
-        let filtered = gtk::FilterListModel::new(Some(list.clone()), Some(filter.clone()));
-        let sorted = gtk::SortListModel::new(Some(filtered), Some(gtk::CustomSorter::new(compare)));
-        let selection = gtk::MultiSelection::new(Some(sorted));
-
-        let view = gtk::ColumnView::new(Some(selection.clone()));
-        view.set_hexpand(true);
-        view.set_vexpand(true);
-        view.set_show_row_separators(false);
-        view.append_column(&text_column("Name", true, |i| i.display_name().to_string()));
-        view.append_column(&text_column("Size", false, size_text));
-        view.append_column(&text_column("Modified", false, modified_text));
-
-        let label = gtk::Label::new(None);
-        label.set_xalign(0.0);
-        label.set_ellipsize(gtk::pango::EllipsizeMode::Start);
-        label.set_margin_start(6);
-        label.set_margin_end(6);
-        label.set_margin_top(4);
-        label.set_margin_bottom(4);
-
-        let scrolled = gtk::ScrolledWindow::builder().child(&view).vexpand(true).build();
-        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        root.append(&label);
-        root.append(&scrolled);
-
-        let title = gtk::Label::new(Some(&tab_title(&start)));
-        title.set_max_width_chars(20);
-        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-
-        let pane = Rc::new(Tab {
-            root,
-            title,
-            view,
-            label,
-            list,
-            filter,
-            selection,
-            cwd: RefCell::new(start.clone()),
-        });
-        pane.label.set_text(&start.to_string_lossy());
-
-        // Enter / double click on a directory opens it.
-        let weak = Rc::downgrade(&pane);
-        pane.view.connect_activate(move |view, position| {
-            let Some(pane) = weak.upgrade() else { return };
-            let info = view
-                .model()
-                .and_then(|m| m.item(position))
-                .and_downcast::<gio::FileInfo>();
-            if let Some(info) = info {
-                if info.file_type() == gio::FileType::Directory {
-                    let target = pane.cwd.borrow().join(info.name());
-                    pane.navigate(target);
-                }
-            }
-        });
-
-        pane
-    }
-
-    fn navigate(&self, target: PathBuf) {
-        self.list.set_file(Some(&gio::File::for_path(&target)));
-        self.label.set_text(&target.to_string_lossy());
-        self.title.set_text(&tab_title(&target));
-        *self.cwd.borrow_mut() = target;
-    }
-
-    fn go_parent(&self) {
-        let parent = self.cwd.borrow().parent().map(|p| p.to_path_buf());
-        if let Some(parent) = parent {
-            self.navigate(parent);
-        }
-    }
-
-    /// Full paths of the selected rows, in display order.
-    fn selected_paths(&self) -> Vec<PathBuf> {
-        let cwd = self.cwd.borrow();
-        (0..self.selection.n_items())
-            .filter(|&i| self.selection.is_selected(i))
-            .filter_map(|i| self.selection.item(i).and_downcast::<gio::FileInfo>())
-            .map(|info| cwd.join(info.name()))
-            .collect()
-    }
-
-    fn refilter(&self) {
-        self.filter.changed(gtk::FilterChange::Different);
-    }
-}
-
-fn tab_title(path: &std::path::Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "/".to_owned())
-}
-
-/// A pane: a notebook of tabs. Notebook page index == index in `tabs`.
-struct Pane {
-    root: gtk::Notebook,
-    tabs: RefCell<Vec<Rc<Tab>>>,
-    show_hidden: Rc<Cell<bool>>,
-}
-
-impl Pane {
-    fn new(start: PathBuf, show_hidden: Rc<Cell<bool>>) -> Rc<Self> {
-        let root = gtk::Notebook::new();
-        root.set_scrollable(true);
-        root.set_show_tabs(false);
-        let pane = Rc::new(Pane { root, tabs: RefCell::new(Vec::new()), show_hidden });
-        pane.add_tab(start);
-        pane
-    }
-
-    fn add_tab(&self, path: PathBuf) {
-        let tab = Tab::new(path, self.show_hidden.clone());
-        let index = self.root.append_page(&tab.root, Some(&tab.title));
-        self.tabs.borrow_mut().push(tab.clone());
-        self.root.set_show_tabs(self.tabs.borrow().len() > 1);
-        self.root.set_current_page(Some(index));
-        // The page is only mapped after this call returns.
-        glib::idle_add_local_once(move || {
-            tab.view.grab_focus();
-        });
-    }
-
-    fn current_index(&self) -> usize {
-        let last = self.tabs.borrow().len().saturating_sub(1);
-        (self.root.current_page().unwrap_or(0) as usize).min(last)
-    }
-
-    fn current(&self) -> Rc<Tab> {
-        self.tabs.borrow()[self.current_index()].clone()
-    }
-
-    /// Closes the current tab; the last remaining tab is never closed.
-    fn close_tab(&self) {
-        if self.tabs.borrow().len() <= 1 {
-            return;
-        }
-        let index = self.current_index();
-        self.root.remove_page(Some(index as u32));
-        self.tabs.borrow_mut().remove(index);
-        self.root.set_show_tabs(self.tabs.borrow().len() > 1);
-        self.current().view.grab_focus();
-    }
-
-    /// Switches tab by `step` (wraps around).
-    fn cycle_tab(&self, step: isize) {
-        let len = self.tabs.borrow().len() as isize;
-        let next = (self.current_index() as isize + step).rem_euclid(len);
-        self.root.set_current_page(Some(next as u32));
-        self.current().view.grab_focus();
-    }
-
-    fn refilter(&self) {
-        self.tabs.borrow().iter().for_each(|t| t.refilter());
-    }
-}
-
-/// Directories first, then case-insensitive by display name.
-fn compare(a: &glib::Object, b: &glib::Object) -> gtk::Ordering {
-    let (Some(a), Some(b)) = (a.downcast_ref::<gio::FileInfo>(), b.downcast_ref::<gio::FileInfo>())
-    else {
-        return gtk::Ordering::Equal;
-    };
-    let a_dir = a.file_type() == gio::FileType::Directory;
-    let b_dir = b.file_type() == gio::FileType::Directory;
-    b_dir
-        .cmp(&a_dir)
-        .then_with(|| a.display_name().to_lowercase().cmp(&b.display_name().to_lowercase()))
-        .into()
-}
-
-fn size_text(info: &gio::FileInfo) -> String {
-    if info.file_type() == gio::FileType::Directory {
-        String::new()
-    } else {
-        glib::format_size(info.size() as u64).to_string()
-    }
-}
-
-fn modified_text(info: &gio::FileInfo) -> String {
-    info.modification_date_time()
-        .and_then(|dt| dt.format("%Y-%m-%d %H:%M").ok())
-        .map(|s| s.to_string())
-        .unwrap_or_default()
-}
-
-fn text_column(
-    title: &str,
-    expand: bool,
-    text: impl Fn(&gio::FileInfo) -> String + 'static,
-) -> gtk::ColumnViewColumn {
-    let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(|_, item| {
-        let item = item.downcast_ref::<gtk::ListItem>().expect("ListItem");
-        let label = gtk::Label::new(None);
-        label.set_xalign(0.0);
-        label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        item.set_child(Some(&label));
-    });
-    factory.connect_bind(move |_, item| {
-        let item = item.downcast_ref::<gtk::ListItem>().expect("ListItem");
-        if let (Some(info), Some(label)) = (
-            item.item().and_downcast::<gio::FileInfo>(),
-            item.child().and_downcast::<gtk::Label>(),
-        ) {
-            label.set_text(&text(&info));
-        }
-    });
-    let column = gtk::ColumnViewColumn::new(Some(title), Some(factory));
-    column.set_resizable(true);
-    column.set_expand(expand);
-    column
-}
-
-fn accelerator(config: &Config, action: &str) -> Option<(gdk::Key, gdk::ModifierType)> {
-    config.keybindings.get(action).and_then(|s| gtk::accelerator_parse(s))
-}
 
 #[derive(Clone, Copy)]
 enum Action {
@@ -278,10 +35,26 @@ enum Action {
     CloseTab,
     NextTab,
     PrevTab,
+    Filter,
+    View,
+    Find,
+    MultiRename,
+    Compare,
+    Checksum,
+    BookmarkAdd,
+    Bookmarks,
+    Mounts,
+    Connect,
+    OpenWith,
+    UserActions,
+    Pack,
+    Extract,
+    /// Index into `Config::actions`.
+    User(usize),
 }
 
 /// Action -> name used in the `[keybindings]` config table.
-const ACTIONS: [(Action, &str); 13] = [
+const ACTIONS: [(Action, &str); 27] = [
     (Action::ToggleHidden, "toggle_hidden"),
     (Action::ParentDir, "parent_dir"),
     (Action::SwitchPane, "switch_pane"),
@@ -295,7 +68,25 @@ const ACTIONS: [(Action, &str); 13] = [
     (Action::CloseTab, "close_tab"),
     (Action::NextTab, "next_tab"),
     (Action::PrevTab, "prev_tab"),
+    (Action::Filter, "filter"),
+    (Action::View, "view"),
+    (Action::Find, "find"),
+    (Action::MultiRename, "multi_rename"),
+    (Action::Compare, "compare"),
+    (Action::Checksum, "checksum"),
+    (Action::BookmarkAdd, "bookmark_add"),
+    (Action::Bookmarks, "bookmarks"),
+    (Action::Mounts, "mounts"),
+    (Action::Connect, "connect"),
+    (Action::OpenWith, "open_with"),
+    (Action::UserActions, "user_actions"),
+    (Action::Pack, "pack"),
+    (Action::Extract, "extract"),
 ];
+
+fn accelerator(binding: &str) -> Option<(gdk::Key, gdk::ModifierType)> {
+    gtk::accelerator_parse(binding)
+}
 
 /// Index of the pane that currently holds keyboard focus.
 fn active_pane(window: &gtk::ApplicationWindow, panes: &[Rc<Pane>]) -> Option<usize> {
@@ -304,30 +95,48 @@ fn active_pane(window: &gtk::ApplicationWindow, panes: &[Rc<Pane>]) -> Option<us
 }
 
 fn valid_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+    core_tools::rename::is_valid_file_name(name)
 }
 
-fn perform(action: Action, window: &gtk::ApplicationWindow, panes: &[Rc<Pane>], show_hidden: &Cell<bool>) {
-    let active = active_pane(window, panes);
-    let current = active.unwrap_or(0);
-    let src = panes[current].current();
-    let dst = panes[(current + 1) % panes.len()].current();
+fn perform(action: Action, ctx: &ActionCtx) {
+    let window = &ctx.window;
+    let src = ctx.src();
+    let dst = ctx.dst();
 
     match action {
         Action::ToggleHidden => {
-            show_hidden.set(!show_hidden.get());
-            panes.iter().for_each(|p| p.refilter());
+            ctx.state.show_hidden.set(!ctx.state.show_hidden.get());
+            ctx.panes.iter().for_each(|p| p.refilter());
         }
         Action::ParentDir => src.go_parent(),
         Action::SwitchPane => {
-            panes[active.map_or(0, |i| (i + 1) % panes.len())].current().view.grab_focus();
+            ctx.panes[(ctx.active + 1) % ctx.panes.len()].current().view.grab_focus();
         }
-        Action::Copy => transfer(window, OpKind::Copy, &src, &dst),
-        Action::Move => transfer(window, OpKind::Move, &src, &dst),
-        Action::NewTab => panes[current].add_tab(src.cwd.borrow().clone()),
-        Action::CloseTab => panes[current].close_tab(),
-        Action::NextTab => panes[current].cycle_tab(1),
-        Action::PrevTab => panes[current].cycle_tab(-1),
+        Action::Copy => transfer(ctx, OpKind::Copy, &src, &dst),
+        Action::Move => transfer(ctx, OpKind::Move, &src, &dst),
+        Action::NewTab => ctx.panes[ctx.active].add_tab(src.cwd.borrow().clone()),
+        Action::CloseTab => ctx.panes[ctx.active].close_tab(),
+        Action::NextTab => ctx.panes[ctx.active].cycle_tab(1),
+        Action::PrevTab => ctx.panes[ctx.active].cycle_tab(-1),
+        Action::Filter => src.toggle_filter(),
+        Action::View => tools_ui::view_file(ctx),
+        Action::Find => tools_ui::find_dialog(ctx),
+        Action::MultiRename => tools_ui::multi_rename(ctx),
+        Action::Compare => tools_ui::compare_panes(ctx),
+        Action::Checksum => tools_ui::checksums(ctx),
+        Action::BookmarkAdd => places_ui::add_bookmark(ctx),
+        Action::Bookmarks => places_ui::bookmarks_dialog(ctx),
+        Action::Mounts => places_ui::mounts_dialog(ctx),
+        Action::Connect => places_ui::connect_dialog(ctx),
+        Action::OpenWith => tools_ui::open_with(ctx),
+        Action::UserActions => tools_ui::user_actions_menu(ctx),
+        Action::Pack => tools_ui::pack(ctx),
+        Action::Extract => tools_ui::extract(ctx),
+        Action::User(index) => {
+            if let Some(user_action) = ctx.state.config.actions.get(index) {
+                tools_ui::run_user_action(ctx, user_action);
+            }
+        }
         Action::MakeDir => {
             let cwd = src.cwd.borrow().clone();
             let win = window.clone();
@@ -364,7 +173,7 @@ fn perform(action: Action, window: &gtk::ApplicationWindow, panes: &[Rc<Pane>], 
                 return;
             }
             let cwd = src.cwd.borrow().clone();
-            ops_ui::run(window, OpKind::Trash, sources, cwd, Conflict::Skip);
+            ops_ui::run(window, OpKind::Trash, sources, cwd, Conflict::Skip, false);
         }
         Action::Delete => {
             let sources = src.selected_paths();
@@ -387,14 +196,14 @@ fn perform(action: Action, window: &gtk::ApplicationWindow, panes: &[Rc<Pane>], 
                 &format!("Permanently delete {} item(s)?", sources.len()),
                 &detail,
                 "Delete",
-                move || ops_ui::run(&win, OpKind::Delete, sources, cwd, Conflict::Skip),
+                move || ops_ui::run(&win, OpKind::Delete, sources, cwd, Conflict::Skip, false),
             );
         }
     }
 }
 
 /// Copy or move the selection of `src` into the folder shown in `dst`.
-fn transfer(window: &gtk::ApplicationWindow, kind: OpKind, src: &Tab, dst: &Tab) {
+fn transfer(ctx: &ActionCtx, kind: OpKind, src: &Tab, dst: &Tab) {
     let sources = src.selected_paths();
     let dest = dst.cwd.borrow().clone();
     if sources.is_empty() || dest == *src.cwd.borrow() {
@@ -406,31 +215,17 @@ fn transfer(window: &gtk::ApplicationWindow, kind: OpKind, src: &Tab, dst: &Tab)
         .filter(|name| dest.join(name).symlink_metadata().is_ok())
         .map(|name| name.to_string_lossy().into_owned())
         .collect();
-    let win = window.clone();
-    let start = move |conflict: Conflict| ops_ui::run(&win, kind, sources, dest, conflict);
+    let win = ctx.window.clone();
+    let verify = ctx.state.config.verify_after_copy;
+    let start = move |conflict: Conflict| ops_ui::run(&win, kind, sources, dest, conflict, verify);
     if conflicts.is_empty() {
         start(Conflict::Skip);
     } else {
-        ops_ui::choose_conflict(window, &conflicts, start);
+        ops_ui::choose_conflict(&ctx.window, &conflicts, start);
     }
 }
 
-fn build_ui(app: &gtk::Application) {
-    let config = match Config::default_path() {
-        Some(path) => Config::load(&path).unwrap_or_else(|e| {
-            eprintln!("mpfm: {e}; using defaults");
-            Config::default()
-        }),
-        None => Config::default(),
-    };
-
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
-    let show_hidden = Rc::new(Cell::new(config.show_hidden));
-    let panes = [
-        Pane::new(home.clone(), show_hidden.clone()),
-        Pane::new(home, show_hidden.clone()),
-    ];
-
+fn make_window(app: &gtk::Application, panes: &[Rc<Pane>]) -> gtk::ApplicationWindow {
     let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
     paned.set_start_child(Some(&panes[0].root));
     paned.set_end_child(Some(&panes[1].root));
@@ -439,45 +234,92 @@ fn build_ui(app: &gtk::Application) {
     paned.set_shrink_start_child(false);
     paned.set_shrink_end_child(false);
 
-    let window = gtk::ApplicationWindow::builder()
+    gtk::ApplicationWindow::builder()
         .application(app)
         .title("multipane-file-manager")
         .default_width(1100)
         .default_height(700)
         .child(&paned)
-        .build();
+        .build()
+}
 
-    // Keyboard handling: capture phase so it works regardless of the focused child.
-    let bindings: Vec<(Action, gdk::Key, gdk::ModifierType)> = ACTIONS
+fn build_ui(app: &gtk::Application, state: &Rc<AppState>) {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+    let panes = vec![Pane::new(home.clone(), state.clone()), Pane::new(home, state.clone())];
+
+    let window = make_window(app, &panes);
+
+    // Built-in actions first, then user-defined ones that have a key.
+    let mut bindings: Vec<(Action, gdk::Key, gdk::ModifierType)> = ACTIONS
         .iter()
-        .filter_map(|(action, name)| accelerator(&config, name).map(|(k, m)| (*action, k, m)))
+        .filter_map(|(action, name)| {
+            let binding = state.config.keybindings.get(*name)?;
+            accelerator(binding).map(|(k, m)| (*action, k, m))
+        })
         .collect();
+    for (index, user_action) in state.config.actions.iter().enumerate() {
+        match user_action.key.as_deref().and_then(accelerator) {
+            Some((key, mods)) => bindings.push((Action::User(index), key, mods)),
+            None if user_action.key.is_some() => {
+                eprintln!("mpfm: invalid key for action \"{}\"", user_action.name)
+            }
+            None => {}
+        }
+    }
+
+    // Capture phase so shortcuts work regardless of the focused child.
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let panes_for_keys = panes.clone();
     let window_weak = window.downgrade();
-    keys.connect_key_pressed(move |_, key, _, state| {
-        let state = state & gtk::accelerator_get_default_mod_mask();
+    let state = state.clone();
+    keys.connect_key_pressed(move |_, key, _, modifiers| {
+        let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
         let action = bindings
             .iter()
-            .find(|(_, k, m)| *k == key.to_lower() && *m == state)
+            .find(|(_, k, m)| *k == key.to_lower() && *m == modifiers)
             .map(|(action, _, _)| *action);
         match (action, window_weak.upgrade()) {
             (Some(action), Some(window)) => {
-                perform(action, &window, &panes_for_keys, &show_hidden);
+                let active = active_pane(&window, &panes).unwrap_or(0);
+                let ctx = ActionCtx { window, panes: panes.clone(), state: state.clone(), active };
+                perform(action, &ctx);
                 glib::Propagation::Stop
             }
             _ => glib::Propagation::Proceed,
         }
     });
     window.add_controller(keys);
-
     window.present();
-    panes[0].current().view.grab_focus();
 }
 
 fn main() -> glib::ExitCode {
+    let selftest = std::env::var_os("MPFM_SELFTEST").is_some();
+    if selftest {
+        // Isolated config and cache: the self-test must not touch the user's files.
+        let sandbox = std::env::temp_dir().join(format!("mpfm-selftest-home-{}", std::process::id()));
+        std::env::set_var("XDG_CONFIG_HOME", sandbox.join("config"));
+        std::env::set_var("XDG_CACHE_HOME", sandbox.join("cache"));
+    }
+    let config = match Config::default_path() {
+        Some(path) => Config::load(&path).unwrap_or_else(|e| {
+            eprintln!("mpfm: {e}; using defaults");
+            Config::default()
+        }),
+        None => Config::default(),
+    };
+    let state = AppState::new(config);
+
     let app = gtk::Application::builder().application_id(APP_ID).build();
-    app.connect_activate(build_ui);
+    {
+        let state = state.clone();
+        app.connect_activate(move |app| {
+            if selftest {
+                selftest::start(app, &state)
+            } else {
+                build_ui(app, &state)
+            }
+        });
+    }
+    app.connect_shutdown(move |_| state.shutdown());
     app.run()
 }
