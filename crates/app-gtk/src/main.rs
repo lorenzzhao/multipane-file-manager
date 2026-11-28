@@ -26,6 +26,7 @@ const APP_ID: &str = "org.multipane.FileManager";
 enum Action {
     ToggleHidden,
     ParentDir,
+    FocusAddress,
     NextPane,
     PrevPane,
     NewPair,
@@ -100,7 +101,7 @@ const fn info(action: Action, name: &'static str, label: &'static str, menu: Men
     ActionInfo { action, name, label, menu, group }
 }
 
-const ACTIONS: [ActionInfo; 34] = [
+const ACTIONS: [ActionInfo; 35] = [
     // File
     info(Action::MakeDir, "make_dir", "New folder", Menu::File, 0),
     info(Action::Rename, "rename", "Rename", Menu::File, 0),
@@ -128,6 +129,7 @@ const ACTIONS: [ActionInfo; 34] = [
     info(Action::ClosePair, "close_pair", "Close pair of panes", Menu::View, 2),
     // Go
     info(Action::ParentDir, "parent_dir", "Parent folder", Menu::Go, 0),
+    info(Action::FocusAddress, "focus_address", "Edit address", Menu::Go, 0),
     info(Action::Bookmarks, "bookmarks", "Bookmarks...", Menu::Go, 1),
     info(Action::BookmarkAdd, "bookmark_add", "Bookmark this folder", Menu::Go, 1),
     info(Action::Mounts, "mounts", "Places and devices...", Menu::Go, 2),
@@ -193,6 +195,36 @@ fn active_pane(window: &gtk::ApplicationWindow, panes: &[Rc<Pane>]) -> Option<us
     panes.iter().position(|p| focus.is_ancestor(&p.root) || focus == p.root)
 }
 
+/// While a text field has the focus, only shortcuts with Ctrl/Alt/Super and
+/// the function keys stay active. Plain keys (Backspace, Tab, Delete, ...)
+/// and Shift+key belong to the text field.
+fn binding_allowed_while_typing(key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
+    let command = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK;
+    if modifiers.intersects(command) {
+        return true;
+    }
+    matches!(
+        key,
+        gdk::Key::F1
+            | gdk::Key::F2
+            | gdk::Key::F3
+            | gdk::Key::F4
+            | gdk::Key::F5
+            | gdk::Key::F6
+            | gdk::Key::F7
+            | gdk::Key::F8
+            | gdk::Key::F9
+            | gdk::Key::F10
+            | gdk::Key::F11
+            | gdk::Key::F12
+    )
+}
+
+/// True if the keyboard focus is in a text field (address bar, filter, dialog entry).
+fn typing_in_text_field(window: &gtk::ApplicationWindow) -> bool {
+    gtk::prelude::GtkWindowExt::focus(window).is_some_and(|w| w.dynamic_cast_ref::<gtk::Editable>().is_some())
+}
+
 fn valid_name(name: &str) -> bool {
     core_tools::rename::is_valid_file_name(name)
 }
@@ -208,6 +240,7 @@ fn perform(action: Action, ctx: &ActionCtx) {
             ctx.panes.iter().for_each(|p| p.refilter());
         }
         Action::ParentDir => src.go_parent(),
+        Action::FocusAddress => src.focus_address(),
         Action::NextPane => {
             ctx.panes[(ctx.active + 1) % ctx.panes.len()].current().view.grab_focus();
         }
@@ -478,6 +511,9 @@ fn build_ui(app: &gtk::Application, state: &Rc<AppState>) {
             .find(|(_, k, m)| *k == pressed && *m == modifiers)
             .map(|(action, _, _)| *action);
         match (action, window_weak.upgrade()) {
+            (Some(_), Some(window)) if typing_in_text_field(&window) && !binding_allowed_while_typing(pressed, modifiers) => {
+                glib::Propagation::Proceed
+            }
             (Some(action), Some(window)) => {
                 perform(action, &ctx_for(&window, &layout_for_keys, &state));
                 glib::Propagation::Stop
@@ -533,4 +569,25 @@ fn main() -> glib::ExitCode {
     }
     app.connect_shutdown(move |_| state.shutdown());
     app.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typing_keeps_only_command_shortcuts_and_function_keys() {
+        let none = gdk::ModifierType::empty();
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+        // Editing keys must reach the text field.
+        assert!(!binding_allowed_while_typing(gdk::Key::BackSpace, none));
+        assert!(!binding_allowed_while_typing(gdk::Key::Tab, none));
+        assert!(!binding_allowed_while_typing(gdk::Key::Tab, gdk::ModifierType::SHIFT_MASK));
+        assert!(!binding_allowed_while_typing(gdk::Key::Delete, none));
+        // Commands still work while typing.
+        assert!(binding_allowed_while_typing(gdk::Key::l, ctrl));
+        assert!(binding_allowed_while_typing(gdk::Key::t, ctrl));
+        assert!(binding_allowed_while_typing(gdk::Key::F5, none));
+        assert!(binding_allowed_while_typing(gdk::Key::F8, gdk::ModifierType::SHIFT_MASK));
+    }
 }

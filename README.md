@@ -12,7 +12,10 @@ Panes come in left/right pairs; pairs are stacked vertically (up to 8).
 - Full keyboard control; configurable keybindings
 - The pane with the focus has a thick accent frame and a filled path bar;
   tabs are separate bordered shapes
-- Double click on a sash restores 50:50 (left/right) or equal row heights
+- Editable address bar per pane (Ctrl+L): type a folder (absolute, relative,
+  `~`, `..`) or an sftp:// / smb:// / ftp:// address, Enter opens, Esc cancels
+- Double click on a sash: left/right back to 50:50; between rows, the two
+  neighbouring panes get equal height and the other rows stay as they are
 - Copy, move, rename, new folder, trash (F8) or permanent delete (Shift+F8),
   with background progress, cancel, skip / keep both / overwrite, and optional
   verify-after-copy (SHA-256)
@@ -62,7 +65,8 @@ mount dialog; never put one in the address.
 | Ctrl+Shift+W | close the current pair (the last one stays) |
 | F1 | keyboard shortcuts (all actions with their keys) |
 | Ctrl+Q | quit |
-| Double click on a sash | left/right: back to 50:50; between rows: equal heights |
+| Ctrl+L | edit the address bar of the current pane |
+| Double click on a sash | left/right: back to 50:50; between rows: the two neighbouring panes get equal height |
 | Ctrl+H | toggle hidden files |
 | Ctrl+F | quick filter (Esc closes) |
 | F5 / F6 | copy / move selection to the other pane of the same pair |
@@ -101,7 +105,7 @@ parent_dir = "<Alt>Up"
 # prev_pane, new_pair, close_pair, delete, delete_permanent, rename, new_tab, close_tab, next_tab, prev_tab,
 # filter, view, find, multi_rename, compare, checksum, bookmark_add, bookmarks,
 # mounts, connect, open_with, user_actions, pack, extract, add_to_archive,
-# quit, shortcuts
+# focus_address, quit, shortcuts
 
 [[actions]]
 name = "Edit in gedit"
@@ -121,6 +125,9 @@ Bookmarks and recent folders are stored in `bookmarks.toml`, the layout in
 - Content search folds case for ASCII only and skips binary files and files
   over 32 MiB.
 - Sync copies newer and missing files; it never deletes.
+- While a text field has the focus (address bar, filter, dialogs), plain keys
+  such as Backspace and Tab edit text; only Ctrl/Alt shortcuts and F-keys
+  still act.
 - Pack, extract, copy and move always target the other pane of the active
   pair. Folders that no longer exist are replaced by your home folder when
   restoring.

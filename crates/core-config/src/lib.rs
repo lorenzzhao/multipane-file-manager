@@ -73,6 +73,7 @@ impl Default for Config {
             ("prev_pane", "<Shift>Tab"),
             ("new_pair", "<Control>n"),
             ("close_pair", "<Control><Shift>w"),
+            ("focus_address", "<Control>l"),
             ("quit", "<Control>q"),
             ("shortcuts", "F1"),
         ]

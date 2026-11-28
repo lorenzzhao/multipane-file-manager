@@ -165,7 +165,8 @@ pub struct Tab {
     pub root: gtk::Box,
     pub title: gtk::Label,
     pub view: gtk::ColumnView,
-    label: gtk::Label,
+    /// Editable path bar: Enter opens the typed folder, Esc restores it.
+    pub address: gtk::Entry,
     list: gtk::DirectoryList,
     filter: gtk::CustomFilter,
     filter_entry: gtk::SearchEntry,
@@ -209,10 +210,12 @@ impl Tab {
         view.append_column(&text_column("Modified", false, modified_text));
         add_type_ahead(&view, &selection);
 
-        let label = gtk::Label::new(None);
-        label.set_xalign(0.0);
-        label.set_ellipsize(gtk::pango::EllipsizeMode::Start);
-        label.add_css_class("pane-path");
+        let address = gtk::Entry::new();
+        address.set_has_frame(false);
+        address.set_hexpand(true);
+        address.set_width_chars(1);
+        address.add_css_class("pane-path");
+        address.set_tooltip_text(Some("Address: Ctrl+L to edit, Enter to open, Esc to cancel"));
 
         let filter_entry = gtk::SearchEntry::new();
         filter_entry.set_placeholder_text(Some("Filter (Esc to close)"));
@@ -227,7 +230,7 @@ impl Tab {
 
         let scrolled = gtk::ScrolledWindow::builder().child(&view).vexpand(true).build();
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        root.append(&label);
+        root.append(&address);
         root.append(&filter_entry);
         root.append(&scrolled);
 
@@ -240,7 +243,7 @@ impl Tab {
             root,
             title,
             view,
-            label,
+            address,
             list,
             filter,
             filter_entry,
@@ -249,7 +252,7 @@ impl Tab {
             state,
             archive_origin: RefCell::new(None),
         });
-        tab.label.set_text(&start.to_string_lossy());
+        tab.address.set_text(&start.to_string_lossy());
 
         // Enter / double click opens a folder, an archive or a file.
         let weak = Rc::downgrade(&tab);
@@ -276,15 +279,79 @@ impl Tab {
             }
         });
 
+        // Address bar: Enter opens, Esc cancels.
+        let weak = Rc::downgrade(&tab);
+        tab.address.connect_activate(move |_| {
+            if let Some(tab) = weak.upgrade() {
+                tab.open_address();
+            }
+        });
+        let weak = Rc::downgrade(&tab);
+        let escape = gtk::EventControllerKey::new();
+        escape.connect_key_pressed(move |_, key, _, _| {
+            if key != gdk::Key::Escape {
+                return glib::Propagation::Proceed;
+            }
+            if let Some(tab) = weak.upgrade() {
+                tab.cancel_address();
+            }
+            glib::Propagation::Stop
+        });
+        tab.address.add_controller(escape);
+
         tab
+    }
+
+    /// Ctrl+L: put the cursor into the address bar with the path selected.
+    pub fn focus_address(&self) {
+        self.address.grab_focus();
+        self.address.select_region(0, -1);
+    }
+
+    /// Forgets what was typed and gives the focus back to the list.
+    pub fn cancel_address(&self) {
+        self.address.set_text(&self.cwd.borrow().to_string_lossy());
+        self.address.set_position(-1);
+        self.view.grab_focus();
+    }
+
+    /// Opens what is typed in the address bar: a folder, a file's folder, or
+    /// an sftp://, smb://, ftp:// location. Anything else is reported and
+    /// the text stays for correction.
+    pub fn open_address(self: &Rc<Self>) {
+        let text = self.address.text().to_string();
+        let Some(window) = self.window() else { return };
+        if text.trim().is_empty() {
+            return self.cancel_address();
+        }
+        if crate::places_ui::is_server_address(text.trim()) {
+            crate::places_ui::connect_to(&window, self.clone(), &text);
+            self.view.grab_focus();
+            return;
+        }
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let target = resolve_address(&text, &self.cwd.borrow(), home.as_deref());
+        match target {
+            Some(path) if path.is_dir() => {
+                self.navigate(path);
+                self.view.grab_focus();
+            }
+            Some(path) if path.is_file() => {
+                if let Some(parent) = path.parent() {
+                    self.navigate(parent.to_path_buf());
+                    self.view.grab_focus();
+                }
+            }
+            _ => ops_ui::show_error(&window, &format!("No such folder: {}", text.trim())),
+        }
     }
 
     /// Marks the path bar of the pane that has the keyboard focus.
     pub fn set_active(&self, active: bool) {
         if active {
-            self.label.add_css_class("pane-active");
+            self.address.add_css_class("pane-active");
         } else {
-            self.label.remove_css_class("pane-active");
+            self.address.remove_css_class("pane-active");
         }
     }
 
@@ -306,7 +373,8 @@ impl Tab {
 
     pub fn navigate(&self, target: PathBuf) {
         self.list.set_file(Some(&gio::File::for_path(&target)));
-        self.label.set_text(&target.to_string_lossy());
+        self.address.set_text(&target.to_string_lossy());
+        self.address.set_position(-1);
         self.title.set_text(&tab_title(&target));
         self.state.record_recent(&target);
         if self.filter_entry.is_visible() {
@@ -521,19 +589,34 @@ pub struct Layout {
     last_active: Cell<usize>,
 }
 
-/// Accent colours of the current theme: named colours if the theme has them.
+/// The first of `names` that the theme defines (as `@name`), else `fallback`.
 #[allow(deprecated)]
-fn accent_colors(widget: &gtk::Widget) -> (String, String) {
+fn named_color(widget: &gtk::Widget, names: &[&str], fallback: &str) -> String {
     let context = widget.style_context();
-    for (bg, fg) in [("accent_bg_color", "accent_fg_color"), ("theme_selected_bg_color", "theme_selected_fg_color")] {
-        if context.lookup_color(bg).is_some() && context.lookup_color(fg).is_some() {
-            return (format!("@{bg}"), format!("@{fg}"));
-        }
-    }
-    ("#3584e4".to_owned(), "#ffffff".to_owned())
+    names
+        .iter()
+        .find(|name| context.lookup_color(name).is_some())
+        .map_or_else(|| fallback.to_owned(), |name| format!("@{name}"))
 }
 
-fn pane_css(accent_bg: &str, accent_fg: &str) -> String {
+struct Palette {
+    accent_bg: String,
+    accent_fg: String,
+    view_bg: String,
+    view_fg: String,
+}
+
+fn palette(widget: &gtk::Widget) -> Palette {
+    Palette {
+        accent_bg: named_color(widget, &["accent_bg_color", "theme_selected_bg_color"], "#3584e4"),
+        accent_fg: named_color(widget, &["accent_fg_color", "theme_selected_fg_color"], "#ffffff"),
+        view_bg: named_color(widget, &["view_bg_color", "theme_base_color"], "#ffffff"),
+        view_fg: named_color(widget, &["view_fg_color", "theme_text_color"], "#000000"),
+    }
+}
+
+fn pane_css(p: &Palette) -> String {
+    let (accent_bg, accent_fg, view_bg, view_fg) = (&p.accent_bg, &p.accent_fg, &p.view_bg, &p.view_fg);
     format!(
         "
         /* The pane with the keyboard focus: thick accent frame and a filled path bar. */
@@ -541,6 +624,22 @@ fn pane_css(accent_bg: &str, accent_fg: &str) -> String {
         .pane-frame.pane-active {{ border-color: {accent_bg}; }}
         .pane-path {{ padding: 4px 6px; color: alpha(currentColor, 0.75); }}
         .pane-path.pane-active {{ background-color: {accent_bg}; color: {accent_fg}; font-weight: bold; }}
+        /* The path bar is a text entry: flat like a label until it has the focus. */
+        entry.pane-path {{
+            min-height: 0;
+            border-radius: 0;
+            border: none;
+            box-shadow: none;
+            outline: none;
+            background-color: transparent;
+        }}
+        entry.pane-path.pane-active {{ background-color: {accent_bg}; color: {accent_fg}; }}
+        entry.pane-path:focus-within {{
+            background-color: {view_bg};
+            color: {view_fg};
+            font-weight: normal;
+            box-shadow: inset 0 0 0 2px {accent_bg};
+        }}
 
         /* Tabs as separate, bordered shapes. */
         .pane-frame > header.top {{
@@ -584,9 +683,8 @@ fn install_css(widget: &gtk::Widget) {
         return;
     }
     let Some(display) = gdk::Display::default() else { return };
-    let (accent_bg, accent_fg) = accent_colors(widget);
     let provider = gtk::CssProvider::new();
-    provider.load_from_string(&pane_css(&accent_bg, &accent_fg));
+    provider.load_from_string(&pane_css(&palette(widget)));
     #[allow(deprecated)]
     gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
 }
@@ -821,6 +919,58 @@ impl Layout {
     }
 }
 
+/// The next vertical divider inside `widget`, if it is one (rows are nested:
+/// divider i has row i as start child and either row i+1 or divider i+1 as end child).
+fn nested_divider(widget: Option<gtk::Widget>) -> Option<gtk::Paned> {
+    widget?.downcast::<gtk::Paned>().ok().filter(|p| p.orientation() == gtk::Orientation::Vertical)
+}
+
+/// Makes the pair above and the pair below a vertical sash equally tall,
+/// leaving all other rows as they are.
+///
+/// A paned rescales its stored position in proportion whenever its own size
+/// changes. Shrinking or growing the area below this sash therefore moves
+/// every divider below it. To end up with the intended sizes, each of those
+/// dividers gets the position that the rescaling turns into the wanted one.
+fn halve_around_sash(divider: &gtk::Paned) {
+    let (Some(start), Some(end)) = (divider.start_child(), divider.end_child()) else { return };
+    let next = nested_divider(Some(end.clone()));
+    let above = start.height();
+    let below = match &next {
+        Some(next) => next.start_child().map_or(0, |c| c.height()),
+        None => end.height(),
+    };
+    let (Some(a), Some(b)) = (start.compute_bounds(divider), end.compute_bounds(divider)) else { return };
+    let sash = ((b.y() - (a.y() + a.height())).round() as i32).max(0);
+    if above <= 0 || below <= 0 {
+        return;
+    }
+    let half = (above + below) / 2;
+
+    // Dividers below this one, with the size and position they have now.
+    let mut below_dividers = Vec::new();
+    let mut cursor = next;
+    while let Some(p) = cursor {
+        cursor = nested_divider(p.end_child());
+        below_dividers.push((p.height(), p.position(), p));
+    }
+
+    divider.set_position(half);
+    // Size that the first divider below will have after this change.
+    let mut new_total = divider.height() - half - sash;
+    for (i, (old_total, old_position, paned)) in below_dividers.iter().enumerate() {
+        // The first one must end up at `half`, the others where they are.
+        let wanted = if i == 0 { half } else { *old_position };
+        let to_set = if *old_total > 0 && new_total > 0 {
+            (wanted as f64 * *old_total as f64 / new_total as f64).round() as i32
+        } else {
+            wanted
+        };
+        paned.set_position(to_set);
+        new_total = new_total - wanted - sash;
+    }
+}
+
 /// `row0 / (row1 / (row2 ...))` as nested vertical paned widgets.
 fn chain(rows: &[gtk::Widget], dividers: &mut Vec<gtk::Paned>) -> gtk::Widget {
     match rows {
@@ -833,9 +983,8 @@ fn chain(rows: &[gtk::Widget], dividers: &mut Vec<gtk::Paned>) -> gtk::Widget {
             divider.set_shrink_start_child(false);
             divider.set_shrink_end_child(false);
             divider.set_vexpand(true);
-            // Double click: this row gets its equal share of the space below the divider above.
-            let remaining = rows.len() as i32;
-            add_sash_reset(&divider, move |paned| paned.set_position(paned.height() / remaining));
+            // Double click: the two panes next to the sash get equal heights.
+            add_sash_reset(&divider, halve_around_sash);
             divider.set_start_child(Some(first));
             dividers.push(divider.clone());
             let inner = chain(rest, dividers);
@@ -883,6 +1032,37 @@ fn add_type_ahead(view: &gtk::ColumnView, selection: &gtk::MultiSelection) {
         glib::Propagation::Stop
     });
     view.add_controller(keys);
+}
+
+/// Turns text typed into the address bar into an absolute, lexically
+/// normalised path: `~` and `~/x` use `home`, relative paths start at `cwd`,
+/// `.` and `..` are resolved without touching the file system. `None` for
+/// empty input.
+pub fn resolve_address(text: &str, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    use std::path::Component;
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let expanded: PathBuf = if text == "~" {
+        home?.to_path_buf()
+    } else if let Some(rest) = text.strip_prefix("~/") {
+        home?.join(rest)
+    } else {
+        PathBuf::from(text)
+    };
+    let absolute = if expanded.is_absolute() { expanded } else { cwd.join(expanded) };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Some(out)
 }
 
 /// Directories first, then case-insensitive by display name.
@@ -944,7 +1124,8 @@ fn text_column(
 
 #[cfg(test)]
 mod tests {
-    use super::sash_hit;
+    use super::{resolve_address, sash_hit};
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn sash_hit_has_a_little_slack_but_not_much() {
@@ -954,5 +1135,24 @@ mod tests {
         assert!(sash_hit(100.0, 106.0, 109.0));
         assert!(!sash_hit(100.0, 106.0, 90.0));
         assert!(!sash_hit(100.0, 106.0, 120.0));
+    }
+
+    #[test]
+    fn address_resolution() {
+        let (cwd, home) = (Path::new("/work/proj"), Some(Path::new("/home/me")));
+        let r = |t: &str| resolve_address(t, cwd, home);
+        assert_eq!(r("/etc/"), Some(PathBuf::from("/etc")));
+        assert_eq!(r("  /usr//lib  "), Some(PathBuf::from("/usr/lib")));
+        assert_eq!(r("~"), Some(PathBuf::from("/home/me")));
+        assert_eq!(r("~/docs"), Some(PathBuf::from("/home/me/docs")));
+        assert_eq!(r("sub/dir"), Some(PathBuf::from("/work/proj/sub/dir")));
+        assert_eq!(r(".."), Some(PathBuf::from("/work")));
+        assert_eq!(r("./a/../b"), Some(PathBuf::from("/work/proj/b")));
+        assert_eq!(r("/a/b/../../.."), Some(PathBuf::from("/")));
+        assert_eq!(r("/"), Some(PathBuf::from("/")));
+        assert_eq!(r(""), None);
+        assert_eq!(r("   "), None);
+        // Without a home folder `~` cannot be resolved.
+        assert_eq!(resolve_address("~", cwd, None), None);
     }
 }

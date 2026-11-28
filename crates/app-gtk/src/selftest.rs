@@ -4,7 +4,7 @@
 
 use crate::ops_ui::{self, OpKind};
 use crate::pane::{ActionCtx, AppState, Layout};
-use crate::{active_pane, gaction_name, perform, Action, ACTIONS};
+use crate::{active_pane, gaction_name, perform, typing_in_text_field, Action, ACTIONS};
 use core_config::{PairSession, PaneSession, Session};
 use core_ops::Conflict;
 use gtk::glib;
@@ -358,7 +358,9 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
     {
         let (layout, window, dir) = (layout.clone(), window.clone(), dir.clone());
         steps.push_back(step("sash double click", 1, move |r| {
-            // Two pairs are needed for a vertical sash.
+            // Three pairs: two sashes, so that the rows outside the two
+            // neighbouring panes can be checked as well.
+            layout.add_pair_below(0, dir.clone(), dir.join("dest"));
             layout.add_pair_below(0, dir.clone(), dir.join("dest"));
             // Lay the tree out by hand: a hidden window gets no frames.
             let content = window.child().expect("content");
@@ -372,11 +374,45 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             let width = row.width();
             r.check("double click on a left/right sash restores 50:50", clicked && (row.position() - width / 2).abs() <= 2, || format!("clicked={clicked} pos={} width={width}", row.position()));
 
-            let divider = layout.divider_paned(0).expect("divider");
-            divider.set_position(120);
-            let clicked = double_click_sash(&divider);
-            let height = divider.height();
-            r.check("double click on a vertical sash restores equal heights", clicked && (divider.position() - height / 2).abs() <= 2, || format!("clicked={clicked} pos={} height={height}", divider.position()));
+            let relayout = || {
+                for _ in 0..2 {
+                    content.allocate(w, h, -1, None);
+                }
+            };
+            relayout();
+            let (d0, d1) = (layout.divider_paned(0).expect("d0"), layout.divider_paned(1).expect("d1"));
+            let last_row_height = |d: &gtk::Paned| d.end_child().map_or(0, |c| c.height());
+            // Row 0 = 100 px, row 1 = 300 px, row 2 = the rest.
+            d0.set_position(100);
+            d1.set_position(300);
+            relayout();
+            let last_before = last_row_height(&d1);
+            // Minimum row heights may have limited what we asked for: use what the rows really have.
+            let (row0, row1) = (d0.start_child().unwrap().height(), d1.start_child().unwrap().height());
+            let expected = (row0 + row1) / 2;
+            let clicked = double_click_sash(&d0);
+            relayout();
+            r.check(
+                "double click on the first row sash: row 0 and row 1 get equal height",
+                clicked && (d0.position() - expected).abs() <= 2 && (d1.position() - expected).abs() <= 2,
+                || format!("clicked={clicked} d0={} d1={} (expected {expected}/{expected} from {row0}/{row1})", d0.position(), d1.position()),
+            );
+            r.check(
+                "... and the row below them keeps its height",
+                (last_row_height(&d1) - last_before).abs() <= 3,
+                || format!("{} -> {}", last_before, last_row_height(&d1)),
+            );
+
+            // Last sash: its end child is the last row itself, not another divider.
+            d1.set_position(100);
+            relayout();
+            let (above, below) = (100, last_row_height(&d1));
+            let clicked = double_click_sash(&d1);
+            r.check(
+                "double click on the last sash: the two neighbouring rows get equal height",
+                clicked && (d1.position() - (above + below) / 2).abs() <= 2,
+                || format!("clicked={clicked} pos={} expected {}", d1.position(), (above + below) / 2),
+            );
 
             // A double click that is not on the sash must do nothing.
             row.set_position(150);
@@ -391,6 +427,44 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                 }
             }
             r.check("double click inside a pane does not move the sash", row.position() == 150, || format!("pos={}", row.position()));
+            true
+        }));
+    }
+    {
+        let (layout, window, dir) = (layout.clone(), window.clone(), dir.clone());
+        steps.push_back(step("sash with four rows", 1, move |r| {
+            while layout.pair_count() < 4 {
+                layout.add_pair_below(0, dir.clone(), dir.join("dest"));
+            }
+            let content = window.child().expect("content");
+            let (w, h) = window.default_size();
+            let relayout = || {
+                for _ in 0..2 {
+                    content.allocate(w, h, -1, None);
+                }
+            };
+            relayout();
+            let row_height = |i: usize| layout.panes()[i * 2].root.height();
+            // Uneven rows so that nothing is accidentally equal.
+            layout.divider_paned(0).unwrap().set_position(250);
+            layout.divider_paned(1).unwrap().set_position(120);
+            layout.divider_paned(2).unwrap().set_position(150);
+            relayout();
+            let before: Vec<i32> = (0..4).map(row_height).collect();
+            let expected = (before[0] + before[1]) / 2;
+            let clicked = double_click_sash(&layout.divider_paned(0).unwrap());
+            relayout();
+            let after: Vec<i32> = (0..4).map(row_height).collect();
+            r.check(
+                "four rows: the sash after row 0 equalizes rows 0 and 1",
+                clicked && (after[0] - expected).abs() <= 3 && (after[1] - expected).abs() <= 3,
+                || format!("before {before:?} after {after:?} expected {expected}"),
+            );
+            r.check(
+                "four rows: rows 2 and 3 keep their heights",
+                (after[2] - before[2]).abs() <= 3 && (after[3] - before[3]).abs() <= 3,
+                || format!("before {before:?} after {after:?}"),
+            );
             true
         }));
     }
@@ -419,6 +493,39 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             r.check("menu action 'new pair' adds a pair", layout.pair_count() == 2, || format!("{} pairs", layout.pair_count()));
             gtk::prelude::ActionGroupExt::activate_action(&window, "close-pair", None);
             r.check("menu action 'close pair' removes it again", layout.pair_count() == 1, || format!("{} pairs", layout.pair_count()));
+            true
+        }));
+    }
+    {
+        let (layout, window, dir, make_ctx) = (layout.clone(), window.clone(), dir.clone(), make_ctx.clone());
+        steps.push_back(step("address bar", 1, move |r| {
+            let tab = layout.panes()[0].current();
+            let go = |text: &str| {
+                tab.address.set_text(text);
+                tab.address.emit_by_name::<()>("activate", &[]);
+            };
+            tab.navigate(dir.clone());
+            go("sub");
+            r.check("address bar: a relative folder opens", *tab.cwd.borrow() == dir.join("sub"), || format!("{:?}", tab.cwd.borrow()));
+            go("..");
+            r.check("address bar: .. goes up", *tab.cwd.borrow() == dir, || format!("{:?}", tab.cwd.borrow()));
+            go(&format!("{}/dest/", dir.display()));
+            r.check("address bar: an absolute folder with trailing slash opens", *tab.cwd.borrow() == dir.join("dest"), || format!("{:?}", tab.cwd.borrow()));
+            go(&dir.join("A.txt").to_string_lossy());
+            r.check("address bar: a file path opens its folder", *tab.cwd.borrow() == dir, || format!("{:?}", tab.cwd.borrow()));
+            tab.address.set_text("/no/such/folder/here");
+            tab.address.emit_by_name::<()>("activate", &[]);
+            r.check(
+                "address bar: a bad path changes nothing and keeps the text for correction",
+                *tab.cwd.borrow() == dir && tab.address.text() == "/no/such/folder/here",
+                || format!("{:?} {:?}", tab.cwd.borrow(), tab.address.text()),
+            );
+            tab.cancel_address();
+            r.check("address bar: Esc restores the current folder", tab.address.text().as_str() == dir.to_string_lossy(), || format!("{:?}", tab.address.text()));
+            layout.panes()[0].current().view.grab_focus();
+            perform(Action::FocusAddress, &make_ctx(0));
+            let focused = gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|w| w.is_ancestor(&tab.address) || w == tab.address);
+            r.check("Ctrl+L puts the focus into the address bar", focused && typing_in_text_field(&window), String::new);
             true
         }));
     }

@@ -191,7 +191,43 @@ pub fn mounts_dialog(ctx: &ActionCtx) {
     list.grab_focus();
 }
 
-/// Ctrl+K: mount an SFTP, SMB or FTP location and browse it.
+/// True for addresses that need mounting first (sftp://, smb://, ftp://).
+pub fn is_server_address(address: &str) -> bool {
+    ["sftp://", "smb://", "ftp://"].iter().any(|scheme| address.starts_with(scheme))
+}
+
+/// Mounts the server location `address` through GVfs and shows it in `tab`.
+pub fn connect_to(window: &gtk::ApplicationWindow, tab: Rc<crate::pane::Tab>, address: &str) {
+    let address = address.trim().to_owned();
+    if !is_server_address(&address) || address.contains(char::is_whitespace) {
+        return ops_ui::show_error(window, "Use an address starting with sftp://, smb:// or ftp://");
+    }
+    let file = gio::File::for_uri(&address);
+    let operation = gtk::MountOperation::new(Some(window));
+    let (file_after, window) = (file.clone(), window.clone());
+    file.mount_enclosing_volume(gio::MountMountFlags::NONE, Some(&operation), gio::Cancellable::NONE, move |result| {
+        let usable = match &result {
+            Ok(()) => true,
+            Err(e) => e.matches(gio::IOErrorEnum::AlreadyMounted),
+        };
+        if !usable {
+            if let Err(e) = result {
+                ops_ui::show_error(&window, &e.to_string());
+            }
+            return;
+        }
+        match file_after.path() {
+            Some(path) => tab.navigate(path),
+            None => ops_ui::show_error(
+                &window,
+                "Connected, but the location has no local path. Install gvfs-fuse and log in again.",
+            ),
+        }
+    });
+}
+
+/// Ctrl+K: ask for a server address and open it. (The address bar of a pane
+/// accepts the same addresses.)
 pub fn connect_dialog(ctx: &ActionCtx) {
     let tab = ctx.src();
     let window = ctx.window.clone();
@@ -200,34 +236,6 @@ pub fn connect_dialog(ctx: &ActionCtx) {
         "Connect to server",
         "Address, e.g. sftp://user@host/path or smb://server/share\n(do not put a password in the address, you will be asked for it)",
         "sftp://",
-        move |address| {
-            let address = address.trim().to_owned();
-            let scheme_ok = ["sftp://", "smb://", "ftp://"].iter().any(|s| address.starts_with(s));
-            if !scheme_ok || address.contains(char::is_whitespace) {
-                return ops_ui::show_error(&window, "Use an address starting with sftp://, smb:// or ftp://");
-            }
-            let file = gio::File::for_uri(&address);
-            let operation = gtk::MountOperation::new(Some(&window));
-            let (file_after, tab, window) = (file.clone(), tab.clone(), window.clone());
-            file.mount_enclosing_volume(gio::MountMountFlags::NONE, Some(&operation), gio::Cancellable::NONE, move |result| {
-                let usable = match &result {
-                    Ok(()) => true,
-                    Err(e) => e.matches(gio::IOErrorEnum::AlreadyMounted),
-                };
-                if !usable {
-                    if let Err(e) = result {
-                        ops_ui::show_error(&window, &e.to_string());
-                    }
-                    return;
-                }
-                match file_after.path() {
-                    Some(path) => tab.navigate(path),
-                    None => ops_ui::show_error(
-                        &window,
-                        "Connected, but the location has no local path. Install gvfs-fuse and log in again.",
-                    ),
-                }
-            });
-        },
+        move |address| connect_to(&window, tab.clone(), &address),
     );
 }

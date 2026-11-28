@@ -174,6 +174,33 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>, out_dir: &Path) {
         let out = out.clone();
         script.push_back((6, Box::new(move || render_dialog(title, &out.join(file)))));
     }
+    // Address bar in edit mode (Ctrl+L), with a half-typed path.
+    script.push_back((3, {
+        let (make_ctx, layout) = (make_ctx.clone(), layout.clone());
+        Box::new(move || {
+            perform(Action::FocusAddress, &make_ctx(0));
+            let entry = layout.panes()[0].current().address.clone();
+            entry.set_text(&format!("{}/doc", entry.text()));
+            entry.set_position(-1);
+        })
+    }));
+    script.push_back((4, {
+        let (window, layout, out) = (window.clone(), layout.clone(), out.clone());
+        Box::new(move || {
+            let (w, h) = window.default_size();
+            let content = window.child().expect("window content");
+            for _ in 0..2 {
+                content.allocate(w, h, -1, None);
+            }
+            layout.equalize_now();
+            if let Err(e) = render(&content, w, h, &out.join("8-address-edit.png")) {
+                println!("failed: {e}");
+            }
+            // Back to the list so the next picture shows the normal state.
+            layout.panes()[0].current().cancel_address();
+        })
+    }));
+
     // New pair, to show three rows.
     script.push_back((3, {
         let make_ctx = make_ctx.clone();
