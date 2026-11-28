@@ -9,6 +9,7 @@ mod pane;
 mod places_ui;
 mod screenshot;
 mod selftest;
+mod stress;
 mod tools_ui;
 
 use core_config::Config;
@@ -228,6 +229,45 @@ fn typing_in_text_field(window: &gtk::ApplicationWindow) -> bool {
     gtk::prelude::GtkWindowExt::focus(window).is_some_and(|w| w.dynamic_cast_ref::<gtk::Editable>().is_some())
 }
 
+/// Refuses `what` if `tab` shows the read-only copy of an archive: anything
+/// done there would only change the temporary extraction and be lost.
+fn refuse_in_archive_view(ctx: &ActionCtx, tab: &Tab, what: &str) -> bool {
+    if !tab.in_archive_view() {
+        return false;
+    }
+    ops_ui::show_info(
+        &ctx.window,
+        "This is a read-only view of an archive",
+        &format!(
+            "{what} would only change a temporary copy and be lost.\n\
+             Use \"Add to zip archive\" (Ctrl+Shift+A) to put files into a .zip, or extract the archive first."
+        ),
+    );
+    true
+}
+
+/// Renames `path` to `new_name` (a file name in the same folder).
+///
+/// `shown` is the name the dialog was opened with. A name that is not valid
+/// UTF-8 is shown with replacement characters, so confirming it untouched
+/// must do nothing rather than rename the file to the mangled text.
+fn rename_to(path: &std::path::Path, shown: &str, new_name: &str) -> Result<(), String> {
+    if new_name == shown {
+        return Ok(());
+    }
+    if !valid_name(new_name) {
+        return Err("That is not a valid name.".into());
+    }
+    let target = path.with_file_name(new_name);
+    if target == path {
+        return Ok(());
+    }
+    if target.symlink_metadata().is_ok() {
+        return Err(format!("{new_name} already exists."));
+    }
+    std::fs::rename(path, &target).map_err(|e| e.to_string())
+}
+
 fn valid_name(name: &str) -> bool {
     core_tools::rename::is_valid_file_name(name)
 }
@@ -284,18 +324,33 @@ fn perform(action: Action, ctx: &ActionCtx) {
         Action::Connect => places_ui::connect_dialog(ctx),
         Action::OpenWith => tools_ui::open_with(ctx),
         Action::UserActions => tools_ui::user_actions_menu(ctx),
-        Action::Pack => tools_ui::pack(ctx),
-        Action::Extract => tools_ui::extract(ctx),
+        Action::Pack => {
+            if !refuse_in_archive_view(ctx, &dst, "Saving an archive there") {
+                tools_ui::pack(ctx)
+            }
+        }
+        Action::Extract => {
+            if !refuse_in_archive_view(ctx, &dst, "Extracting there") {
+                tools_ui::extract(ctx)
+            }
+        }
         Action::Quit => window.close(),
         Action::Shortcuts => show_shortcuts(ctx),
         Action::About => show_about(window),
-        Action::AddToArchive => tools_ui::add_to_archive(ctx),
+        Action::AddToArchive => {
+            if !refuse_in_archive_view(ctx, &dst, "Changing an archive there") {
+                tools_ui::add_to_archive(ctx)
+            }
+        }
         Action::User(index) => {
             if let Some(user_action) = ctx.state.config.actions.get(index) {
                 tools_ui::run_user_action(ctx, user_action);
             }
         }
         Action::MakeDir => {
+            if refuse_in_archive_view(ctx, &src, "Creating a folder") {
+                return;
+            }
             let cwd = src.cwd.borrow().clone();
             let win = window.clone();
             ops_ui::ask_text(window, "New folder", "Folder name:", "", move |name| {
@@ -307,27 +362,24 @@ fn perform(action: Action, ctx: &ActionCtx) {
             });
         }
         Action::Rename => {
+            if refuse_in_archive_view(ctx, &src, "Renaming") {
+                return;
+            }
             let selected = src.selected_paths();
             let [path] = selected.as_slice() else { return };
             let path = path.clone();
             let initial = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let win = window.clone();
+            let shown = initial.clone();
             ops_ui::ask_text(window, "Rename", "New name:", &initial, move |name| {
-                let target = path.with_file_name(&name);
-                if !valid_name(&name) {
-                    ops_ui::show_error(&win, "That is not a valid name.");
-                } else if target == path {
-                    // unchanged
-                } else if target.symlink_metadata().is_ok() {
-                    ops_ui::show_error(&win, &format!("{name} already exists."));
-                } else if let Err(e) = std::fs::rename(&path, &target) {
-                    ops_ui::show_error(&win, &e.to_string());
+                if let Err(message) = rename_to(&path, &shown, &name) {
+                    ops_ui::show_error(&win, &message);
                 }
             });
         }
         Action::Trash => {
             let sources = src.selected_paths();
-            if sources.is_empty() {
+            if sources.is_empty() || refuse_in_archive_view(ctx, &src, "Deleting") {
                 return;
             }
             let cwd = src.cwd.borrow().clone();
@@ -335,7 +387,7 @@ fn perform(action: Action, ctx: &ActionCtx) {
         }
         Action::Delete => {
             let sources = src.selected_paths();
-            if sources.is_empty() {
+            if sources.is_empty() || refuse_in_archive_view(ctx, &src, "Deleting") {
                 return;
             }
             let cwd = src.cwd.borrow().clone();
@@ -406,8 +458,22 @@ fn show_shortcuts(ctx: &ActionCtx) {
 fn transfer(ctx: &ActionCtx, kind: OpKind, src: &Tab, dst: &Tab) {
     let sources = src.selected_paths();
     let dest = dst.cwd.borrow().clone();
-    if sources.is_empty() || dest == *src.cwd.borrow() {
+    if sources.is_empty() {
         return;
+    }
+    let what = if kind == OpKind::Move { "Moving" } else { "Copying" };
+    if refuse_in_archive_view(ctx, dst, &format!("{what} into it")) {
+        return;
+    }
+    if kind == OpKind::Move && refuse_in_archive_view(ctx, src, "Moving out of it") {
+        return;
+    }
+    if dest == *src.cwd.borrow() {
+        return ops_ui::show_info(
+            &ctx.window,
+            "Both panes show the same folder",
+            "Open a different folder in the other pane, then try again.",
+        );
     }
     let conflicts: Vec<String> = sources
         .iter()
@@ -521,10 +587,17 @@ fn make_window(app: &gtk::Application, layout: &Rc<Layout>, state: &Rc<AppState>
     let weak = Rc::downgrade(layout);
     window.connect_focus_widget_notify(move |window| {
         if let Some(layout) = weak.upgrade() {
+            layout.revert_unfocused_addresses(window);
             layout.update_active(window);
         }
     });
     install_keys(&window, layout, state);
+    let weak = Rc::downgrade(layout);
+    ops_ui::set_after_job_hook(move || {
+        if let Some(layout) = weak.upgrade() {
+            layout.repair_missing_folders();
+        }
+    });
     window
 }
 
@@ -544,7 +617,8 @@ fn build_ui(app: &gtk::Application, state: &Rc<AppState>) {
 fn main() -> glib::ExitCode {
     let selftest = std::env::var_os("MPFM_SELFTEST").is_some();
     let screenshot_dir = std::env::var_os("MPFM_SCREENSHOT").map(PathBuf::from);
-    if selftest || screenshot_dir.is_some() {
+    let stress_spec = std::env::var("MPFM_STRESS").ok();
+    if selftest || screenshot_dir.is_some() || stress_spec.is_some() {
         // Isolated config and cache: the self-test must not touch the user's files.
         let sandbox = std::env::temp_dir().join(format!("mpfm-selftest-home-{}", std::process::id()));
         std::env::set_var("XDG_CONFIG_HOME", sandbox.join("config"));
@@ -560,7 +634,7 @@ fn main() -> glib::ExitCode {
     let state = AppState::new(config);
 
     // Test modes must never hand over to (and open windows in) a running instance.
-    let flags = if selftest || screenshot_dir.is_some() {
+    let flags = if selftest || screenshot_dir.is_some() || stress_spec.is_some() {
         gio::ApplicationFlags::NON_UNIQUE
     } else {
         gio::ApplicationFlags::default()
@@ -571,6 +645,8 @@ fn main() -> glib::ExitCode {
         app.connect_activate(move |app| {
             if selftest {
                 selftest::start(app, &state)
+            } else if let Some(spec) = &stress_spec {
+                stress::start(app, &state, spec)
             } else if let Some(dir) = &screenshot_dir {
                 screenshot::start(app, &state, dir)
             } else {
@@ -600,5 +676,35 @@ mod tests {
         assert!(binding_allowed_while_typing(gdk::Key::t, ctrl));
         assert!(binding_allowed_while_typing(gdk::Key::F5, none));
         assert!(binding_allowed_while_typing(gdk::Key::F8, gdk::ModifierType::SHIFT_MASK));
+    }
+
+    #[test]
+    fn renaming_handles_unchanged_invalid_and_non_utf8_names() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = std::env::temp_dir().join(format!("mpfm-rename-fn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A file whose name is not valid UTF-8: the dialog shows it lossily.
+        let raw = dir.join(std::ffi::OsString::from_vec(b"bad-\xff-name".to_vec()));
+        std::fs::write(&raw, "x").unwrap();
+        let shown = raw.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(shown.contains('\u{fffd}'));
+        // Pressing OK without editing must leave the file alone.
+        assert_eq!(rename_to(&raw, &shown, &shown), Ok(()));
+        assert!(raw.exists(), "an untouched name must not rename the file");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        // Real renames, and the refusals.
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        std::fs::write(dir.join("taken.txt"), "t").unwrap();
+        assert_eq!(rename_to(&dir.join("a.txt"), "a.txt", "b.txt"), Ok(()));
+        assert!(dir.join("b.txt").exists() && !dir.join("a.txt").exists());
+        assert!(rename_to(&dir.join("b.txt"), "b.txt", "taken.txt").is_err());
+        for bad in ["", ".", "..", "x/y", "x\0y"] {
+            assert!(rename_to(&dir.join("b.txt"), "b.txt", bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(std::fs::read_to_string(dir.join("taken.txt")).unwrap(), "t");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

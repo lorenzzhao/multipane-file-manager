@@ -240,6 +240,21 @@ pub fn multi_rename(ctx: &ActionCtx) {
     if paths.is_empty() {
         return;
     }
+    if tab.in_archive_view() {
+        return ops_ui::show_info(
+            &ctx.window,
+            "This is a read-only view of an archive",
+            "Renaming would only change a temporary copy and be lost.",
+        );
+    }
+    // Names that are not valid UTF-8 cannot be edited as text without
+    // mangling them, so they are refused instead of renamed wrongly.
+    if let Some(bad) = paths.iter().find(|p| p.file_name().and_then(|n| n.to_str()).is_none()) {
+        return ops_ui::show_error(
+            &ctx.window,
+            &format!("{} has a name that is not valid UTF-8 and cannot be renamed here.", bad.display()),
+        );
+    }
     let dir = tab.cwd.borrow().clone();
     let old: Vec<String> = paths.iter().map(|p| file_name_of(p)).collect();
 

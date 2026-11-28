@@ -347,9 +347,11 @@ fn build_tree(root: &Path) {
 }
 
 /// Cancel after the k-th progress callback, for every k: nothing may be lost or corrupted.
-fn cancel_everywhere(same_fs_move: bool, src_base: &Path, dst_base: &Path) {
-    let root = scratch_in(src_base, if same_fs_move { "cancel-mv" } else { "cancel-xdev" });
-    let dst_root = scratch_in(dst_base, "cancel-dst");
+/// `label` makes every folder name unique to one test: tests run in parallel and
+/// must not clean up each other's folders.
+fn cancel_everywhere(label: &str, src_base: &Path, dst_base: &Path) {
+    let root = scratch_in(src_base, &format!("cancel-{label}"));
+    let dst_root = scratch_in(dst_base, &format!("cancel-dst-{label}"));
     let src = root.join("src");
     fs::create_dir_all(&src).unwrap();
     build_tree(&src);
@@ -370,7 +372,7 @@ fn cancel_everywhere(same_fs_move: bool, src_base: &Path, dst_base: &Path) {
     let mut cancelled_runs = 0;
     for k in (0..=calls).step_by(1.max(calls / 60)) {
         for op in ["copy", "move"] {
-            let work = scratch_in(src_base, &format!("w-{op}-{k}"));
+            let work = scratch_in(src_base, &format!("w-{label}-{op}-{k}"));
             let from = work.join("src");
             fs::create_dir_all(&from).unwrap();
             build_tree(&from);
@@ -429,7 +431,7 @@ fn cancel_everywhere(same_fs_move: bool, src_base: &Path, dst_base: &Path) {
 #[test]
 fn cancelling_at_every_step_never_loses_or_corrupts_data_same_filesystem() {
     let base = std::env::temp_dir();
-    cancel_everywhere(true, &base, &base);
+    cancel_everywhere("samefs", &base, &base);
 }
 
 #[test]
@@ -441,7 +443,7 @@ fn cancelling_at_every_step_never_loses_or_corrupts_data_across_filesystems() {
         eprintln!("skipped: same device");
         return;
     }
-    cancel_everywhere(false, &a, &b);
+    cancel_everywhere("xdev", &a, &b);
 }
 
 // ------------------------------------------------------------- scale and size

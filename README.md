@@ -141,9 +141,39 @@ Bookmarks and recent folders are stored in `bookmarks.toml`, the layout in
   main window (two and three rows of pairs) and the find, multi-rename,
   bookmarks and viewer dialogs to PNG files using a demo folder, without
   needing the window to be visible. Window decorations are not included.
+- Copies keep modification times and permissions, so a copy compares as
+  identical and a sync converges. Compare reports unreadable folders as errors
+  instead of treating them as empty.
+- A browsed archive is a read-only view: copying into it, moving, deleting,
+  renaming and creating folders there are refused (they would only change a
+  temporary copy).
+- If a job deletes or moves a folder that another pane or tab shows, those
+  panes jump to the nearest folder that still exists.
 - Self-test: `MPFM_SELFTEST=1 cargo run -p app-gtk` drives the real panes
   through a scripted scenario in a temporary folder and exits 0 if all
   checks pass.
+
+## Testing
+
+```bash
+cargo test --workspace            # unit tests plus the stress suites in crates/*/tests/
+MPFM_SELFTEST=1 cargo run -p app-gtk          # scripted scenario on the real GTK widgets
+MPFM_STRESS=2500:42 cargo run -p app-gtk      # randomized "monkey" run: 2500 steps, seed 42
+MPFM_SCREENSHOT=/some/folder cargo run -p app-gtk   # render the window and dialogs to PNG
+```
+
+- The stress suites cover very deep folder trees on a small worker stack, odd
+  file names (newlines, non-UTF-8, 255 bytes), permissions, symlink loops,
+  hostile zip/tar/7z entries, cancelling at every step of a copy or move, and
+  copy/compare/sync consistency.
+- The monkey run fires random valid actions at the real window and checks
+  invariants after every step (pane counts, address bar vs folder, session
+  validity) and, at the end, that no file descriptors or threads leaked. The
+  seed is printed so a failure can be repeated. It exits non-zero on any
+  violation. `MPFM_STRESS_DESCRIBE=1` and `MPFM_STRESS_TRACE=1` print extra
+  diagnostics when GTK complains.
+- All test modes run in an isolated config/cache and never talk to a running
+  copy of the app.
 
 ## License
 

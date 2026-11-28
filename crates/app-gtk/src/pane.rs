@@ -189,6 +189,16 @@ pub struct Tab {
     completing: Cell<bool>,
 }
 
+impl Drop for Tab {
+    /// A closed tab must not leave its folder listing running: an asynchronous
+    /// GIO query that finishes after the tab is gone has been seen to fail GIO
+    /// assertions. Clearing the file cancels pending work and stops monitoring.
+    fn drop(&mut self) {
+        self.list.set_monitored(false);
+        self.list.set_file(None::<&gio::File>);
+    }
+}
+
 impl Tab {
     fn new(start: PathBuf, state: Rc<AppState>) -> Rc<Self> {
         let list = gtk::DirectoryList::new(Some(ATTRIBUTES), Some(&gio::File::for_path(&start)));
@@ -403,6 +413,17 @@ impl Tab {
         self.set_address_text(&shown);
     }
 
+    /// Shows the tab's folder again if the address bar holds text that was
+    /// typed but never opened. Used when the focus moves away: the bar must
+    /// always say where the pane really is.
+    pub fn revert_address_text(&self) {
+        let shown = self.cwd.borrow().to_string_lossy().into_owned();
+        if self.address.text().as_str() != shown {
+            self.set_address_text(&shown);
+        }
+        self.completion.borrow_mut().take();
+    }
+
     /// Forgets what was typed and gives the focus back to the list.
     pub fn cancel_address(&self) {
         self.address.set_text(&self.cwd.borrow().to_string_lossy());
@@ -439,6 +460,47 @@ impl Tab {
             }
             _ => ops_ui::show_error(&window, &format!("No such folder: {}", text.trim())),
         }
+    }
+
+    /// Focuses the list, but only while this tab is still part of a window:
+    /// deferred focus requests can arrive after the tab was closed.
+    pub fn focus_list_if_in_window(&self) {
+        if self.view.root().is_some() {
+            self.view.grab_focus();
+        }
+    }
+
+    /// If this tab's folder no longer exists (deleted or moved away, for example
+    /// from the other pane), show the nearest folder that still does.
+    /// Returns true if the tab moved.
+    pub fn repair_if_missing(&self) -> bool {
+        let cwd = self.cwd.borrow().clone();
+        if cwd.is_dir() || self.in_archive_view() {
+            return false;
+        }
+        let nearest = cwd.ancestors().find(|p| p.is_dir()).map(Path::to_path_buf);
+        match nearest {
+            Some(path) => {
+                self.navigate(path);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// One-line description of the widget state, for diagnostics.
+    pub fn debug_state(&self) -> String {
+        format!(
+            "[filter_visible={} filter_text={:?} address={:?} addr_focus={} list_focus={} selected={} archive_view={} cycle={}]",
+            self.filter_entry.is_visible(),
+            self.filter_entry.text().as_str(),
+            self.address.text().as_str(),
+            self.address.has_focus() || self.address.focus_child().is_some(),
+            self.view.has_focus() || self.view.focus_child().is_some(),
+            self.selected_paths().len(),
+            self.in_archive_view(),
+            self.completion.borrow().is_some(),
+        )
     }
 
     /// Marks the path bar of the pane that has the keyboard focus.
@@ -486,6 +548,13 @@ impl Tab {
             Some((root, back)) if cwd.starts_with(root) => back.clone(),
             _ => cwd,
         }
+    }
+
+    /// True while this tab shows the temporary, read-only copy of an archive.
+    /// Changes made there would only touch that copy and be lost.
+    pub fn in_archive_view(&self) -> bool {
+        let cwd = self.cwd.borrow();
+        self.archive_origin.borrow().as_ref().is_some_and(|(root, _)| cwd.starts_with(root))
     }
 
     /// Shows an extracted archive; Backspace at its root returns to `back`.
@@ -607,11 +676,33 @@ impl Pane {
         self.root.set_show_tabs(self.tabs.borrow().len() > 1);
         self.root.set_current_page(Some(index));
         if focus {
-            // The page is only mapped after this call returns.
+            // The page is only mapped after this call returns. Weak: the tab may be
+            // closed before the callback runs, and it must not be kept alive (and
+            // freed) inside the callback.
+            let weak = Rc::downgrade(&tab);
             glib::idle_add_local_once(move || {
-                tab.view.grab_focus();
+                if let Some(tab) = weak.upgrade() {
+                    tab.focus_list_if_in_window();
+                }
             });
         }
+    }
+
+    pub fn debug_state(&self) -> String {
+        let tabs: Vec<String> = self.tabs.borrow().iter().map(|t| t.debug_state()).collect();
+        format!("tabs={} current={} {}", tabs.len(), self.current_index(), tabs.join(" "))
+    }
+
+    /// Removes every page from the notebook (for tearing a pane down).
+    pub fn empty(&self) {
+        while self.root.n_pages() > 0 {
+            self.root.remove_page(Some(0));
+        }
+        self.tabs.borrow_mut().clear();
+    }
+
+    pub fn tab_count(&self) -> usize {
+        self.tabs.borrow().len()
     }
 
     fn current_index(&self) -> usize {
@@ -863,6 +954,11 @@ impl Layout {
 
     /// Re-creates the nested vertical dividers around the current rows.
     fn rebuild(&self) {
+        // Detaching children from a paned that holds the focus makes GTK warn
+        // ("gtk_paned_set_focus_child ... not child"); callers refocus afterwards.
+        if let Some(window) = self.root.root().and_then(|r| r.downcast::<gtk::Window>().ok()) {
+            gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+        }
         for divider in self.dividers.borrow().iter() {
             divider.set_start_child(None::<&gtk::Widget>);
             divider.set_end_child(None::<&gtk::Widget>);
@@ -875,6 +971,16 @@ impl Layout {
         let top = chain(&rows, &mut dividers);
         self.root.append(&top);
         *self.dividers.borrow_mut() = dividers;
+    }
+
+    /// After files were deleted or moved: every tab whose folder vanished goes
+    /// to the nearest folder that still exists. Returns how many tabs moved.
+    pub fn repair_missing_folders(&self) -> usize {
+        self.panes()
+            .iter()
+            .flat_map(|pane| pane.tabs.borrow().clone())
+            .filter(|tab| tab.repair_if_missing())
+            .count()
     }
 
     /// Highlights the pane that contains the window's focus widget. If the
@@ -894,6 +1000,20 @@ impl Layout {
     /// The pane that most recently had the focus.
     pub fn last_active(&self) -> usize {
         self.last_active.get().min(self.rows.borrow().len() * 2 - 1)
+    }
+
+    /// Address bars that lost the keyboard focus drop text that was typed but
+    /// never opened, so no bar shows a folder the pane is not in.
+    pub fn revert_unfocused_addresses(&self, window: &gtk::ApplicationWindow) {
+        let focus = gtk::prelude::GtkWindowExt::focus(window);
+        for pane in self.panes() {
+            for tab in pane.tabs.borrow().iter() {
+                let editing = focus.as_ref().is_some_and(|f| f.is_ancestor(&tab.address) || *f == tab.address);
+                if !editing {
+                    tab.revert_address_text();
+                }
+            }
+        }
     }
 
     /// All panes in Tab order.
@@ -950,8 +1070,14 @@ impl Layout {
         self.rebuild();
         self.schedule_equalize(Split::One(at));
         // Queued after the panes' own focus requests, so the new left pane wins.
+        // Weak: if the pair is closed again before this runs (Ctrl+N, Ctrl+Shift+W
+        // in quick succession), the closed pane must not be touched, and must not
+        // be freed inside this callback.
+        let weak = Rc::downgrade(&left);
         glib::idle_add_local_once(move || {
-            left.current().view.grab_focus();
+            if let Some(pane) = weak.upgrade() {
+                pane.current().focus_list_if_in_window();
+            }
         });
         true
     }
@@ -961,8 +1087,23 @@ impl Layout {
         if self.rows.borrow().len() <= 1 || index >= self.rows.borrow().len() {
             return false;
         }
-        self.rows.borrow_mut().remove(index);
+        // Tear the closed pair down while it is still part of the window: take the
+        // focus away and empty its notebooks, so that GTK updates its focus
+        // bookkeeping with a valid root. Freeing a notebook that was detached
+        // with pages (and stale focus pointers) inside makes GTK assert.
+        if let Some(window) = self.root.root().and_then(|r| r.downcast::<gtk::Window>().ok()) {
+            gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+        }
+        {
+            let rows = self.rows.borrow();
+            for pane in [&rows[index].left, &rows[index].right] {
+                pane.empty();
+            }
+        }
+        let closed = self.rows.borrow_mut().remove(index);
         self.rebuild();
+        closed.row.set_start_child(None::<&gtk::Widget>);
+        closed.row.set_end_child(None::<&gtk::Widget>);
         self.schedule_equalize(Split::None);
         true
     }

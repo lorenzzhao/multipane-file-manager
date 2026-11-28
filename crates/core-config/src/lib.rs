@@ -464,6 +464,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // ---- hostile or damaged files: never a crash, never a refusal to start ----
+
+    #[test]
+    fn absurdly_nested_toml_is_an_error_not_a_stack_overflow() {
+        // Runs on a test thread (2 MiB stack), like a worker would.
+        for depth in [1_000, 100_000] {
+            let arrays = format!("show_hidden = {}", "[".repeat(depth));
+            assert!(Config::parse(&arrays).is_err());
+            let inline = format!("[keybindings]\nx = {}1{}", "{ a = ".repeat(depth), " }".repeat(depth));
+            let _ = Config::parse(&inline);
+            let tables = format!("{}\nx = 1", (0..depth.min(2000)).map(|i| format!("[a{i}]")).collect::<Vec<_>>().join("."));
+            let _ = Config::parse(&tables);
+        }
+        let dir = std::env::temp_dir().join(format!("mpfm-cfg-nest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.toml");
+        std::fs::write(&path, format!("pairs = {}", "[".repeat(50_000))).unwrap();
+        assert_eq!(Session::load(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn damaged_state_files_fall_back_to_defaults() {
+        let dir = std::env::temp_dir().join(format!("mpfm-cfg-damaged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Not UTF-8, empty, binary garbage, a directory in place of the file.
+        for (i, bytes) in [vec![0xffu8, 0xfe, 0x00, 0x80], vec![], (0..4096u32).map(|n| (n * 31) as u8).collect::<Vec<_>>()].into_iter().enumerate() {
+            let path = dir.join(format!("f{i}.toml"));
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(Bookmarks::load(&path), Bookmarks::default());
+            let session = Session::load(&path);
+            // An empty file is valid TOML (an empty session); garbage is not. Either way: usable after sanitizing.
+            let usable = session.unwrap_or_default().sanitized("/home/x", |_| true);
+            assert_eq!(usable.pairs.len(), 1);
+        }
+        let as_dir = dir.join("is_a_dir.toml");
+        std::fs::create_dir(&as_dir).unwrap();
+        assert_eq!(Bookmarks::load(&as_dir), Bookmarks::default());
+        assert!(Config::load(&as_dir).is_err() || Config::load(&as_dir).is_ok()); // must not panic
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_huge_session_and_huge_bookmark_list_are_bounded() {
+        let pairs = "[[pairs]]\n[pairs.left]\ntabs = [\"/a\"]\n[pairs.right]\ntabs = [\"/b\"]\n".repeat(20_000);
+        let session: Session = toml::from_str(&pairs).unwrap();
+        assert_eq!(session.pairs.len(), 20_000);
+        assert_eq!(session.sanitized("/h", |_| true).pairs.len(), MAX_PAIRS);
+
+        let mut b = Bookmarks::default();
+        for i in 0..100_000 {
+            b.push_recent(&format!("/r{i}"));
+        }
+        assert_eq!(b.recent.len(), 20);
+    }
+
+    #[test]
+    fn user_action_templates_are_robust() {
+        use std::path::PathBuf;
+        let t = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let files: Vec<PathBuf> = (0..50_000).map(|i| PathBuf::from(format!("/d/f{i}"))).collect();
+        let args = expand_command(&t(&["cmd", "{files}"]), &files, Path::new("/d"), Path::new("/o")).unwrap();
+        assert_eq!(args.len(), 50_001);
+        // Placeholders that are not ours, nested braces and an empty argument stay literal.
+        let args = expand_command(&t(&["x", "{unknown}", "{{file}}", "", "{file"]), &files[..1], Path::new("/d"), Path::new("/o")).unwrap();
+        assert_eq!(args[1], "{unknown}");
+        assert_eq!(args[2], "{/d/f0}");
+        assert_eq!(args[3], "");
+        assert_eq!(args[4], "{file");
+        // Command-looking file names are just data.
+        let evil = vec![PathBuf::from("/d/$(rm -rf ~)"), PathBuf::from("/d/--option=1"), PathBuf::from("/d/-rf")];
+        let args = expand_command(&t(&["x", "{files}"]), &evil, Path::new("/d"), Path::new("/o")).unwrap();
+        assert_eq!(args[1..], ["/d/$(rm -rf ~)", "/d/--option=1", "/d/-rf"]);
+    }
+
     #[test]
     fn invalid_toml_is_an_error() {
         assert!(Config::parse("show_hidden = [").is_err());

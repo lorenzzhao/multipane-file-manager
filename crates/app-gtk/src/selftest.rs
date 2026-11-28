@@ -13,8 +13,11 @@ use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+
+/// GTK warnings and criticals seen so far (a misuse of GTK, even if nothing crashed).
+static GTK_ISSUES: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Default)]
 struct Report {
@@ -87,6 +90,12 @@ fn setup_tree() -> PathBuf {
 }
 
 pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
+    glib::log_set_default_handler(|domain, level, message| {
+        if matches!(level, glib::LogLevel::Critical | glib::LogLevel::Warning | glib::LogLevel::Error) {
+            GTK_ISSUES.fetch_add(1, Ordering::Relaxed);
+        }
+        eprintln!("GTKLOG [{}] {level:?}: {message}", domain.unwrap_or("?"));
+    });
     let dir = setup_tree();
     let to_str = |p: &Path| p.to_string_lossy().into_owned();
     let layout = Layout::new(state, &Session::single_pair(&to_str(&dir), &to_str(&dir.join("dest"))));
@@ -651,6 +660,234 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         }));
     }
     {
+        let (window, state, layout, dir, make_ctx) = (window.clone(), state.clone(), layout.clone(), dir.clone(), make_ctx.clone());
+        let mut started = false;
+        steps.push_back(step("archive view is read-only", 80, move |r| {
+            let tab = layout.panes()[0].current();
+            if !started {
+                started = true;
+                tab.navigate(dir.clone());
+                crate::tools_ui::browse_archive(&window, &state, tab.clone(), dir.join("archive.zip"));
+                return false;
+            }
+            if *tab.cwd.borrow() == dir {
+                return false;
+            }
+            r.check("a browsed archive counts as a read-only view", tab.in_archive_view(), String::new);
+
+            let titled = |title: &str| gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok()).any(|w| w.title().is_some_and(|t| t == title));
+            let count = || gtk::Window::list_toplevels().len();
+            let before = count();
+            perform(Action::MakeDir, &make_ctx(0));
+            r.check(
+                "creating a folder inside an archive view is refused (a message, not the name dialog)",
+                count() > before && !titled("New folder"),
+                || format!("windows {before} -> {}, name dialog open: {}", count(), titled("New folder")),
+            );
+            // Back out: no longer a read-only view.
+            tab.go_parent();
+            r.check("leaving the archive ends the read-only view", !tab.in_archive_view(), String::new);
+            true
+        }));
+    }
+    {
+        let (layout, dir, make_ctx) = (layout.clone(), dir.clone(), make_ctx.clone());
+        steps.push_back(step("same folder transfer", 1, move |r| {
+            let panes = layout.panes();
+            panes[0].current().navigate(dir.clone());
+            panes[1].current().navigate(dir.clone());
+            panes[0].current().select_all();
+            let count = || gtk::Window::list_toplevels().len();
+            let before = count();
+            perform(Action::Copy, &make_ctx(0));
+            r.check("copying between two panes showing the same folder says so instead of doing nothing", count() > before, || format!("{before} -> {}", count()));
+            true
+        }));
+    }
+    {
+        // Closing a pair in every state that holds GTK focus or entry state must not make GTK complain.
+        let (layout, dir, make_ctx) = (layout.clone(), dir.clone(), make_ctx.clone());
+        let scenarios: Vec<(&'static str, Box<dyn Fn(&crate::pane::Layout)>)> = vec![
+            ("plain", Box::new(|_| {})),
+            ("filter visible with text", Box::new(|l| {
+                for p in l.panes().iter().skip(2) {
+                    p.current().set_filter_text("fi");
+                }
+            })),
+            ("filter box focused", Box::new(|l| l.panes()[2].current().toggle_filter())),
+            ("address bar focused with typed text", Box::new(|l| {
+                let tab = l.panes()[2].current();
+                tab.focus_address();
+                tab.address.set_text("half typed");
+            })),
+            ("address bar mid-completion", Box::new(|l| {
+                let tab = l.panes()[2].current();
+                tab.focus_address();
+                tab.address.set_text(&format!("{}/s", tab.cwd.borrow().display()));
+                tab.complete_address(false);
+            })),
+            ("several tabs, filter on a background tab", Box::new(|l| {
+                let pane = l.panes()[3].clone();
+                pane.add_tab(std::env::temp_dir());
+                pane.current().set_filter_text("x");
+                pane.cycle_tab(1);
+            })),
+        ];
+        let mut index = 0;
+        let mut waiting = 0;
+        steps.push_back(step("close pair in every state", 200, move |r| {
+            if index >= scenarios.len() {
+                return true;
+            }
+            if waiting > 0 {
+                waiting -= 1;
+                return false; // let GTK process idle callbacks between scenarios
+            }
+            while layout.pair_count() > 1 {
+                layout.close_pair(layout.pair_count() - 1);
+            }
+            layout.add_pair_below(0, dir.clone(), dir.join("dest"));
+            let (name, prepare) = &scenarios[index];
+            prepare(&layout);
+            let before = GTK_ISSUES.load(Ordering::Relaxed);
+            perform(Action::ClosePair, &make_ctx(2));
+            let after = GTK_ISSUES.load(Ordering::Relaxed);
+            r.check(&format!("closing a pair with: {name}"), after == before && layout.pair_count() == 1, || format!("{} GTK warning(s), {} pair(s)", after - before, layout.pair_count()));
+            index += 1;
+            waiting = 3;
+            false
+        }));
+    }
+    {
+        let (layout, dir) = (layout.clone(), dir.clone());
+        steps.push_back(step("vanished folders", 1, move |r| {
+            let panes = layout.panes();
+            let (a, b) = (panes[0].current(), panes[1].current());
+            let deep = dir.join("gone/inner/deeper");
+            fs::create_dir_all(&deep).unwrap();
+            a.navigate(deep.clone());
+            b.navigate(dir.join("gone/inner"));
+            fs::remove_dir_all(dir.join("gone/inner")).unwrap();
+            let moved = layout.repair_missing_folders();
+            r.check(
+                "tabs whose folder was deleted move to the nearest existing parent",
+                moved == 2 && *a.cwd.borrow() == dir.join("gone") && *b.cwd.borrow() == dir.join("gone") && a.address.text().as_str() == dir.join("gone").to_string_lossy(),
+                || format!("moved={moved} a={:?} b={:?}", a.cwd.borrow(), b.cwd.borrow()),
+            );
+            let untouched = layout.repair_missing_folders();
+            r.check("repairing again changes nothing", untouched == 0, || format!("{untouched}"));
+            a.navigate(dir.clone());
+            b.navigate(dir.join("dest"));
+            fs::remove_dir_all(dir.join("gone")).unwrap();
+            true
+        }));
+    }
+    {
+        // A folder with 30,000 files: loading, filtering and clearing the filter must stay usable.
+        let (layout, dir) = (layout.clone(), dir.clone());
+        let big = dir.join("big");
+        let mut stage = 0;
+        let mut started = std::time::Instant::now();
+        let mut load = Duration::ZERO;
+        steps.push_back(step("large folder", 400, move |r| {
+            let tab = layout.panes()[0].current();
+            let selected = |tab: &crate::pane::Tab| {
+                tab.select_all();
+                tab.selected_paths().len()
+            };
+            match stage {
+                0 => {
+                    fs::create_dir_all(&big).unwrap();
+                    for i in 0..30_000 {
+                        fs::write(big.join(format!("file-{i:05}.txt")), b"x").unwrap();
+                    }
+                    started = std::time::Instant::now();
+                    tab.navigate(big.clone());
+                    stage = 1;
+                    false
+                }
+                1 => {
+                    if selected(&tab) != 30_000 {
+                        return false;
+                    }
+                    load = started.elapsed();
+                    started = std::time::Instant::now();
+                    tab.set_filter_text("file-1"); // 10,000 matches
+                    stage = 2;
+                    false
+                }
+                2 => {
+                    if selected(&tab) != 10_000 {
+                        return false;
+                    }
+                    let filter = started.elapsed();
+                    started = std::time::Instant::now();
+                    tab.set_filter_text("");
+                    stage = 3;
+                    eprintln!("PERF 30k files: load {load:?}, filter {filter:?}");
+                    r.check("30,000 files load within 20 s", load < Duration::from_secs(20), || format!("{load:?}"));
+                    r.check("filtering 30,000 files takes under 10 s", filter < Duration::from_secs(10), || format!("{filter:?}"));
+                    false
+                }
+                _ => {
+                    if selected(&tab) != 30_000 {
+                        return false;
+                    }
+                    let clear = started.elapsed();
+                    eprintln!("PERF clearing the filter: {clear:?}");
+                    r.check("clearing the filter on 30,000 files takes under 10 s", clear < Duration::from_secs(10), || format!("{clear:?}"));
+                    tab.navigate(dir.clone());
+                    fs::remove_dir_all(&big).unwrap();
+                    true
+                }
+            }
+        }));
+    }
+    {
+        // Tabs and pairs opened and closed while their (large) folder is still loading.
+        let (layout, dir) = (layout.clone(), dir.clone());
+        let big = dir.join("churn");
+        let mut round = 0;
+        let mut before = 0;
+        steps.push_back(step("tab churn during loading", 600, move |r| {
+            if round == 0 {
+                fs::create_dir_all(&big).unwrap();
+                for i in 0..20_000 {
+                    fs::write(big.join(format!("f{i:05}")), b"x").unwrap();
+                }
+                before = GTK_ISSUES.load(Ordering::Relaxed);
+            }
+            if round < 120 {
+                let panes = layout.panes();
+                let pane = &panes[round % panes.len()];
+                // Open and close in quick succession: the listing has only just started.
+                pane.add_tab(big.clone());
+                if round % 3 == 0 {
+                    layout.add_pair_below(0, big.clone(), big.clone());
+                    layout.close_pair(1);
+                }
+                if round % 2 == 0 {
+                    pane.close_tab(); // the new tab, before its listing finished
+                } else {
+                    pane.cycle_tab(1);
+                    pane.close_tab();
+                }
+                round += 1;
+                return false;
+            }
+            // Let all pending listings finish (or be cancelled) and settle.
+            round += 1;
+            if round < 160 {
+                return false;
+            }
+            let issues = GTK_ISSUES.load(Ordering::Relaxed) - before;
+            r.check("opening and closing tabs and pairs while folders load causes no GTK warnings", issues == 0, || format!("{issues} GTK warning(s)"));
+            r.check("... and leaves one tab per pane", layout.panes().iter().all(|p| p.tab_count() == 1), || format!("{:?}", layout.panes().iter().map(|p| p.tab_count()).collect::<Vec<_>>()));
+            fs::remove_dir_all(&big).unwrap();
+            true
+        }));
+    }
+    {
         let (state, dir) = (ctx.state.clone(), dir.clone());
         steps.push_back(step("session restore", 1, move |r| {
             let s = |p: PathBuf| p.to_string_lossy().into_owned();
@@ -690,6 +927,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             }
         }
         if steps.is_empty() {
+            report.check("no GTK warnings or criticals during the whole self-test", GTK_ISSUES.load(Ordering::Relaxed) == 0, || format!("{} issue(s)", GTK_ISSUES.load(Ordering::Relaxed)));
             println!("\n{} passed, {} failed", report.passed, report.failed.len());
             let _ = fs::remove_dir_all(&dir);
             state.shutdown();

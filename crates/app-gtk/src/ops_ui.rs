@@ -33,6 +33,23 @@ impl OpKind {
 /// Work for the worker thread: gets the cancel flag and a progress callback.
 pub type Job = Box<dyn FnOnce(&AtomicBool, &mut dyn FnMut(&Progress)) -> Result<Summary, OpError> + Send>;
 
+thread_local! {
+    /// Runs on the main thread after every finished job (the app uses it to
+    /// move panes away from folders that the job deleted or moved).
+    static AFTER_JOB: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn set_after_job_hook(hook: impl Fn() + 'static) {
+    AFTER_JOB.with(|h| *h.borrow_mut() = Some(std::rc::Rc::new(hook)));
+}
+
+fn run_after_job_hook() {
+    let hook = AFTER_JOB.with(|h| h.borrow().clone());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
 enum Msg {
     Progress(Progress),
     Done(Result<Summary, OpError>),
@@ -153,6 +170,7 @@ pub fn run_job(
                 if let Some(done) = on_done.take() {
                     done(result);
                 }
+                run_after_job_hook();
                 return glib::ControlFlow::Break;
             }
             Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
