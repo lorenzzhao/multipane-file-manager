@@ -1,10 +1,13 @@
 # multipane-file-manager
 
-A lightweight, keyboard-driven two-pane file manager written in Rust with GTK4.
+A lightweight, keyboard-driven multi-pane file manager written in Rust with GTK4.
+Panes come in left/right pairs; pairs are stacked vertically (up to 8).
 
 ## Features
 
-- Two panes, each with tabs; full keyboard control; configurable keybindings
+- Pairs of panes (left/right), stacked vertically with draggable dividers; each pane has tabs
+- Layout, tabs and folders are restored on the next start
+- Full keyboard control; configurable keybindings
 - Copy, move, rename, new folder, trash (F8) or permanent delete (Shift+F8),
   with background progress, cancel, skip / keep both / overwrite, and optional
   verify-after-copy (SHA-256)
@@ -49,10 +52,12 @@ mount dialog; never put one in the address.
 |---|---|
 | Enter / double click | open folder, browse archive, open file |
 | Backspace | parent folder (leaves an archive) |
-| Tab | switch pane |
+| Tab / Shift+Tab | next / previous pane (left, right, next pair's left, right, ... wraps around) |
+| Ctrl+N | new pair below the current one (same two folders) |
+| Ctrl+Shift+W | close the current pair (the last one stays) |
 | Ctrl+H | toggle hidden files |
 | Ctrl+F | quick filter (Esc closes) |
-| F5 / F6 | copy / move selection to the other pane |
+| F5 / F6 | copy / move selection to the other pane of the same pair |
 | F7 | new folder |
 | F8 | move to trash |
 | Shift+F8 | delete permanently (asks first) |
@@ -61,7 +66,7 @@ mount dialog; never put one in the address.
 | F3 | view file |
 | Ctrl+O | open with... |
 | Alt+F7 | find files |
-| Ctrl+Shift+D | compare folders of both panes, then sync |
+| Ctrl+Shift+D | compare the two folders of the current pair, then sync |
 | Ctrl+G | SHA-256 of selection, or verify a `.sha256` / `SHA256SUMS` file |
 | Ctrl+Shift+P | create zip from selection (into the other pane) |
 | Ctrl+Shift+E | extract selected archives (into the other pane) |
@@ -80,11 +85,12 @@ mount dialog; never put one in the address.
 ```toml
 show_hidden = false
 verify_after_copy = false
+restore_session = true      # reopen pairs, tabs and folders at start
 
 [keybindings]
 parent_dir = "<Alt>Up"
 # action names: toggle_hidden, parent_dir, switch_pane, copy, move, make_dir,
-# delete, delete_permanent, rename, new_tab, close_tab, next_tab, prev_tab,
+# prev_pane, new_pair, close_pair, delete, delete_permanent, rename, new_tab, close_tab, next_tab, prev_tab,
 # filter, view, find, multi_rename, compare, checksum, bookmark_add, bookmarks,
 # mounts, connect, open_with, user_actions, pack, extract, add_to_archive
 
@@ -94,7 +100,8 @@ command = ["gedit", "{files}"]   # {file} {files} {dir} {other}
 key = "<Control>e"               # optional
 ```
 
-Bookmarks and recent folders are stored in `bookmarks.toml` next to it.
+Bookmarks and recent folders are stored in `bookmarks.toml`, the layout in
+`session.toml`, both next to it.
 
 ## Notes and limits
 
@@ -105,6 +112,9 @@ Bookmarks and recent folders are stored in `bookmarks.toml` next to it.
 - Content search folds case for ASCII only and skips binary files and files
   over 32 MiB.
 - Sync copies newer and missing files; it never deletes.
+- Pack, extract, copy and move always target the other pane of the active
+  pair. Folders that no longer exist are replaced by your home folder when
+  restoring.
 - Self-test: `MPFM_SELFTEST=1 cargo run -p app-gtk` drives the real panes
   through a scripted scenario in a temporary folder and exits 0 if all
   checks pass.

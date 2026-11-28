@@ -1,4 +1,5 @@
-//! GTK4 front end: two panes with tabs, keyboard driven.
+//! GTK4 front end: pairs of panes (left/right) stacked vertically, each pane
+//! with tabs, keyboard driven.
 //!
 //! Folder listing uses GTK's `DirectoryList`; long-running work goes
 //! through `core-ops` / `core-tools` on a worker thread.
@@ -14,7 +15,7 @@ use core_ops::Conflict;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use ops_ui::OpKind;
-use pane::{ActionCtx, AppState, Pane, Tab};
+use pane::{ActionCtx, AppState, Layout, Pane, Tab};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -24,7 +25,10 @@ const APP_ID: &str = "org.multipane.FileManager";
 enum Action {
     ToggleHidden,
     ParentDir,
-    SwitchPane,
+    NextPane,
+    PrevPane,
+    NewPair,
+    ClosePair,
     Copy,
     Move,
     MakeDir,
@@ -55,10 +59,13 @@ enum Action {
 }
 
 /// Action -> name used in the `[keybindings]` config table.
-const ACTIONS: [(Action, &str); 28] = [
+const ACTIONS: [(Action, &str); 31] = [
     (Action::ToggleHidden, "toggle_hidden"),
     (Action::ParentDir, "parent_dir"),
-    (Action::SwitchPane, "switch_pane"),
+    (Action::NextPane, "switch_pane"),
+    (Action::PrevPane, "prev_pane"),
+    (Action::NewPair, "new_pair"),
+    (Action::ClosePair, "close_pair"),
     (Action::Copy, "copy"),
     (Action::Move, "move"),
     (Action::MakeDir, "make_dir"),
@@ -111,8 +118,27 @@ fn perform(action: Action, ctx: &ActionCtx) {
             ctx.panes.iter().for_each(|p| p.refilter());
         }
         Action::ParentDir => src.go_parent(),
-        Action::SwitchPane => {
+        Action::NextPane => {
             ctx.panes[(ctx.active + 1) % ctx.panes.len()].current().view.grab_focus();
+        }
+        Action::PrevPane => {
+            ctx.panes[(ctx.active + ctx.panes.len() - 1) % ctx.panes.len()].current().view.grab_focus();
+        }
+        Action::NewPair => {
+            let (left, right) = ctx.pair();
+            let (left_dir, right_dir) = (left.current().persistent_dir(), right.current().persistent_dir());
+            if !ctx.layout.add_pair_below(ctx.active / 2, left_dir, right_dir) {
+                ops_ui::show_info(window, "Maximum number of pairs reached", &format!("At most {} pairs are supported.", core_config::MAX_PAIRS));
+            }
+        }
+        Action::ClosePair => {
+            let (pair, side) = (ctx.active / 2, ctx.active % 2);
+            if ctx.layout.close_pair(pair) {
+                // Keep the focus on the same side, in the pair that took its place.
+                let panes = ctx.layout.panes();
+                let target = pair.min(panes.len() / 2 - 1) * 2 + side;
+                panes[target].current().view.grab_focus();
+            }
         }
         Action::Copy => transfer(ctx, OpKind::Copy, &src, &dst),
         Action::Move => transfer(ctx, OpKind::Move, &src, &dst),
@@ -228,29 +254,20 @@ fn transfer(ctx: &ActionCtx, kind: OpKind, src: &Tab, dst: &Tab) {
     }
 }
 
-fn make_window(app: &gtk::Application, panes: &[Rc<Pane>]) -> gtk::ApplicationWindow {
-    let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
-    paned.set_start_child(Some(&panes[0].root));
-    paned.set_end_child(Some(&panes[1].root));
-    paned.set_resize_start_child(true);
-    paned.set_resize_end_child(true);
-    paned.set_shrink_start_child(false);
-    paned.set_shrink_end_child(false);
-
+fn make_window(app: &gtk::Application, layout: &Layout) -> gtk::ApplicationWindow {
     gtk::ApplicationWindow::builder()
         .application(app)
         .title("multipane-file-manager")
         .default_width(1100)
-        .default_height(700)
-        .child(&paned)
+        .default_height(800)
+        .child(&layout.root)
         .build()
 }
 
 fn build_ui(app: &gtk::Application, state: &Rc<AppState>) {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
-    let panes = vec![Pane::new(home.clone(), state.clone()), Pane::new(home, state.clone())];
-
-    let window = make_window(app, &panes);
+    let layout = Layout::new(state, &state.initial_session(&home));
+    let window = make_window(app, &layout);
 
     // Built-in actions first, then user-defined ones that have a key.
     let mut bindings: Vec<(Action, gdk::Key, gdk::ModifierType)> = ACTIONS
@@ -275,16 +292,19 @@ fn build_ui(app: &gtk::Application, state: &Rc<AppState>) {
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let window_weak = window.downgrade();
     let state = state.clone();
+    let layout_for_keys = layout.clone();
     keys.connect_key_pressed(move |_, key, _, modifiers| {
         let modifiers = modifiers & gtk::accelerator_get_default_mod_mask();
+        // Shift+Tab arrives as ISO_Left_Tab; bindings are written as <Shift>Tab.
+        let pressed = if key == gdk::Key::ISO_Left_Tab { gdk::Key::Tab } else { key.to_lower() };
         let action = bindings
             .iter()
-            .find(|(_, k, m)| *k == key.to_lower() && *m == modifiers)
+            .find(|(_, k, m)| *k == pressed && *m == modifiers)
             .map(|(action, _, _)| *action);
         match (action, window_weak.upgrade()) {
             (Some(action), Some(window)) => {
-                let active = active_pane(&window, &panes).unwrap_or(0);
-                let ctx = ActionCtx { window, panes: panes.clone(), state: state.clone(), active };
+                let active = active_pane(&window, &layout_for_keys.panes()).unwrap_or(0);
+                let ctx = ActionCtx::new(window, &layout_for_keys, &state, active);
                 perform(action, &ctx);
                 glib::Propagation::Stop
             }
@@ -293,6 +313,7 @@ fn build_ui(app: &gtk::Application, state: &Rc<AppState>) {
     });
     window.add_controller(keys);
     window.present();
+    layout.panes()[0].current().view.grab_focus();
 }
 
 fn main() -> glib::ExitCode {

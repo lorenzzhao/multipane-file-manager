@@ -377,13 +377,11 @@ fn kind_text(kind: compare::DiffKind) -> &'static str {
     }
 }
 
-/// Ctrl+Shift+D: compare the folders of both panes, then optionally sync.
+/// Ctrl+Shift+D: compare the folders of the active pair, then optionally sync.
 pub fn compare_panes(ctx: &ActionCtx) {
-    if ctx.panes.len() < 2 {
-        return;
-    }
-    let left = ctx.panes[0].current().cwd.borrow().clone();
-    let right = ctx.panes[1].current().cwd.borrow().clone();
+    let (left_pane, right_pane) = ctx.pair();
+    let left = left_pane.current().cwd.borrow().clone();
+    let right = right_pane.current().cwd.borrow().clone();
     let window = ctx.window.clone();
 
     let dialog = gtk::AlertDialog::builder()

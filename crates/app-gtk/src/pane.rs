@@ -1,13 +1,13 @@
 //! Panes, tabs and the shared application state.
 
 use crate::{ops_ui, tools_ui};
-use core_config::{Bookmarks, Config};
+use core_config::{Bookmarks, Config, PairSession, PaneSession, Session, MAX_PAIRS};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 const ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,\
@@ -21,6 +21,9 @@ pub struct AppState {
     bookmarks_path: Option<PathBuf>,
     archive_root: PathBuf,
     archive_counter: Cell<u32>,
+    session_path: Option<PathBuf>,
+    /// The window layout, so that shutdown can save it.
+    layout: RefCell<Weak<Layout>>,
 }
 
 impl AppState {
@@ -41,6 +44,8 @@ impl AppState {
             bookmarks_path,
             archive_root: archives.join(std::process::id().to_string()),
             archive_counter: Cell::new(0),
+            session_path: Session::default_path(),
+            layout: RefCell::new(Weak::new()),
         })
     }
 
@@ -65,8 +70,27 @@ impl AppState {
         Ok(dir)
     }
 
+    /// The layout to start with: the previous run's (if enabled and readable),
+    /// otherwise one pair in the home folder.
+    pub fn initial_session(&self, home: &Path) -> Session {
+        let home_str = home.to_string_lossy().into_owned();
+        let restored = if self.config.restore_session {
+            self.session_path.as_deref().and_then(Session::load)
+        } else {
+            None
+        };
+        restored
+            .unwrap_or_default()
+            .sanitized(&home_str, |folder| Path::new(folder).is_dir())
+    }
+
     pub fn shutdown(&self) {
         self.save_bookmarks();
+        if let (Some(path), Some(layout)) = (&self.session_path, self.layout.borrow().upgrade()) {
+            if let Err(e) = layout.snapshot().save(path) {
+                eprintln!("mpfm: cannot save session: {e}");
+            }
+        }
         let _ = fs::remove_dir_all(&self.archive_root);
     }
 }
@@ -91,18 +115,34 @@ fn remove_stale_archive_dirs(base: &Path) {
 #[derive(Clone)]
 pub struct ActionCtx {
     pub window: gtk::ApplicationWindow,
+    pub layout: Rc<Layout>,
+    /// All panes in Tab order: pair 0 left, pair 0 right, pair 1 left, ...
+    /// Pane `i` and pane `i ^ 1` form a pair.
     pub panes: Vec<Rc<Pane>>,
     pub state: Rc<AppState>,
     pub active: usize,
 }
 
 impl ActionCtx {
+    pub fn new(window: gtk::ApplicationWindow, layout: &Rc<Layout>, state: &Rc<AppState>, active: usize) -> Self {
+        let panes = layout.panes();
+        let active = active.min(panes.len().saturating_sub(1));
+        ActionCtx { window, layout: layout.clone(), panes, state: state.clone(), active }
+    }
+
     pub fn src(&self) -> Rc<Tab> {
         self.panes[self.active].current()
     }
 
+    /// The other pane of the active pair: target of copy, move, pack, extract.
     pub fn dst(&self) -> Rc<Tab> {
-        self.panes[(self.active + 1) % self.panes.len()].current()
+        self.panes[self.active ^ 1].current()
+    }
+
+    /// (left, right) pane of the active pair.
+    pub fn pair(&self) -> (Rc<Pane>, Rc<Pane>) {
+        let base = self.active & !1;
+        (self.panes[base].clone(), self.panes[base + 1].clone())
     }
 }
 
@@ -268,6 +308,16 @@ impl Tab {
         *self.cwd.borrow_mut() = target;
     }
 
+    /// The folder to restore this tab to: inside a browsed archive that is
+    /// the folder holding the archive, because the extracted copy is temporary.
+    pub fn persistent_dir(&self) -> PathBuf {
+        let cwd = self.cwd.borrow().clone();
+        match &*self.archive_origin.borrow() {
+            Some((root, back)) if cwd.starts_with(root) => back.clone(),
+            _ => cwd,
+        }
+    }
+
     /// Shows an extracted archive; Backspace at its root returns to `back`.
     pub fn enter_archive(&self, extracted: PathBuf, back: PathBuf) {
         *self.archive_origin.borrow_mut() = Some((extracted.clone(), back));
@@ -353,6 +403,25 @@ impl Pane {
         pane
     }
 
+    /// Rebuilds a pane from a (sanitized) session entry.
+    pub fn from_session(session: &PaneSession, state: Rc<AppState>) -> Rc<Self> {
+        let mut tabs = session.tabs.iter().map(PathBuf::from);
+        let first = tabs.next().unwrap_or_else(|| PathBuf::from("/"));
+        let pane = Pane::new(first, state);
+        for tab in tabs {
+            pane.add_tab(tab);
+        }
+        pane.root.set_current_page(Some(session.current as u32));
+        pane
+    }
+
+    pub fn snapshot(&self) -> PaneSession {
+        PaneSession {
+            tabs: self.tabs.borrow().iter().map(|t| t.persistent_dir().to_string_lossy().into_owned()).collect(),
+            current: self.current_index(),
+        }
+    }
+
     pub fn add_tab(&self, path: PathBuf) {
         let tab = Tab::new(path, self.state.clone());
         let index = self.root.append_page(&tab.root, Some(&tab.title));
@@ -396,6 +465,207 @@ impl Pane {
 
     pub fn refilter(&self) {
         self.tabs.borrow().iter().for_each(|t| t.refilter());
+    }
+}
+
+
+/// One row: left and right pane next to each other.
+struct Pair {
+    row: gtk::Paned,
+    left: Rc<Pane>,
+    right: Rc<Pane>,
+}
+
+/// Which rows get their left/right split reset to 50:50.
+#[derive(Clone, Copy)]
+enum Split {
+    None,
+    All,
+    One(usize),
+}
+
+/// All pairs, stacked vertically with draggable dividers.
+pub struct Layout {
+    pub root: gtk::Box,
+    rows: RefCell<Vec<Pair>>,
+    /// Vertical dividers, outermost first (rows are nested: row 0 over (row 1 over (...))).
+    dividers: RefCell<Vec<gtk::Paned>>,
+    state: Rc<AppState>,
+}
+
+impl Layout {
+    pub fn new(state: &Rc<AppState>, session: &Session) -> Rc<Self> {
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.set_hexpand(true);
+        root.set_vexpand(true);
+        let layout = Rc::new(Layout {
+            root,
+            rows: RefCell::new(Vec::new()),
+            dividers: RefCell::new(Vec::new()),
+            state: state.clone(),
+        });
+        for pair in &session.pairs {
+            let left = Pane::from_session(&pair.left, state.clone());
+            let right = Pane::from_session(&pair.right, state.clone());
+            let pair = layout.make_pair(left, right);
+            layout.rows.borrow_mut().push(pair);
+        }
+        layout.rebuild();
+        *state.layout.borrow_mut() = Rc::downgrade(&layout);
+        layout.schedule_equalize(Split::All);
+        layout
+    }
+
+    fn make_pair(&self, left: Rc<Pane>, right: Rc<Pane>) -> Pair {
+        let row = gtk::Paned::new(gtk::Orientation::Horizontal);
+        row.set_start_child(Some(&left.root));
+        row.set_end_child(Some(&right.root));
+        row.set_resize_start_child(true);
+        row.set_resize_end_child(true);
+        row.set_shrink_start_child(false);
+        row.set_shrink_end_child(false);
+        row.set_hexpand(true);
+        row.set_vexpand(true);
+        Pair { row, left, right }
+    }
+
+    /// Re-creates the nested vertical dividers around the current rows.
+    fn rebuild(&self) {
+        for divider in self.dividers.borrow().iter() {
+            divider.set_start_child(None::<&gtk::Widget>);
+            divider.set_end_child(None::<&gtk::Widget>);
+        }
+        while let Some(child) = self.root.first_child() {
+            self.root.remove(&child);
+        }
+        let rows: Vec<gtk::Widget> = self.rows.borrow().iter().map(|p| p.row.clone().upcast()).collect();
+        let mut dividers = Vec::new();
+        let top = chain(&rows, &mut dividers);
+        self.root.append(&top);
+        *self.dividers.borrow_mut() = dividers;
+    }
+
+    /// All panes in Tab order.
+    pub fn panes(&self) -> Vec<Rc<Pane>> {
+        self.rows.borrow().iter().flat_map(|p| [p.left.clone(), p.right.clone()]).collect()
+    }
+
+    /// Positions of the vertical dividers (outermost first).
+    pub fn divider_positions(&self) -> Vec<i32> {
+        self.dividers.borrow().iter().map(|d| d.position()).collect()
+    }
+
+    /// Position of the left/right divider of every pair.
+    pub fn split_positions(&self) -> Vec<i32> {
+        self.rows.borrow().iter().map(|p| p.row.position()).collect()
+    }
+
+    pub fn pair_count(&self) -> usize {
+        self.rows.borrow().len()
+    }
+
+    pub fn snapshot(&self) -> Session {
+        Session {
+            pairs: self
+                .rows
+                .borrow()
+                .iter()
+                .map(|p| PairSession { left: p.left.snapshot(), right: p.right.snapshot() })
+                .collect(),
+        }
+    }
+
+    /// Inserts a new pair below pair `after`. False if the limit is reached.
+    pub fn add_pair_below(self: &Rc<Self>, after: usize, left_dir: PathBuf, right_dir: PathBuf) -> bool {
+        let count = self.rows.borrow().len();
+        if count >= MAX_PAIRS {
+            return false;
+        }
+        let left = Pane::new(left_dir, self.state.clone());
+        let right = Pane::new(right_dir, self.state.clone());
+        let pair = self.make_pair(left.clone(), right);
+        let at = (after + 1).min(count);
+        self.rows.borrow_mut().insert(at, pair);
+        self.rebuild();
+        self.schedule_equalize(Split::One(at));
+        // Queued after the panes' own focus requests, so the new left pane wins.
+        glib::idle_add_local_once(move || {
+            left.current().view.grab_focus();
+        });
+        true
+    }
+
+    /// Removes pair `index`. The last pair cannot be removed.
+    pub fn close_pair(self: &Rc<Self>, index: usize) -> bool {
+        if self.rows.borrow().len() <= 1 || index >= self.rows.borrow().len() {
+            return false;
+        }
+        self.rows.borrow_mut().remove(index);
+        self.rebuild();
+        self.schedule_equalize(Split::None);
+        true
+    }
+
+    /// Gives every row the same height (and new rows a 50:50 split) once the
+    /// widgets have a size; retries for about 2.4 s.
+    fn schedule_equalize(self: &Rc<Self>, split: Split) {
+        let weak = Rc::downgrade(self);
+        let mut tries = 0;
+        glib::timeout_add_local(Duration::from_millis(60), move || {
+            let Some(layout) = weak.upgrade() else { return glib::ControlFlow::Break };
+            tries += 1;
+            if layout.root.height() > 0 && layout.root.width() > 0 {
+                layout.equalize(split);
+                glib::ControlFlow::Break
+            } else if tries > 40 {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    fn equalize(&self, split: Split) {
+        let rows = self.rows.borrow();
+        let count = rows.len() as i32;
+        if count > 1 {
+            let row_height = self.root.height() / count;
+            for divider in self.dividers.borrow().iter() {
+                divider.set_position(row_height);
+            }
+        }
+        for (i, pair) in rows.iter().enumerate() {
+            let reset = match split {
+                Split::None => false,
+                Split::All => true,
+                Split::One(index) => index == i,
+            };
+            // A row is as wide as the layout; the row itself may not be laid out yet.
+            if reset && self.root.width() > 0 {
+                pair.row.set_position(self.root.width() / 2);
+            }
+        }
+    }
+}
+
+/// `row0 / (row1 / (row2 ...))` as nested vertical paned widgets.
+fn chain(rows: &[gtk::Widget], dividers: &mut Vec<gtk::Paned>) -> gtk::Widget {
+    match rows {
+        [] => gtk::Box::new(gtk::Orientation::Vertical, 0).upcast(),
+        [only] => only.clone(),
+        [first, rest @ ..] => {
+            let divider = gtk::Paned::new(gtk::Orientation::Vertical);
+            divider.set_resize_start_child(true);
+            divider.set_resize_end_child(true);
+            divider.set_shrink_start_child(false);
+            divider.set_shrink_end_child(false);
+            divider.set_vexpand(true);
+            divider.set_start_child(Some(first));
+            dividers.push(divider.clone());
+            let inner = chain(rest, dividers);
+            divider.set_end_child(Some(&inner));
+            divider.upcast()
+        }
     }
 }
 

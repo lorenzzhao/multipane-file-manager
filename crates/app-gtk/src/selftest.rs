@@ -3,7 +3,9 @@
 //! config/cache, so nothing of the user's is touched. Exit code 0 = all passed.
 
 use crate::ops_ui::{self, OpKind};
-use crate::pane::{ActionCtx, AppState, Pane};
+use crate::pane::{ActionCtx, AppState, Layout};
+use crate::{active_pane, perform, Action};
+use core_config::{PairSession, PaneSession, Session};
 use core_ops::Conflict;
 use gtk::glib;
 use gtk::prelude::*;
@@ -66,10 +68,15 @@ fn setup_tree() -> PathBuf {
 
 pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
     let dir = setup_tree();
-    let panes = vec![Pane::new(dir.clone(), state.clone()), Pane::new(dir.join("dest"), state.clone())];
-    let window = crate::make_window(app, &panes);
+    let to_str = |p: &Path| p.to_string_lossy().into_owned();
+    let layout = Layout::new(state, &Session::single_pair(&to_str(&dir), &to_str(&dir.join("dest"))));
+    let window = crate::make_window(app, &layout);
     window.present();
-    let ctx = ActionCtx { window, panes, state: state.clone(), active: 0 };
+    let make_ctx = {
+        let (window, layout, state) = (window.clone(), layout.clone(), state.clone());
+        move |active: usize| ActionCtx::new(window.clone(), &layout, &state, active)
+    };
+    let ctx = make_ctx(0);
     let tab = ctx.src();
 
     let mut steps: VecDeque<Step> = VecDeque::new();
@@ -211,6 +218,125 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             let recent = state.bookmarks.borrow().recent.clone();
             let ok = recent.iter().any(|p| Path::new(p) == dir);
             r.check("navigation is recorded in recent folders", ok, || format!("{recent:?}"));
+            true
+        }));
+    }
+
+    // ---- pairs -----------------------------------------------------------
+    // Geometry is checked through the divider positions the layout sets, not
+    // through allocated sizes: a window hidden behind others gets no frame
+    // callbacks from the compositor, so GTK may not lay it out for a long time.
+    {
+        let layout = layout.clone();
+        steps.push_back(step("single pair split", 150, move |r| {
+            let (width, splits) = (layout.root.width(), layout.split_positions());
+            if width < 100 || splits[0] <= 0 {
+                return false;
+            }
+            r.check("left/right divider starts in the middle", (splits[0] - width / 2).abs() <= 2, || format!("{} of {width}", splits[0]));
+            true
+        }));
+    }
+    {
+        let (layout, make_ctx) = (layout.clone(), make_ctx.clone());
+        steps.push_back(step("new pair", 1, move |r| {
+            perform(Action::NewPair, &make_ctx(0));
+            r.check("Ctrl+N adds a pair (4 panes)", layout.pair_count() == 2 && layout.panes().len() == 4, || format!("{} pairs", layout.pair_count()));
+            true
+        }));
+    }
+    {
+        let (layout, dir) = (layout.clone(), dir.clone());
+        steps.push_back(step("new pair folders", 1, move |r| {
+            let panes = layout.panes();
+            let (a, b) = (panes[2].current().persistent_dir(), panes[3].current().persistent_dir());
+            r.check("new pair opens in the same two folders", a == dir && b == dir.join("dest"), || format!("{a:?} {b:?}"));
+            true
+        }));
+    }
+    {
+        let layout = layout.clone();
+        steps.push_back(step("equal heights", 150, move |r| {
+            let (height, width) = (layout.root.height(), layout.root.width());
+            let (dividers, splits) = (layout.divider_positions(), layout.split_positions());
+            if height < 100 || dividers.len() != 1 || dividers[0] <= 0 || splits.len() != 2 || splits[1] <= 0 {
+                return false;
+            }
+            r.check("two rows get equal height (divider in the middle)", (dividers[0] - height / 2).abs() <= 2, || format!("{} of {height}", dividers[0]));
+            r.check("the new pair's divider starts in the middle", (splits[1] - width / 2).abs() <= 2, || format!("{} of {width}", splits[1]));
+            true
+        }));
+    }
+    {
+        let (layout, window, make_ctx) = (layout.clone(), window.clone(), make_ctx.clone());
+        let mut settle = 0;
+        steps.push_back(step("tab order", 40, move |r| {
+            settle += 1;
+            if settle < 4 {
+                return false; // let the queued focus requests of the new pair run first
+            }
+            let panes = layout.panes();
+            panes[0].current().view.grab_focus();
+            let mut visited = Vec::new();
+            for _ in 0..5 {
+                let active = active_pane(&window, &layout.panes());
+                visited.push(active);
+                perform(Action::NextPane, &make_ctx(active.unwrap_or(0)));
+            }
+            r.check("Tab walks left, right, next pair left, right, wraps to first", visited == [Some(0), Some(1), Some(2), Some(3), Some(0)], || format!("{visited:?}"));
+            // Back from pane 1 (we are on it now): Shift+Tab goes 1 -> 0 -> 3 -> 2.
+            let mut back = Vec::new();
+            for _ in 0..3 {
+                let active = active_pane(&window, &layout.panes());
+                perform(Action::PrevPane, &make_ctx(active.unwrap_or(0)));
+                back.push(active_pane(&window, &layout.panes()));
+            }
+            r.check("Shift+Tab walks the opposite way and wraps", back == [Some(0), Some(3), Some(2)], || format!("{back:?}"));
+            true
+        }));
+    }
+    {
+        let (layout, make_ctx) = (layout.clone(), make_ctx.clone());
+        steps.push_back(step("partner pane", 1, move |r| {
+            let panes = layout.panes();
+            let ok = Rc::ptr_eq(&make_ctx(2).dst(), &panes[3].current())
+                && Rc::ptr_eq(&make_ctx(3).dst(), &panes[2].current())
+                && Rc::ptr_eq(&make_ctx(0).dst(), &panes[1].current());
+            let (l, rr) = make_ctx(3).pair();
+            let pair_ok = Rc::ptr_eq(&l, &panes[2]) && Rc::ptr_eq(&rr, &panes[3]);
+            r.check("copy/move/compare use the other pane of the same pair", ok && pair_ok, String::new);
+            true
+        }));
+    }
+    {
+        let (layout, make_ctx) = (layout.clone(), make_ctx.clone());
+        steps.push_back(step("close pair", 1, move |r| {
+            perform(Action::ClosePair, &make_ctx(2));
+            r.check("Ctrl+Shift+W closes a pair", layout.pair_count() == 1 && layout.panes().len() == 2, || format!("{} pairs", layout.pair_count()));
+            perform(Action::ClosePair, &make_ctx(0));
+            r.check("the last pair cannot be closed", layout.pair_count() == 1, || format!("{} pairs", layout.pair_count()));
+            true
+        }));
+    }
+    {
+        let (state, dir) = (ctx.state.clone(), dir.clone());
+        steps.push_back(step("session restore", 1, move |r| {
+            let s = |p: PathBuf| p.to_string_lossy().into_owned();
+            let session = Session {
+                pairs: vec![
+                    PairSession {
+                        left: PaneSession { tabs: vec![s(dir.clone()), s(dir.join("sub"))], current: 1 },
+                        right: PaneSession { tabs: vec![s(dir.join("dest"))], current: 0 },
+                    },
+                    PairSession {
+                        left: PaneSession { tabs: vec![s(dir.join("dest"))], current: 0 },
+                        right: PaneSession { tabs: vec![s(dir.clone())], current: 0 },
+                    },
+                ],
+            };
+            let restored = Layout::new(&state, &session);
+            let snapshot = restored.snapshot();
+            r.check("a saved layout (pairs, tabs, current tab) is rebuilt exactly", snapshot == session, || format!("{snapshot:?}"));
             true
         }));
     }

@@ -29,6 +29,8 @@ pub struct UserAction {
 #[serde(default)]
 pub struct Config {
     pub show_hidden: bool,
+    /// Reopen the pairs, tabs and folders of the previous run.
+    pub restore_session: bool,
     /// Re-read and compare every copied file (slower, safer).
     pub verify_after_copy: bool,
     /// User-defined commands, `[[actions]]` tables in the config file.
@@ -68,11 +70,14 @@ impl Default for Config {
             ("pack", "<Control><Shift>p"),
             ("extract", "<Control><Shift>e"),
             ("add_to_archive", "<Control><Shift>a"),
+            ("prev_pane", "<Shift>Tab"),
+            ("new_pair", "<Control>n"),
+            ("close_pair", "<Control><Shift>w"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
-        Self { show_hidden: false, verify_after_copy: false, actions: Vec::new(), keybindings }
+        Self { show_hidden: false, restore_session: true, verify_after_copy: false, actions: Vec::new(), keybindings }
     }
 }
 
@@ -99,6 +104,9 @@ impl Config {
         let user: PartialConfig = toml::from_str(text).map_err(ConfigError::Parse)?;
         if let Some(v) = user.show_hidden {
             cfg.show_hidden = v;
+        }
+        if let Some(v) = user.restore_session {
+            cfg.restore_session = v;
         }
         if let Some(v) = user.verify_after_copy {
             cfg.verify_after_copy = v;
@@ -169,6 +177,86 @@ pub fn expand_command(
     Some(out)
 }
 
+pub const MAX_PAIRS: usize = 8;
+pub const MAX_TABS: usize = 16;
+
+/// Tabs of one pane: folders plus which tab was current.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PaneSession {
+    pub tabs: Vec<String>,
+    pub current: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PairSession {
+    pub left: PaneSession,
+    pub right: PaneSession,
+}
+
+/// The window layout (pairs of panes, top to bottom), stored in `session.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Session {
+    pub pairs: Vec<PairSession>,
+}
+
+impl Session {
+    pub fn single_pair(left: &str, right: &str) -> Self {
+        let pane = |folder: &str| PaneSession { tabs: vec![folder.to_owned()], current: 0 };
+        Session { pairs: vec![PairSession { left: pane(left), right: pane(right) }] }
+    }
+
+    pub fn default_path() -> Option<PathBuf> {
+        Config::default_path().map(|p| p.with_file_name("session.toml"))
+    }
+
+    /// `None` if the file is missing or not valid.
+    pub fn load(path: &Path) -> Option<Self> {
+        fs::read_to_string(path).ok().and_then(|t| toml::from_str(&t).ok())
+    }
+
+    /// Writes atomically (temp file + rename).
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let text = toml::to_string_pretty(self).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, path)
+    }
+
+    /// Makes a loaded session safe to use: limits the numbers of pairs and
+    /// tabs, replaces folders that no longer exist by `home`, and guarantees
+    /// at least one pair with one tab per pane. A damaged file never breaks
+    /// the start.
+    pub fn sanitized(mut self, home: &str, is_dir: impl Fn(&str) -> bool) -> Self {
+        self.pairs.truncate(MAX_PAIRS);
+        if self.pairs.is_empty() {
+            return Session::single_pair(home, home);
+        }
+        let fix = |pane: &mut PaneSession| {
+            pane.tabs.truncate(MAX_TABS);
+            for tab in &mut pane.tabs {
+                if !is_dir(tab) {
+                    *tab = home.to_owned();
+                }
+            }
+            if pane.tabs.is_empty() {
+                pane.tabs.push(home.to_owned());
+            }
+            pane.current = pane.current.min(pane.tabs.len() - 1);
+        };
+        for pair in &mut self.pairs {
+            fix(&mut pair.left);
+            fix(&mut pair.right);
+        }
+        self
+    }
+}
+
 const RECENT_LIMIT: usize = 20;
 
 /// Saved folders plus the most recently visited ones, stored in
@@ -231,6 +319,7 @@ impl Bookmarks {
 struct PartialConfig {
     show_hidden: Option<bool>,
     verify_after_copy: Option<bool>,
+    restore_session: Option<bool>,
     actions: Option<Vec<UserAction>>,
     keybindings: Option<BTreeMap<String, String>>,
 }
@@ -286,6 +375,57 @@ mod tests {
         assert!(expand_command(&t(&["x", "{file}"]), &[], dir, other).is_none());
         assert!(expand_command(&t(&["x", "{dir}"]), &[], dir, other).is_some());
         assert!(expand_command(&[], &files, dir, other).is_none());
+    }
+
+    #[test]
+    fn session_round_trip_and_sanitizing() {
+        let dir = std::env::temp_dir().join(format!("mpfm-session-{}", std::process::id()));
+        let path = dir.join("session.toml");
+        let session = Session {
+            pairs: vec![
+                PairSession {
+                    left: PaneSession { tabs: vec!["/a".into(), "/b".into()], current: 1 },
+                    right: PaneSession { tabs: vec!["/c".into()], current: 0 },
+                },
+                PairSession::default(),
+            ],
+        };
+        session.save(&path).unwrap();
+        assert_eq!(Session::load(&path), Some(session.clone()));
+
+        // /b is gone; the empty pair gets a tab; current is clamped.
+        let fixed = session.sanitized("/home/x", |p| p != "/b");
+        assert_eq!(fixed.pairs[0].left.tabs, ["/a", "/home/x"]);
+        assert_eq!(fixed.pairs[1].left.tabs, ["/home/x"]);
+        assert_eq!(fixed.pairs[1].right.current, 0);
+
+        std::fs::write(&path, "pairs = [[[").unwrap();
+        assert_eq!(Session::load(&path), None);
+        assert_eq!(Session::load(&dir.join("missing.toml")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitizing_limits_sizes_and_never_returns_nothing() {
+        let many = Session {
+            pairs: (0..20)
+                .map(|_| PairSession {
+                    left: PaneSession { tabs: vec!["/t".into(); 40], current: 99 },
+                    right: PaneSession::default(),
+                })
+                .collect(),
+        };
+        let fixed = many.sanitized("/h", |_| true);
+        assert_eq!(fixed.pairs.len(), MAX_PAIRS);
+        assert_eq!(fixed.pairs[0].left.tabs.len(), MAX_TABS);
+        assert_eq!(fixed.pairs[0].left.current, MAX_TABS - 1);
+        assert_eq!(Session::default().sanitized("/h", |_| true), Session::single_pair("/h", "/h"));
+    }
+
+    #[test]
+    fn restore_session_flag_defaults_on() {
+        assert!(Config::default().restore_session);
+        assert!(!Config::parse("restore_session = false").unwrap().restore_session);
     }
 
     #[test]
