@@ -1,0 +1,13 @@
+[package]
+name = "core-tools"
+description = "Search, multi-rename, compare/sync, checksums, archives and preview for multipane-file-manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+core-ops = { path = "../core-ops" }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+tar = "0.4"
+flate2 = "1"

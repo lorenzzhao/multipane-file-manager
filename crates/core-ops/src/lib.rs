@@ -10,13 +10,16 @@
 //! * `Overwrite` refuses to replace a directory with a file or vice versa.
 //! * A moved source is only deleted when nothing in it was skipped.
 
+pub mod hash;
+
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const CHUNK: usize = 256 * 1024;
+pub(crate) const CHUNK: usize = 256 * 1024;
 
 /// What to do when the destination already exists.
 /// Directories that exist on both sides are always merged.
@@ -27,6 +30,14 @@ pub enum Conflict {
     Overwrite,
     /// Keep both: the new item becomes `name (1).ext`, `name (2).ext`, ...
     KeepBoth,
+}
+
+/// Options for [`copy_with`] and [`move_with`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    pub conflict: Conflict,
+    /// Re-read every copied file and compare its SHA-256 with the source.
+    pub verify: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -65,12 +76,13 @@ impl fmt::Display for OpError {
 
 impl std::error::Error for OpError {}
 
-fn io_err(path: &Path) -> impl FnOnce(io::Error) -> OpError + '_ {
+pub(crate) fn io_err(path: &Path) -> impl FnOnce(io::Error) -> OpError + '_ {
     move |source| OpError::Io { path: path.to_path_buf(), source }
 }
 
 struct Ctx<'a> {
     conflict: Conflict,
+    verify: bool,
     cancel: &'a AtomicBool,
     on_progress: &'a mut dyn FnMut(&Progress),
     progress: Progress,
@@ -86,7 +98,7 @@ impl<'a> Ctx<'a> {
     ) -> Self {
         let (items_total, bytes_total) = sources.iter().map(|s| scan(s)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
         let progress = Progress { items_total, bytes_total, ..Progress::default() };
-        Ctx { conflict, cancel, on_progress, progress, summary: Summary::default() }
+        Ctx { conflict, verify: false, cancel, on_progress, progress, summary: Summary::default() }
     }
 
     fn check(&self) -> Result<(), OpError> {
@@ -124,6 +136,11 @@ fn scan(path: &Path) -> (u64, u64) {
     } else {
         (1, if meta.is_file() { meta.len() } else { 0 })
     }
+}
+
+/// Number of items (files, dirs, links) and total file bytes below `path`.
+pub fn scan_tree(path: &Path) -> (u64, u64) {
+    scan(path)
 }
 
 fn exists(path: &Path) -> bool {
@@ -253,6 +270,7 @@ fn copy_file(ctx: &mut Ctx, src: &Path, dst: &Path, meta: &fs::Metadata) -> Resu
     let mut input = File::open(src).map_err(io_err(src))?;
     let mut output = File::create(dst).map_err(io_err(dst))?;
     let mut buf = vec![0u8; CHUNK];
+    let mut hasher = ctx.verify.then(Sha256::new);
     loop {
         if let Err(e) = ctx.check() {
             drop(output);
@@ -264,11 +282,28 @@ fn copy_file(ctx: &mut Ctx, src: &Path, dst: &Path, meta: &fs::Metadata) -> Resu
             break;
         }
         output.write_all(&buf[..n]).map_err(io_err(dst))?;
+        if let Some(h) = hasher.as_mut() {
+            h.update(&buf[..n]);
+        }
         ctx.progress.bytes_done += n as u64;
         ctx.summary.bytes += n as u64;
         ctx.report();
     }
     drop(output);
+    if let Some(h) = hasher {
+        let expected = hash::to_hex(&h.finalize());
+        let actual = match hash::sha256_file(dst, ctx.cancel) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = fs::remove_file(dst);
+                return Err(e);
+            }
+        };
+        if expected != actual {
+            let _ = fs::remove_file(dst);
+            return Err(OpError::Invalid(format!("verification failed for {}", dst.display())));
+        }
+    }
     let _ = fs::set_permissions(dst, meta.permissions());
     Ok(())
 }
@@ -284,7 +319,7 @@ fn copy_symlink(src: &Path, _dst: &Path) -> Result<(), OpError> {
     Err(OpError::Invalid(format!("copying symlinks is not supported here: {}", src.display())))
 }
 
-/// Copies `sources` into `dest_dir`.
+/// Copies `sources` into `dest_dir` (no verification).
 pub fn copy(
     sources: &[PathBuf],
     dest_dir: &Path,
@@ -292,8 +327,20 @@ pub fn copy(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(&Progress),
 ) -> Result<Summary, OpError> {
+    copy_with(sources, dest_dir, Options { conflict, verify: false }, cancel, on_progress)
+}
+
+/// Copies `sources` into `dest_dir`.
+pub fn copy_with(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    opts: Options,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> Result<Summary, OpError> {
     check_dest_dir(dest_dir)?;
-    let mut ctx = Ctx::new(conflict, cancel, on_progress, sources);
+    let mut ctx = Ctx::new(opts.conflict, cancel, on_progress, sources);
+    ctx.verify = opts.verify;
     for src in sources {
         check_not_into_itself(src, dest_dir)?;
         let dst = dest_dir.join(file_name(src)?);
@@ -302,8 +349,7 @@ pub fn copy(
     Ok(ctx.summary)
 }
 
-/// Moves `sources` into `dest_dir`: rename when possible, otherwise
-/// copy and then delete the source (only if nothing was skipped).
+/// Moves `sources` into `dest_dir` (no verification).
 pub fn move_items(
     sources: &[PathBuf],
     dest_dir: &Path,
@@ -311,8 +357,22 @@ pub fn move_items(
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(&Progress),
 ) -> Result<Summary, OpError> {
+    move_with(sources, dest_dir, Options { conflict, verify: false }, cancel, on_progress)
+}
+
+/// Moves `sources` into `dest_dir`: rename when possible, otherwise
+/// copy (verified if requested) and then delete the source, only if
+/// nothing was skipped.
+pub fn move_with(
+    sources: &[PathBuf],
+    dest_dir: &Path,
+    opts: Options,
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> Result<Summary, OpError> {
     check_dest_dir(dest_dir)?;
-    let mut ctx = Ctx::new(conflict, cancel, on_progress, sources);
+    let mut ctx = Ctx::new(opts.conflict, cancel, on_progress, sources);
+    ctx.verify = opts.verify;
     for src in sources {
         ctx.check()?;
         check_not_into_itself(src, dest_dir)?;
@@ -438,6 +498,18 @@ mod tests {
         assert_eq!(summary, Summary { processed: 1, skipped: 0, bytes: 5 });
         assert_eq!((last.items_done, last.items_total), (1, 1));
         assert_eq!((last.bytes_done, last.bytes_total), (5, 5));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verified_copy_succeeds_and_matches() {
+        let root = scratch("verify");
+        fs::write(root.join("a.bin"), vec![42u8; CHUNK * 2 + 17]).unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        let opts = Options { conflict: Conflict::Skip, verify: true };
+        let s = copy_with(&[root.join("a.bin")], &root.join("d"), opts, &no_cancel(), &mut |_| {}).unwrap();
+        assert_eq!(s.bytes, (CHUNK * 2 + 17) as u64);
+        assert_eq!(fs::read(root.join("d/a.bin")).unwrap(), fs::read(root.join("a.bin")).unwrap());
         let _ = fs::remove_dir_all(&root);
     }
 
