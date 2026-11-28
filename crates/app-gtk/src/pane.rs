@@ -405,6 +405,7 @@ impl Pane {
         let root = gtk::Notebook::new();
         root.set_scrollable(true);
         root.set_show_tabs(false);
+        root.add_css_class("pane-frame");
         let pane = Rc::new(Pane { root, tabs: RefCell::new(Vec::new()), state });
         pane.add_tab_with_focus(start, false);
         pane
@@ -484,6 +485,11 @@ impl Pane {
     }
 
     pub fn set_active(&self, active: bool) {
+        if active {
+            self.root.add_css_class("pane-active");
+        } else {
+            self.root.remove_css_class("pane-active");
+        }
         self.tabs.borrow().iter().for_each(|t| t.set_active(active));
     }
 }
@@ -511,10 +517,66 @@ pub struct Layout {
     /// Vertical dividers, outermost first (rows are nested: row 0 over (row 1 over (...))).
     dividers: RefCell<Vec<gtk::Paned>>,
     state: Rc<AppState>,
+    /// Index of the pane that last had the focus (menus take the focus away).
+    last_active: Cell<usize>,
+}
+
+/// Accent colours of the current theme: named colours if the theme has them.
+#[allow(deprecated)]
+fn accent_colors(widget: &gtk::Widget) -> (String, String) {
+    let context = widget.style_context();
+    for (bg, fg) in [("accent_bg_color", "accent_fg_color"), ("theme_selected_bg_color", "theme_selected_fg_color")] {
+        if context.lookup_color(bg).is_some() && context.lookup_color(fg).is_some() {
+            return (format!("@{bg}"), format!("@{fg}"));
+        }
+    }
+    ("#3584e4".to_owned(), "#ffffff".to_owned())
+}
+
+fn pane_css(accent_bg: &str, accent_fg: &str) -> String {
+    format!(
+        "
+        /* The pane with the keyboard focus: thick accent frame and a filled path bar. */
+        .pane-frame {{ border: 3px solid transparent; }}
+        .pane-frame.pane-active {{ border-color: {accent_bg}; }}
+        .pane-path {{ padding: 4px 6px; color: alpha(currentColor, 0.75); }}
+        .pane-path.pane-active {{ background-color: {accent_bg}; color: {accent_fg}; font-weight: bold; }}
+
+        /* Tabs as separate, bordered shapes. */
+        .pane-frame > header.top {{
+            padding: 3px 4px 0 4px;
+            background-color: alpha(currentColor, 0.07);
+            border-bottom: 1px solid alpha(currentColor, 0.35);
+        }}
+        .pane-frame > header.top > tabs > tab {{
+            min-height: 0;
+            padding: 3px 12px;
+            margin: 0 3px 0 0;
+            border: 1px solid alpha(currentColor, 0.30);
+            border-bottom: none;
+            border-radius: 6px 6px 0 0;
+            background-color: alpha(currentColor, 0.06);
+            box-shadow: none;
+            outline: none;
+        }}
+        .pane-frame > header.top > tabs > tab:hover {{ background-color: alpha(currentColor, 0.14); }}
+        .pane-frame > header.top > tabs > tab:checked {{
+            background-color: @window_bg_color;
+            border-color: alpha(currentColor, 0.55);
+            font-weight: bold;
+            box-shadow: none;
+        }}
+        .pane-frame.pane-active > header.top > tabs > tab:checked {{
+            background-color: {accent_bg};
+            color: {accent_fg};
+            border-color: {accent_bg};
+        }}
+        "
+    )
 }
 
 /// Styles shared by all panes; installed once per process.
-fn install_css() {
+fn install_css(widget: &gtk::Widget) {
     thread_local! {
         static DONE: Cell<bool> = const { Cell::new(false) };
     }
@@ -522,26 +584,62 @@ fn install_css() {
         return;
     }
     let Some(display) = gdk::Display::default() else { return };
+    let (accent_bg, accent_fg) = accent_colors(widget);
     let provider = gtk::CssProvider::new();
-    provider.load_from_string(
-        ".pane-path { padding: 4px 6px; }
-         .pane-path.pane-active { background-color: alpha(currentColor, 0.16); font-weight: bold; }",
-    );
+    provider.load_from_string(&pane_css(&accent_bg, &accent_fg));
     #[allow(deprecated)]
     gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
 }
 
+/// True if `pos` lies on the sash between the two children (a few pixels of
+/// slack, so it is easy to hit).
+fn sash_hit(start_end: f64, end_start: f64, pos: f64) -> bool {
+    const SLACK: f64 = 3.0;
+    pos >= start_end - SLACK && pos <= end_start + SLACK
+}
+
+fn is_on_sash(paned: &gtk::Paned, x: f64, y: f64) -> bool {
+    let (Some(start), Some(end)) = (paned.start_child(), paned.end_child()) else { return false };
+    let (Some(a), Some(b)) = (start.compute_bounds(paned), end.compute_bounds(paned)) else { return false };
+    if paned.orientation() == gtk::Orientation::Horizontal {
+        sash_hit((a.x() + a.width()) as f64, b.x() as f64, x)
+    } else {
+        sash_hit((a.y() + a.height()) as f64, b.y() as f64, y)
+    }
+}
+
+/// Double click on the sash of `paned` calls `reset`.
+fn add_sash_reset(paned: &gtk::Paned, reset: impl Fn(&gtk::Paned) + 'static) {
+    paned.set_wide_handle(true);
+    let click = gtk::GestureClick::new();
+    click.set_button(gdk::BUTTON_PRIMARY);
+    click.set_propagation_phase(gtk::PropagationPhase::Capture);
+    let weak = paned.downgrade();
+    click.connect_pressed(move |gesture, n_press, x, y| {
+        if n_press != 2 {
+            return;
+        }
+        let Some(paned) = weak.upgrade() else { return };
+        if is_on_sash(&paned, x, y) {
+            reset(&paned);
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+        }
+    });
+    paned.add_controller(click);
+}
+
 impl Layout {
     pub fn new(state: &Rc<AppState>, session: &Session) -> Rc<Self> {
-        install_css();
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.set_hexpand(true);
         root.set_vexpand(true);
+        install_css(root.upcast_ref());
         let layout = Rc::new(Layout {
             root,
             rows: RefCell::new(Vec::new()),
             dividers: RefCell::new(Vec::new()),
             state: state.clone(),
+            last_active: Cell::new(0),
         });
         for pair in &session.pairs {
             let left = Pane::from_session(&pair.left, state.clone());
@@ -565,6 +663,8 @@ impl Layout {
         row.set_shrink_end_child(false);
         row.set_hexpand(true);
         row.set_vexpand(true);
+        // Double click on the sash: back to 50:50.
+        add_sash_reset(&row, |paned| paned.set_position(paned.width() / 2));
         Pair { row, left, right }
     }
 
@@ -592,14 +692,30 @@ impl Layout {
         let Some(active) = panes.iter().position(|p| focus.is_ancestor(&p.root) || focus == p.root) else {
             return;
         };
+        self.last_active.set(active);
         for (i, pane) in panes.iter().enumerate() {
             pane.set_active(i == active);
         }
     }
 
+    /// The pane that most recently had the focus.
+    pub fn last_active(&self) -> usize {
+        self.last_active.get().min(self.rows.borrow().len() * 2 - 1)
+    }
+
     /// All panes in Tab order.
     pub fn panes(&self) -> Vec<Rc<Pane>> {
         self.rows.borrow().iter().flat_map(|p| [p.left.clone(), p.right.clone()]).collect()
+    }
+
+    /// The left/right divider of pair `index` (for tests).
+    pub fn row_paned(&self, index: usize) -> Option<gtk::Paned> {
+        self.rows.borrow().get(index).map(|p| p.row.clone())
+    }
+
+    /// The vertical divider `index`, outermost first (for tests).
+    pub fn divider_paned(&self, index: usize) -> Option<gtk::Paned> {
+        self.dividers.borrow().get(index).cloned()
     }
 
     /// Positions of the vertical dividers (outermost first).
@@ -717,6 +833,9 @@ fn chain(rows: &[gtk::Widget], dividers: &mut Vec<gtk::Paned>) -> gtk::Widget {
             divider.set_shrink_start_child(false);
             divider.set_shrink_end_child(false);
             divider.set_vexpand(true);
+            // Double click: this row gets its equal share of the space below the divider above.
+            let remaining = rows.len() as i32;
+            add_sash_reset(&divider, move |paned| paned.set_position(paned.height() / remaining));
             divider.set_start_child(Some(first));
             dividers.push(divider.clone());
             let inner = chain(rest, dividers);
@@ -821,4 +940,19 @@ fn text_column(
     column.set_resizable(true);
     column.set_expand(expand);
     column
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sash_hit;
+
+    #[test]
+    fn sash_hit_has_a_little_slack_but_not_much() {
+        // Children end at 100 and start at 106 (a 6 px sash).
+        assert!(sash_hit(100.0, 106.0, 103.0));
+        assert!(sash_hit(100.0, 106.0, 98.0));
+        assert!(sash_hit(100.0, 106.0, 109.0));
+        assert!(!sash_hit(100.0, 106.0, 90.0));
+        assert!(!sash_hit(100.0, 106.0, 120.0));
+    }
 }

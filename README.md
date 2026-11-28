@@ -7,7 +7,12 @@ Panes come in left/right pairs; pairs are stacked vertically (up to 8).
 
 - Pairs of panes (left/right), stacked vertically with draggable dividers; each pane has tabs
 - Layout, tabs and folders are restored on the next start
+- Menu bar (File, View, Go, Tools, Help) showing every action with its shortcut,
+  and a Keyboard shortcuts window (F1)
 - Full keyboard control; configurable keybindings
+- The pane with the focus has a thick accent frame and a filled path bar;
+  tabs are separate bordered shapes
+- Double click on a sash restores 50:50 (left/right) or equal row heights
 - Copy, move, rename, new folder, trash (F8) or permanent delete (Shift+F8),
   with background progress, cancel, skip / keep both / overwrite, and optional
   verify-after-copy (SHA-256)
@@ -55,6 +60,9 @@ mount dialog; never put one in the address.
 | Tab / Shift+Tab | next / previous pane (left, right, next pair's left, right, ... wraps around) |
 | Ctrl+N | new pair below the current one (same two folders) |
 | Ctrl+Shift+W | close the current pair (the last one stays) |
+| F1 | keyboard shortcuts (all actions with their keys) |
+| Ctrl+Q | quit |
+| Double click on a sash | left/right: back to 50:50; between rows: equal heights |
 | Ctrl+H | toggle hidden files |
 | Ctrl+F | quick filter (Esc closes) |
 | F5 / F6 | copy / move selection to the other pane of the same pair |
@@ -92,7 +100,8 @@ parent_dir = "<Alt>Up"
 # action names: toggle_hidden, parent_dir, switch_pane, copy, move, make_dir,
 # prev_pane, new_pair, close_pair, delete, delete_permanent, rename, new_tab, close_tab, next_tab, prev_tab,
 # filter, view, find, multi_rename, compare, checksum, bookmark_add, bookmarks,
-# mounts, connect, open_with, user_actions, pack, extract, add_to_archive
+# mounts, connect, open_with, user_actions, pack, extract, add_to_archive,
+# quit, shortcuts
 
 [[actions]]
 name = "Edit in gedit"
@@ -115,6 +124,8 @@ Bookmarks and recent folders are stored in `bookmarks.toml`, the layout in
 - Pack, extract, copy and move always target the other pane of the active
   pair. Folders that no longer exist are replaced by your home folder when
   restoring.
+- The self-test and screenshot modes run as separate, non-unique instances and
+  never open windows in a running copy of the app.
 - Screenshots: `MPFM_SCREENSHOT=/some/folder cargo run -p app-gtk` renders the
   main window (two and three rows of pairs) and the find, multi-rename,
   bookmarks and viewer dialogs to PNG files using a demo folder, without

@@ -14,7 +14,7 @@ mod tools_ui;
 use core_config::Config;
 use core_ops::Conflict;
 use gtk::prelude::*;
-use gtk::{gdk, glib};
+use gtk::{gdk, gio, glib};
 use ops_ui::OpKind;
 use pane::{ActionCtx, AppState, Layout, Pane, Tab};
 use std::path::PathBuf;
@@ -55,44 +55,133 @@ enum Action {
     Pack,
     Extract,
     AddToArchive,
+    Quit,
+    Shortcuts,
+    About,
     /// Index into `Config::actions`.
     User(usize),
 }
 
-/// Action -> name used in the `[keybindings]` config table.
-const ACTIONS: [(Action, &str); 31] = [
-    (Action::ToggleHidden, "toggle_hidden"),
-    (Action::ParentDir, "parent_dir"),
-    (Action::NextPane, "switch_pane"),
-    (Action::PrevPane, "prev_pane"),
-    (Action::NewPair, "new_pair"),
-    (Action::ClosePair, "close_pair"),
-    (Action::Copy, "copy"),
-    (Action::Move, "move"),
-    (Action::MakeDir, "make_dir"),
-    (Action::Trash, "delete"),
-    (Action::Delete, "delete_permanent"),
-    (Action::Rename, "rename"),
-    (Action::NewTab, "new_tab"),
-    (Action::CloseTab, "close_tab"),
-    (Action::NextTab, "next_tab"),
-    (Action::PrevTab, "prev_tab"),
-    (Action::Filter, "filter"),
-    (Action::View, "view"),
-    (Action::Find, "find"),
-    (Action::MultiRename, "multi_rename"),
-    (Action::Compare, "compare"),
-    (Action::Checksum, "checksum"),
-    (Action::BookmarkAdd, "bookmark_add"),
-    (Action::Bookmarks, "bookmarks"),
-    (Action::Mounts, "mounts"),
-    (Action::Connect, "connect"),
-    (Action::OpenWith, "open_with"),
-    (Action::UserActions, "user_actions"),
-    (Action::Pack, "pack"),
-    (Action::Extract, "extract"),
-    (Action::AddToArchive, "add_to_archive"),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Menu {
+    File,
+    View,
+    Go,
+    Tools,
+    Help,
+}
+
+impl Menu {
+    const ALL: [Menu; 5] = [Menu::File, Menu::View, Menu::Go, Menu::Tools, Menu::Help];
+
+    fn title(self) -> &'static str {
+        match self {
+            Menu::File => "_File",
+            Menu::View => "_View",
+            Menu::Go => "_Go",
+            Menu::Tools => "_Tools",
+            Menu::Help => "_Help",
+        }
+    }
+}
+
+/// One row per action: the single source for key bindings, menu entries and
+/// the shortcuts window. `name` is the key in the `[keybindings]` config
+/// table; `group` splits a menu into sections (consecutive equal values).
+struct ActionInfo {
+    action: Action,
+    name: &'static str,
+    label: &'static str,
+    menu: Menu,
+    group: u8,
+}
+
+const fn info(action: Action, name: &'static str, label: &'static str, menu: Menu, group: u8) -> ActionInfo {
+    ActionInfo { action, name, label, menu, group }
+}
+
+const ACTIONS: [ActionInfo; 34] = [
+    // File
+    info(Action::MakeDir, "make_dir", "New folder", Menu::File, 0),
+    info(Action::Rename, "rename", "Rename", Menu::File, 0),
+    info(Action::MultiRename, "multi_rename", "Multi-rename...", Menu::File, 0),
+    info(Action::View, "view", "View file", Menu::File, 0),
+    info(Action::OpenWith, "open_with", "Open with...", Menu::File, 0),
+    info(Action::Copy, "copy", "Copy to other pane", Menu::File, 1),
+    info(Action::Move, "move", "Move to other pane", Menu::File, 1),
+    info(Action::Trash, "delete", "Move to trash", Menu::File, 1),
+    info(Action::Delete, "delete_permanent", "Delete permanently...", Menu::File, 1),
+    info(Action::Pack, "pack", "Create zip archive...", Menu::File, 2),
+    info(Action::Extract, "extract", "Extract archive", Menu::File, 2),
+    info(Action::AddToArchive, "add_to_archive", "Add to zip archive...", Menu::File, 2),
+    info(Action::Quit, "quit", "Quit", Menu::File, 3),
+    // View
+    info(Action::ToggleHidden, "toggle_hidden", "Show hidden files", Menu::View, 0),
+    info(Action::Filter, "filter", "Filter names", Menu::View, 0),
+    info(Action::NewTab, "new_tab", "New tab", Menu::View, 1),
+    info(Action::CloseTab, "close_tab", "Close tab", Menu::View, 1),
+    info(Action::NextTab, "next_tab", "Next tab", Menu::View, 1),
+    info(Action::PrevTab, "prev_tab", "Previous tab", Menu::View, 1),
+    info(Action::NextPane, "switch_pane", "Next pane", Menu::View, 2),
+    info(Action::PrevPane, "prev_pane", "Previous pane", Menu::View, 2),
+    info(Action::NewPair, "new_pair", "New pair of panes", Menu::View, 2),
+    info(Action::ClosePair, "close_pair", "Close pair of panes", Menu::View, 2),
+    // Go
+    info(Action::ParentDir, "parent_dir", "Parent folder", Menu::Go, 0),
+    info(Action::Bookmarks, "bookmarks", "Bookmarks...", Menu::Go, 1),
+    info(Action::BookmarkAdd, "bookmark_add", "Bookmark this folder", Menu::Go, 1),
+    info(Action::Mounts, "mounts", "Places and devices...", Menu::Go, 2),
+    info(Action::Connect, "connect", "Connect to server...", Menu::Go, 2),
+    // Tools
+    info(Action::Find, "find", "Find files...", Menu::Tools, 0),
+    info(Action::Compare, "compare", "Compare folders...", Menu::Tools, 0),
+    info(Action::Checksum, "checksum", "Checksums...", Menu::Tools, 0),
+    info(Action::UserActions, "user_actions", "Custom actions...", Menu::Tools, 1),
+    // Help
+    info(Action::Shortcuts, "shortcuts", "Keyboard shortcuts", Menu::Help, 0),
+    info(Action::About, "about", "About", Menu::Help, 0),
 ];
+
+/// GAction names allow letters, digits, '-' and '.', not '_'.
+fn gaction_name(config_name: &str) -> String {
+    config_name.replace('_', "-")
+}
+
+fn menu_item(label: &str, action: &str, binding: Option<&String>) -> gio::MenuItem {
+    let item = gio::MenuItem::new(Some(label), Some(&format!("win.{action}")));
+    if let Some(binding) = binding {
+        // Shown next to the entry; the key itself is handled by our own controller.
+        item.set_attribute_value("accel", Some(&binding.to_variant()));
+    }
+    item
+}
+
+fn build_menu_model(config: &Config) -> gio::Menu {
+    let bar = gio::Menu::new();
+    for menu in Menu::ALL {
+        let submenu = gio::Menu::new();
+        let mut section = gio::Menu::new();
+        let mut group = None;
+        for entry in ACTIONS.iter().filter(|i| i.menu == menu) {
+            if group.is_some_and(|g| g != entry.group) {
+                submenu.append_section(None, &section);
+                section = gio::Menu::new();
+            }
+            group = Some(entry.group);
+            section.append_item(&menu_item(entry.label, &gaction_name(entry.name), config.keybindings.get(entry.name)));
+        }
+        submenu.append_section(None, &section);
+        if menu == Menu::Tools && !config.actions.is_empty() {
+            let custom = gio::Menu::new();
+            for (index, action) in config.actions.iter().enumerate() {
+                custom.append_item(&menu_item(&action.name, &format!("user-action-{index}"), action.key.as_ref()));
+            }
+            submenu.append_section(None, &custom);
+        }
+        bar.append_submenu(Some(menu.title()), &submenu);
+    }
+    bar
+}
 
 fn accelerator(binding: &str) -> Option<(gdk::Key, gdk::ModifierType)> {
     gtk::accelerator_parse(binding)
@@ -161,6 +250,9 @@ fn perform(action: Action, ctx: &ActionCtx) {
         Action::UserActions => tools_ui::user_actions_menu(ctx),
         Action::Pack => tools_ui::pack(ctx),
         Action::Extract => tools_ui::extract(ctx),
+        Action::Quit => window.close(),
+        Action::Shortcuts => show_shortcuts(ctx),
+        Action::About => show_about(window),
         Action::AddToArchive => tools_ui::add_to_archive(ctx),
         Action::User(index) => {
             if let Some(user_action) = ctx.state.config.actions.get(index) {
@@ -232,6 +324,48 @@ fn perform(action: Action, ctx: &ActionCtx) {
     }
 }
 
+fn show_about(window: &gtk::ApplicationWindow) {
+    let about = gtk::AboutDialog::builder()
+        .transient_for(window)
+        .modal(true)
+        .program_name("multipane-file-manager")
+        .version(env!("CARGO_PKG_VERSION"))
+        .comments("A lightweight, keyboard-driven multi-pane file manager.")
+        .license_type(gtk::License::MitX11)
+        .build();
+    about.present();
+}
+
+/// Lists every action with its current key, as in the menus.
+fn show_shortcuts(ctx: &ActionCtx) {
+    let mut text = String::new();
+    for menu in Menu::ALL {
+        text.push_str(&format!("{}\n", menu.title().replace('_', "")));
+        for entry in ACTIONS.iter().filter(|i| i.menu == menu) {
+            let key = ctx
+                .state
+                .config
+                .keybindings
+                .get(entry.name)
+                .and_then(|b| accelerator(b))
+                .map(|(key, mods)| gtk::accelerator_get_label(key, mods).to_string())
+                .unwrap_or_default();
+            text.push_str(&format!("  {:<28}{key}\n", entry.label));
+        }
+        text.push('\n');
+    }
+    for action in &ctx.state.config.actions {
+        let key = action.key.as_deref().and_then(accelerator).map(|(k, m)| gtk::accelerator_get_label(k, m).to_string());
+        text.push_str(&format!("  {:<28}{}\n", action.name, key.unwrap_or_default()));
+    }
+    let win = ops_ui::dialog_window(&ctx.window, "Keyboard shortcuts", 460, 640, false);
+    let view = gtk::TextView::builder().editable(false).cursor_visible(false).monospace(true).left_margin(12).top_margin(8).build();
+    view.buffer().set_text(&text);
+    win.set_child(Some(&gtk::ScrolledWindow::builder().child(&view).build()));
+    ops_ui::close_on_escape(&win);
+    win.present();
+}
+
 /// Copy or move the selection of `src` into the folder shown in `dst`.
 fn transfer(ctx: &ActionCtx, kind: OpKind, src: &Tab, dst: &Tab) {
     let sources = src.selected_paths();
@@ -255,14 +389,47 @@ fn transfer(ctx: &ActionCtx, kind: OpKind, src: &Tab, dst: &Tab) {
     }
 }
 
-fn make_window(app: &gtk::Application, layout: &Rc<Layout>) -> gtk::ApplicationWindow {
+/// Context for an action started from a menu: the menu popover took the
+/// keyboard focus away, so fall back to the pane that had it last.
+fn ctx_for(window: &gtk::ApplicationWindow, layout: &Rc<Layout>, state: &Rc<AppState>) -> ActionCtx {
+    let active = active_pane(window, &layout.panes()).unwrap_or_else(|| layout.last_active());
+    ActionCtx::new(window.clone(), layout, state, active)
+}
+
+fn make_window(app: &gtk::Application, layout: &Rc<Layout>, state: &Rc<AppState>) -> gtk::ApplicationWindow {
+    let menubar = gtk::PopoverMenuBar::from_model(Some(&build_menu_model(&state.config)));
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    content.append(&menubar);
+    content.append(&layout.root);
     let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title("multipane-file-manager")
         .default_width(1100)
         .default_height(800)
-        .child(&layout.root)
+        .child(&content)
         .build();
+
+    // One GAction per menu entry; each runs the same code as its key binding.
+    let weak_window = window.downgrade();
+    let run = |action: Action| {
+        let (weak_window, layout, state) = (weak_window.clone(), layout.clone(), state.clone());
+        move |_: &gio::SimpleAction, _: Option<&glib::Variant>| {
+            if let Some(window) = weak_window.upgrade() {
+                perform(action, &ctx_for(&window, &layout, &state));
+            }
+        }
+    };
+    for entry in &ACTIONS {
+        let gaction = gio::SimpleAction::new(&gaction_name(entry.name), None);
+        gaction.connect_activate(run(entry.action));
+        window.add_action(&gaction);
+    }
+    for index in 0..state.config.actions.len() {
+        let gaction = gio::SimpleAction::new(&format!("user-action-{index}"), None);
+        gaction.connect_activate(run(Action::User(index)));
+        window.add_action(&gaction);
+    }
+
     // Highlight the path bar of the pane that has the focus.
     let weak = Rc::downgrade(layout);
     window.connect_focus_widget_notify(move |window| {
@@ -276,14 +443,14 @@ fn make_window(app: &gtk::Application, layout: &Rc<Layout>) -> gtk::ApplicationW
 fn build_ui(app: &gtk::Application, state: &Rc<AppState>) {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
     let layout = Layout::new(state, &state.initial_session(&home));
-    let window = make_window(app, &layout);
+    let window = make_window(app, &layout, state);
 
     // Built-in actions first, then user-defined ones that have a key.
     let mut bindings: Vec<(Action, gdk::Key, gdk::ModifierType)> = ACTIONS
         .iter()
-        .filter_map(|(action, name)| {
-            let binding = state.config.keybindings.get(*name)?;
-            accelerator(binding).map(|(k, m)| (*action, k, m))
+        .filter_map(|entry| {
+            let binding = state.config.keybindings.get(entry.name)?;
+            accelerator(binding).map(|(k, m)| (entry.action, k, m))
         })
         .collect();
     for (index, user_action) in state.config.actions.iter().enumerate() {
@@ -312,9 +479,7 @@ fn build_ui(app: &gtk::Application, state: &Rc<AppState>) {
             .map(|(action, _, _)| *action);
         match (action, window_weak.upgrade()) {
             (Some(action), Some(window)) => {
-                let active = active_pane(&window, &layout_for_keys.panes()).unwrap_or(0);
-                let ctx = ActionCtx::new(window, &layout_for_keys, &state, active);
-                perform(action, &ctx);
+                perform(action, &ctx_for(&window, &layout_for_keys, &state));
                 glib::Propagation::Stop
             }
             _ => glib::Propagation::Proceed,
@@ -347,7 +512,13 @@ fn main() -> glib::ExitCode {
     };
     let state = AppState::new(config);
 
-    let app = gtk::Application::builder().application_id(APP_ID).build();
+    // Test modes must never hand over to (and open windows in) a running instance.
+    let flags = if selftest || screenshot_dir.is_some() {
+        gio::ApplicationFlags::NON_UNIQUE
+    } else {
+        gio::ApplicationFlags::default()
+    };
+    let app = gtk::Application::builder().application_id(APP_ID).flags(flags).build();
     {
         let state = state.clone();
         app.connect_activate(move |app| {

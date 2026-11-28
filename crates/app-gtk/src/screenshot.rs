@@ -123,7 +123,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>, out_dir: &Path) {
         ],
     };
     let layout = Layout::new(state, &session);
-    let window = crate::make_window(app, &layout);
+    let window = crate::make_window(app, &layout, state);
     window.present();
     // Same startup focus as the real app (see build_ui).
     let first = layout.panes()[0].current();
@@ -151,20 +151,22 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>, out_dir: &Path) {
         Box::new(move || {
             let (w, h) = window.default_size();
             // First pass gives the layout its size, so the equal split can be applied.
+            let content = window.child().expect("window content");
             for _ in 0..2 {
-                layout.root.allocate(w, h, -1, None);
+                content.allocate(w, h, -1, None);
             }
             layout.equalize_now();
-            if let Err(e) = render(layout.root.upcast_ref(), w, h, &out.join("1-main.png")) {
+            if let Err(e) = render(&content, w, h, &out.join("1-main.png")) {
                 println!("failed: {e}");
             }
         })
     }));
-    let dialogs: [(&str, Action, &str, &str); 4] = [
+    let dialogs: [(&str, Action, &str, &str); 5] = [
         ("Find in", Action::Find, "2-find.png", "find"),
         ("Multi-rename", Action::MultiRename, "3-multi-rename.png", "rename"),
         ("Bookmarks", Action::Bookmarks, "4-bookmarks.png", "bookmarks"),
         ("budget.csv", Action::View, "5-viewer.png", "view"),
+        ("Keyboard shortcuts", Action::Shortcuts, "7-shortcuts.png", "shortcuts"),
     ];
     for (title, action, file, _label) in dialogs {
         let make_ctx = make_ctx.clone();
@@ -181,11 +183,12 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>, out_dir: &Path) {
         let (window, layout, out) = (window.clone(), layout.clone(), out.clone());
         Box::new(move || {
             let (w, h) = window.default_size();
+            let content = window.child().expect("window content");
             for _ in 0..2 {
-                layout.root.allocate(w, h, -1, None);
+                content.allocate(w, h, -1, None);
             }
             layout.equalize_now();
-            if let Err(e) = render(layout.root.upcast_ref(), w, h, &out.join("6-three-pairs.png")) {
+            if let Err(e) = render(&content, w, h, &out.join("6-three-pairs.png")) {
                 println!("failed: {e}");
             }
         })

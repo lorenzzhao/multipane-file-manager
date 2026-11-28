@@ -73,6 +73,8 @@ impl Default for Config {
             ("prev_pane", "<Shift>Tab"),
             ("new_pair", "<Control>n"),
             ("close_pair", "<Control><Shift>w"),
+            ("quit", "<Control>q"),
+            ("shortcuts", "F1"),
         ]
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))

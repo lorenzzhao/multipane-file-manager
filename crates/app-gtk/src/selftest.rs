@@ -4,7 +4,7 @@
 
 use crate::ops_ui::{self, OpKind};
 use crate::pane::{ActionCtx, AppState, Layout};
-use crate::{active_pane, perform, Action};
+use crate::{active_pane, gaction_name, perform, Action, ACTIONS};
 use core_config::{PairSession, PaneSession, Session};
 use core_ops::Conflict;
 use gtk::glib;
@@ -52,6 +52,26 @@ fn names(paths: Vec<PathBuf>) -> Vec<String> {
     paths.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).collect()
 }
 
+/// Sends a synthetic double click to the sash of `paned`, as the mouse would.
+fn double_click_sash(paned: &gtk::Paned) -> bool {
+    let bounds = |child: Option<gtk::Widget>| child.and_then(|c| c.compute_bounds(paned));
+    let (Some(a), Some(b)) = (bounds(paned.start_child()), bounds(paned.end_child())) else { return false };
+    let (x, y) = if paned.orientation() == gtk::Orientation::Horizontal {
+        (((a.x() + a.width() + b.x()) / 2.0) as f64, (a.y() + a.height() / 2.0) as f64)
+    } else {
+        ((a.x() + a.width() / 2.0) as f64, ((a.y() + a.height() + b.y()) / 2.0) as f64)
+    };
+    let controllers = paned.observe_controllers();
+    for i in 0..controllers.n_items() {
+        let click = controllers.item(i).and_then(|o| o.downcast::<gtk::GestureClick>().ok());
+        if let Some(click) = click.filter(|c| c.propagation_phase() == gtk::PropagationPhase::Capture) {
+            click.emit_by_name::<()>("pressed", &[&2i32, &x, &y]);
+            return true;
+        }
+    }
+    false
+}
+
 fn setup_tree() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("mpfm-selftest-{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
@@ -70,7 +90,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
     let dir = setup_tree();
     let to_str = |p: &Path| p.to_string_lossy().into_owned();
     let layout = Layout::new(state, &Session::single_pair(&to_str(&dir), &to_str(&dir.join("dest"))));
-    let window = crate::make_window(app, &layout);
+    let window = crate::make_window(app, &layout, state);
     window.present();
     let make_ctx = {
         let (window, layout, state) = (window.clone(), layout.clone(), state.clone());
@@ -315,6 +335,90 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             r.check("Ctrl+Shift+W closes a pair", layout.pair_count() == 1 && layout.panes().len() == 2, || format!("{} pairs", layout.pair_count()));
             perform(Action::ClosePair, &make_ctx(0));
             r.check("the last pair cannot be closed", layout.pair_count() == 1, || format!("{} pairs", layout.pair_count()));
+            true
+        }));
+    }
+
+    // ---- focus highlight, sashes, menu ------------------------------------
+    {
+        let layout = layout.clone();
+        steps.push_back(step("active highlight", 1, move |r| {
+            let panes = layout.panes();
+            let marks = |panes: &[std::rc::Rc<crate::pane::Pane>]| -> Vec<bool> {
+                panes.iter().map(|p| p.root.has_css_class("pane-active")).collect()
+            };
+            panes[1].current().view.grab_focus();
+            r.check("the focused pane (and only it) gets the active frame", marks(&panes) == [false, true], || format!("{:?}", marks(&panes)));
+            r.check("the last active pane is remembered for menus", layout.last_active() == 1, || format!("{}", layout.last_active()));
+            panes[0].current().view.grab_focus();
+            r.check("the highlight follows the focus", marks(&panes) == [true, false], || format!("{:?}", marks(&panes)));
+            true
+        }));
+    }
+    {
+        let (layout, window, dir) = (layout.clone(), window.clone(), dir.clone());
+        steps.push_back(step("sash double click", 1, move |r| {
+            // Two pairs are needed for a vertical sash.
+            layout.add_pair_below(0, dir.clone(), dir.join("dest"));
+            // Lay the tree out by hand: a hidden window gets no frames.
+            let content = window.child().expect("content");
+            let (w, h) = window.default_size();
+            for _ in 0..2 {
+                content.allocate(w, h, -1, None);
+            }
+            let row = layout.row_paned(0).expect("row");
+            row.set_position(150);
+            let clicked = double_click_sash(&row);
+            let width = row.width();
+            r.check("double click on a left/right sash restores 50:50", clicked && (row.position() - width / 2).abs() <= 2, || format!("clicked={clicked} pos={} width={width}", row.position()));
+
+            let divider = layout.divider_paned(0).expect("divider");
+            divider.set_position(120);
+            let clicked = double_click_sash(&divider);
+            let height = divider.height();
+            r.check("double click on a vertical sash restores equal heights", clicked && (divider.position() - height / 2).abs() <= 2, || format!("clicked={clicked} pos={} height={height}", divider.position()));
+
+            // A double click that is not on the sash must do nothing.
+            row.set_position(150);
+            let (a, b) = (row.start_child().unwrap().compute_bounds(&row).unwrap(), row.end_child().unwrap().compute_bounds(&row).unwrap());
+            let _ = b;
+            let inside = (a.x() + a.width() / 2.0) as f64;
+            let controllers = row.observe_controllers();
+            for i in 0..controllers.n_items() {
+                let click = controllers.item(i).and_then(|o| o.downcast::<gtk::GestureClick>().ok());
+                if let Some(click) = click.filter(|c| c.propagation_phase() == gtk::PropagationPhase::Capture) {
+                    click.emit_by_name::<()>("pressed", &[&2i32, &inside, &50.0f64]);
+                }
+            }
+            r.check("double click inside a pane does not move the sash", row.position() == 150, || format!("pos={}", row.position()));
+            true
+        }));
+    }
+    {
+        let window = window.clone();
+        steps.push_back(step("menu actions exist", 1, move |r| {
+            let missing: Vec<&str> = ACTIONS.iter().filter(|e| window.lookup_action(&gaction_name(e.name)).is_none()).map(|e| e.name).collect();
+            r.check("every action has a menu entry (GAction)", missing.is_empty(), || format!("{missing:?}"));
+            true
+        }));
+    }
+    {
+        let (layout, window) = (layout.clone(), window.clone());
+        let mut stage = 0;
+        steps.push_back(step("menu new pair", 20, move |r| {
+            // Close the pair created earlier first, so there is one pair again.
+            if stage == 0 {
+                while layout.pair_count() > 1 {
+                    layout.close_pair(layout.pair_count() - 1);
+                }
+                layout.panes()[0].current().view.grab_focus();
+                gtk::prelude::ActionGroupExt::activate_action(&window, "new-pair", None);
+                stage = 1;
+                return false;
+            }
+            r.check("menu action 'new pair' adds a pair", layout.pair_count() == 2, || format!("{} pairs", layout.pair_count()));
+            gtk::prelude::ActionGroupExt::activate_action(&window, "close-pair", None);
+            r.check("menu action 'close pair' removes it again", layout.pair_count() == 1, || format!("{} pairs", layout.pair_count()));
             true
         }));
     }
