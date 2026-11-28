@@ -3,7 +3,7 @@
 | Target | How | Status |
 |---|---|---|
 | Linux `tar.gz` (x86_64, uses the system GTK) | `cargo build --release -p app-gtk && packaging/build-linux.sh` | built and checked on Ubuntu (see below) |
-| Linux AppImage (x86_64, bundles GTK) | `SOURCE_OFFER_CONTACT=... packaging/build-appimage.sh` | AppDir built and self-tested (70/70) on Ubuntu 26.04; **the .AppImage file itself is not built**: `~/.local/bin/appimagetool` is a 9-byte "Not Found" file from a failed download |
+| Linux AppImage (x86_64, bundles GTK) | `SOURCE_OFFER_CONTACT=... packaging/build-appimage.sh` | AppDir built and self-tested (70/70) on Ubuntu 26.04; the AppImage is built and runs (self-test 87/87 from the extracted image). `~/.local/bin/appimagetool` is a 9-byte "Not Found" file, so the build reuses the runtime of an AppImage already on the machine (`packaging/appimage_pack.py`); install for the current user with `packaging/install-appimage.sh` |
 | Windows `zip` (x86_64) | `packaging/windows/build-windows.sh` inside an MSYS2 MINGW64 shell, or the GitHub workflow `.github/workflows/windows.yml` | **not built or run**: needs a Windows (or MSYS2) environment |
 
 Outputs go to `dist/` (not tracked by git).

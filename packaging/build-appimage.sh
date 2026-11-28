@@ -165,13 +165,26 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin DISPLAY="${DISPLAY:-}" WAYLAND_DISPLAY="$
     MPFM_SELFTEST=1 "$APPDIR/AppRun" 2>&1 | tail -3 || true
 
 TOOL=${APPIMAGETOOL:-$HOME/.local/bin/appimagetool}
-if ! { [ -x "$TOOL" ] && [ "$(head -c 4 "$TOOL")" = $'\x7fELF' ]; }; then
-    echo "appimagetool is missing or not a program ($TOOL). The AppDir is ready in $APPDIR." >&2
-    echo "Download appimagetool-x86_64.AppImage yourself from https://github.com/AppImage/appimagetool/releases," >&2
-    echo "make it executable, and run this script again (or set APPIMAGETOOL)." >&2
-    exit 3
-fi
 FILE="dist/$NAME-$VERSION-x86_64.AppImage"
-ARCH=x86_64 "$TOOL" --no-appstream "$APPDIR" "$FILE"
+if [ -x "$TOOL" ] && [ "$(head -c 4 "$TOOL")" = $'\x7fELF' ]; then
+    ARCH=x86_64 "$TOOL" --no-appstream "$APPDIR" "$FILE"
+else
+    # No working appimagetool: reuse the runtime of an AppImage that is already on this machine.
+    RUNTIME_SRC=${APPIMAGE_RUNTIME_FROM:-}
+    if [ -z "$RUNTIME_SRC" ]; then
+        for c in "$HOME"/.local/share/appimages/*.AppImage; do
+            [ -f "$c" ] && [ "$(head -c 4 "$c")" = $'\x7fELF' ] && RUNTIME_SRC=$c && break
+        done
+    fi
+    if [ -z "$RUNTIME_SRC" ]; then
+        echo "appimagetool is missing or not a program ($TOOL), and no AppImage was found to take the runtime from." >&2
+        echo "The AppDir is ready in $APPDIR. Download appimagetool-x86_64.AppImage yourself from" >&2
+        echo "https://github.com/AppImage/appimagetool/releases, make it executable, and run this script again" >&2
+        echo "(or set APPIMAGETOOL, or APPIMAGE_RUNTIME_FROM=<an existing .AppImage>)." >&2
+        exit 3
+    fi
+    mkdir -p dist
+    python3 -I packaging/appimage_pack.py "$APPDIR" "$FILE" "$RUNTIME_SRC"
+fi
 ( cd dist && sha256sum "$(basename "$FILE")" >> SHA256SUMS-linux )
 ls -la "$FILE"
