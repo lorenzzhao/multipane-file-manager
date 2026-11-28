@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Multipane File Manager
+GenericName=File Manager
+Comment=Lightweight keyboard-driven file manager with pairs of panes
+Exec=mpfm
+Icon=org.multipane.FileManager
+Terminal=false
+Categories=System;FileTools;FileManager;GTK;
+Keywords=files;folders;commander;panes;tabs;
+StartupNotify=true

@@ -341,7 +341,8 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>, spec: &str) {
     println!("monkey: {iterations} steps, seed {seed} (repeat with MPFM_STRESS={iterations}:{seed})");
 
     // Attribute every GTK warning/critical to the action that was running.
-    glib::log_set_default_handler(|domain, level, message| {
+    if std::env::var_os("MPFM_STRESS_NOLOG").is_none() {
+      glib::log_set_default_handler(|domain, level, message| {
         let action = CURRENT.with(|c| c.borrow().clone());
         println!("GTKLOG [{}] {level:?}: {message}   <- during: {action}", domain.unwrap_or("?"));
         if std::env::var_os("MPFM_STRESS_TRACE").is_some() {
@@ -354,6 +355,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>, spec: &str) {
             println!("GTKTRACE\n{}", frames.join("\n"));
         }
     });
+    }
 
     let (root, dirs) = make_tree();
     let session = core_config::Session::single_pair(&root.to_string_lossy(), &root.join("dir1").to_string_lossy());

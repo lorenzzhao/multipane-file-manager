@@ -602,7 +602,7 @@ fn make_window(app: &gtk::Application, layout: &Rc<Layout>, state: &Rc<AppState>
 }
 
 fn build_ui(app: &gtk::Application, state: &Rc<AppState>) {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
+    let home = core_config::home_dir().unwrap_or_else(|| PathBuf::from(std::path::MAIN_SEPARATOR_STR));
     let layout = Layout::new(state, &state.initial_session(&home));
     let window = make_window(app, &layout, state);
 

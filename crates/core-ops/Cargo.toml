@@ -9,3 +9,6 @@ rust-version.workspace = true
 [dependencies]
 trash = "5"
 sha2 = "0.10"
+
+[dev-dependencies]
+libc = "0.2"

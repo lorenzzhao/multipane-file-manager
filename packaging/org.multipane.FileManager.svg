@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Icon of multipane-file-manager. Original artwork of this project, MIT licensed like the rest. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <rect x="8" y="14" width="112" height="100" rx="10" fill="#2b2f36"/>
+  <rect x="14" y="20" width="48" height="42" rx="4" fill="#e95420"/>
+  <rect x="66" y="20" width="48" height="42" rx="4" fill="#f2f2f2"/>
+  <rect x="14" y="66" width="48" height="42" rx="4" fill="#f2f2f2"/>
+  <rect x="66" y="66" width="48" height="42" rx="4" fill="#f2f2f2"/>
+  <g fill="#2b2f36" opacity="0.55">
+    <rect x="20" y="28" width="30" height="4" rx="2"/><rect x="20" y="38" width="36" height="4" rx="2"/><rect x="20" y="48" width="24" height="4" rx="2"/>
+    <rect x="72" y="28" width="30" height="4" rx="2"/><rect x="72" y="38" width="36" height="4" rx="2"/><rect x="72" y="48" width="24" height="4" rx="2"/>
+    <rect x="20" y="74" width="30" height="4" rx="2"/><rect x="20" y="84" width="36" height="4" rx="2"/><rect x="20" y="94" width="24" height="4" rx="2"/>
+    <rect x="72" y="74" width="30" height="4" rx="2"/><rect x="72" y="84" width="36" height="4" rx="2"/><rect x="72" y="94" width="24" height="4" rx="2"/>
+  </g>
+</svg>

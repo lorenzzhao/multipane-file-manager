@@ -2,6 +2,9 @@
 //! file managers in practice: very deep trees, odd names, permissions,
 //! symlink traps, and cancellation at every possible point.
 
+// These tests use Unix-only APIs (permissions, symlinks, resource limits).
+#![cfg(unix)]
+
 use core_ops::{copy, copy_with, delete, move_items, Conflict, OpError, Options, Progress};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -483,4 +486,155 @@ fn a_large_file_is_copied_and_verified_correctly() {
     assert_eq!(s.bytes, data.len() as u64);
     assert!(fs::read(dst.join("src")).unwrap() == data);
     cleanup(&root);
+}
+
+// ------------------------------------------------ overwrite must never lose data
+
+#[test]
+fn a_cancelled_overwrite_keeps_the_original_file() {
+    let root = scratch("overwrite-cancel");
+    let (src, dst) = (root.join("src"), root.join("dst"));
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    fs::write(src.join("data.bin"), vec![7u8; 6 * 1024 * 1024]).unwrap();
+    fs::write(dst.join("data.bin"), "the original, precious").unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let r = copy(&[src.join("data.bin")], &dst, Conflict::Overwrite, &cancel, &mut |p: &Progress| {
+        if p.bytes_done > 0 {
+            cancel.store(true, Ordering::Relaxed); // cancel after the first chunk
+        }
+    });
+    assert!(matches!(r, Err(OpError::Cancelled)), "{r:?}");
+    assert_eq!(fs::read_to_string(dst.join("data.bin")).unwrap(), "the original, precious", "the original was lost");
+    let names: Vec<_> = fs::read_dir(&dst).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert_eq!(names.len(), 1, "temporary files were left behind: {names:?}");
+    cleanup(&root);
+}
+
+#[test]
+fn an_overwrite_that_replaces_a_symlink_never_follows_it_and_keeps_data_on_failure() {
+    let root = scratch("overwrite-link");
+    let (src, dst) = (root.join("src"), root.join("dst"));
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    fs::write(src.join("f"), "new").unwrap();
+    fs::write(root.join("target"), "target data").unwrap();
+    symlink(root.join("target"), dst.join("f")).unwrap();
+    copy(&[src.join("f")], &dst, Conflict::Overwrite, &no_cancel(), &mut |_| {}).unwrap();
+    assert_eq!(fs::read_to_string(root.join("target")).unwrap(), "target data");
+    assert_eq!(fs::read_to_string(dst.join("f")).unwrap(), "new");
+    assert!(!fs::symlink_metadata(dst.join("f")).unwrap().file_type().is_symlink());
+    cleanup(&root);
+}
+
+#[test]
+fn overwriting_keeps_mode_time_and_content_of_the_new_file() {
+    let root = scratch("overwrite-meta");
+    let (src, dst) = (root.join("src"), root.join("dst"));
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    fs::write(src.join("f"), "new content").unwrap();
+    fs::set_permissions(src.join("f"), fs::Permissions::from_mode(0o750)).unwrap();
+    let old = SystemTime::now() - Duration::from_secs(5 * 24 * 3600);
+    fs::File::options().write(true).open(src.join("f")).unwrap().set_modified(old).unwrap();
+    fs::write(dst.join("f"), "old").unwrap();
+    copy_with(&[src.join("f")], &dst, Options { conflict: Conflict::Overwrite, verify: true }, &no_cancel(), &mut |_| {}).unwrap();
+    let meta = fs::metadata(dst.join("f")).unwrap();
+    assert_eq!(fs::read_to_string(dst.join("f")).unwrap(), "new content");
+    assert_eq!(meta.mode() & 0o777, 0o750);
+    assert_eq!(meta.modified().unwrap(), old);
+    assert_eq!(fs::read_dir(&dst).unwrap().count(), 1);
+    cleanup(&root);
+}
+
+// --------------------------------------------------------------------- trash
+
+/// Touches the real trash (of the file system the scratch folder is on), so it
+/// only runs on request: `cargo test -p core-ops --test stress -- --ignored`.
+/// Every item carries a unique prefix and the test removes exactly those
+/// entries from the trash again.
+#[test]
+#[ignore]
+fn trash_handles_odd_names_links_and_trees() {
+    let tag = format!("mpfm-trash-stress-{}", std::process::id());
+    let root = scratch("trash");
+    let outside = root.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("precious"), "keep me").unwrap();
+
+    let mut victims: Vec<PathBuf> = Vec::new();
+    let mut add = |name: OsString, make: &dyn Fn(&Path)| {
+        let path = root.join(name);
+        make(&path);
+        victims.push(path);
+    };
+    let named = |suffix: &[u8]| {
+        let mut n = format!("{tag}-").into_bytes();
+        n.extend_from_slice(suffix);
+        OsString::from_vec(n)
+    };
+    add(named(b"plain.txt"), &|p| fs::write(p, "x").unwrap());
+    add(named(b"new\nline"), &|p| fs::write(p, "x").unwrap());
+    add(named(b"bad-\xff\xfe"), &|p| fs::write(p, "x").unwrap());
+    add(named("é 日本語 😀".as_bytes()), &|p| fs::write(p, "x").unwrap());
+    add(named(b"read-only"), &|p| {
+        fs::write(p, "x").unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(0o444)).unwrap();
+    });
+    add(named(b"tree"), &|p| {
+        fs::create_dir_all(p.join("a/b")).unwrap();
+        fs::write(p.join("a/b/f"), "x").unwrap();
+    });
+    add(named(b"dirlink"), &|p| symlink(&outside, p).unwrap());
+    add(named(b"dangling"), &|p| symlink("/nonexistent/target", p).unwrap());
+
+    let before: Vec<_> = victims.iter().map(|p| fs::symlink_metadata(p).is_ok()).collect();
+    assert!(before.iter().all(|b| *b));
+    let summary = core_ops::trash_items(&victims, &no_cancel(), &mut |_| {}).expect("trashing odd names");
+    assert_eq!(summary.processed as usize, victims.len());
+    for v in &victims {
+        assert!(fs::symlink_metadata(v).is_err(), "{} is still there", v.display());
+    }
+    // The link target outside must be untouched: the link was trashed, not what it points to.
+    assert_eq!(fs::read_to_string(outside.join("precious")).unwrap(), "keep me");
+
+    // Remove exactly what this test put into the trash.
+    let trash = root_trash_for(&root);
+    let mut removed = 0;
+    for sub in ["files", "info"] {
+        if let Ok(rd) = fs::read_dir(trash.join(sub)) {
+            for e in rd.flatten() {
+                if e.file_name().as_encoded_bytes().starts_with(tag.as_bytes()) {
+                    let p = e.path();
+                    make_writable(&p);
+                    let _ = if fs::symlink_metadata(&p).map(|m| m.is_dir()).unwrap_or(false) { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
+                    removed += 1;
+                }
+            }
+        }
+    }
+    assert!(removed >= victims.len(), "found only {removed} trash entries for {} items", victims.len());
+    cleanup(&root);
+}
+
+/// Where the trash of the file system holding `path` is: the home trash if
+/// `path` is on the same device as it, else `<mount>/.Trash-<uid>`.
+fn root_trash_for(path: &Path) -> PathBuf {
+    let home_trash = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(".local/share/Trash");
+    let same_device = fs::metadata(path).ok().zip(fs::metadata(&home_trash).ok()).is_some_and(|(a, b)| a.dev() == b.dev());
+    if same_device {
+        return home_trash;
+    }
+    // The scratch folder is on its own mount (e.g. /tmp): the per-mount trash.
+    let uid = fs::metadata(path).map(|m| m.uid()).unwrap_or(0);
+    let mut dir = path.to_path_buf();
+    let dev = fs::metadata(&dir).map(|m| m.dev()).unwrap_or(0);
+    while let Some(parent) = dir.parent() {
+        if fs::metadata(parent).map(|m| m.dev()).unwrap_or(dev) != dev {
+            break;
+        }
+        dir = parent.to_path_buf();
+    }
+    dir.join(format!(".Trash-{uid}"))
 }

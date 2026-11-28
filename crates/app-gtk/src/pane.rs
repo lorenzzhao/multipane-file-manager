@@ -30,11 +30,7 @@ impl AppState {
     pub fn new(config: Config) -> Rc<Self> {
         let bookmarks_path = Bookmarks::default_path();
         let bookmarks = bookmarks_path.as_deref().map(Bookmarks::load).unwrap_or_default();
-        let cache_base = std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
-            .unwrap_or_else(std::env::temp_dir);
+        let cache_base = core_config::cache_base().unwrap_or_else(std::env::temp_dir);
         let archives = cache_base.join(core_config::APP_DIR).join("archives");
         remove_stale_archive_dirs(&archives);
         Rc::new(AppState {
@@ -374,7 +370,7 @@ impl Tab {
         let text = self.address.text().to_string();
         let mut cycle = self.completion.borrow_mut();
         if cycle.is_none() {
-            let home = std::env::var_os("HOME").map(PathBuf::from);
+            let home = core_config::home_dir();
             let found = core_tools::address::complete_folders(
                 &text,
                 &self.cwd.borrow(),
@@ -445,7 +441,7 @@ impl Tab {
             self.view.grab_focus();
             return;
         }
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = core_config::home_dir();
         let target = core_tools::address::resolve_address(&text, &self.cwd.borrow(), home.as_deref());
         match target {
             Some(path) if path.is_dir() => {

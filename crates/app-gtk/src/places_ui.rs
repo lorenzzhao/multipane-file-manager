@@ -147,10 +147,13 @@ pub fn mounts_dialog(ctx: &ActionCtx) {
         places.push(place);
     };
 
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    if let Some(home) = core_config::home_dir() {
         add(format!("Home  ({})", home.display()), Place::Path(home));
     }
-    add("File system root  (/)".to_owned(), Place::Path(PathBuf::from("/")));
+    // On Windows the drives show up as mounts below; there is no single root.
+    if cfg!(unix) {
+        add("File system root  (/)".to_owned(), Place::Path(PathBuf::from("/")));
+    }
     let monitor = gio::VolumeMonitor::get();
     for mount in monitor.mounts() {
         if let Some(path) = mount.root().path() {

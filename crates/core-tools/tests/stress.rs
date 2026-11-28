@@ -1,6 +1,9 @@
 //! Stress and edge-case tests for core-tools: hostile archives, deep trees,
 //! pathological inputs, and consistency between copy, compare and sync.
 
+// These tests use Unix-only APIs (permissions, symlinks, resource limits).
+#![cfg(unix)]
+
 use core_ops::{copy, Conflict, OpError};
 use core_tools::{address, archive, checksum, compare, find, preview, rename};
 use std::fs::{self, File};

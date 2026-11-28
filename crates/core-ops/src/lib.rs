@@ -244,6 +244,28 @@ fn remove_tree(root: &Path, on_item: &mut dyn FnMut(&Path)) -> Result<(), OpErro
     Ok(())
 }
 
+/// A name for a temporary file next to `dst` (same folder, so that the final
+/// rename stays on one file system and is atomic).
+fn temp_sibling(dst: &Path) -> PathBuf {
+    use std::sync::atomic::AtomicU64;
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    dst.with_file_name(format!(".mpfm-tmp-{}-{n}", std::process::id()))
+}
+
+/// Replaces `dst` safely: `write` creates the new content at a temporary path,
+/// which is renamed over `dst` only if everything worked. On any error the
+/// temporary file is removed and `dst` is untouched (an Overwrite that fails or
+/// is cancelled must not cost the user the original).
+fn replace_with(dst: &Path, write: impl FnOnce(&Path) -> Result<(), OpError>) -> Result<(), OpError> {
+    let tmp = temp_sibling(dst);
+    let result = write(&tmp).and_then(|()| fs::rename(&tmp, dst).map_err(io_err(dst)));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// A directory that has been created in the destination and is being filled.
 struct DirFrame {
     src: PathBuf,
@@ -260,6 +282,9 @@ fn begin_entry(ctx: &mut Ctx, src: &Path, dst: &Path) -> Result<Option<DirFrame>
     ctx.progress.current = src.to_path_buf();
     let meta = fs::symlink_metadata(src).map_err(io_err(src))?;
     let mut dst = dst.to_path_buf();
+    // Set for Overwrite: the new content is written next to the destination and
+    // renamed over it when complete, so a failed or cancelled copy loses nothing.
+    let mut replace = false;
 
     if exists(&dst) && !(meta.is_dir() && is_real_dir(&dst)) {
         // Copying an item onto itself is only meaningful as "keep both".
@@ -285,14 +310,24 @@ fn begin_entry(ctx: &mut Ctx, src: &Path, dst: &Path) -> Result<Option<DirFrame>
                         dst.display()
                     )));
                 }
-                fs::remove_file(&dst).map_err(io_err(&dst))?;
+                replace = true;
             }
             Conflict::KeepBoth => dst = unique_name(&dst),
         }
     }
 
-    if meta.file_type().is_symlink() {
-        copy_symlink(src, &dst)?;
+    if meta.file_type().is_symlink() && !cfg!(unix) {
+        // Creating symbolic links needs special privileges on Windows: skip them
+        // (and say so in the summary) instead of failing the whole copy.
+        ctx.summary.skipped += 1;
+        ctx.progress.items_done += 1;
+        ctx.report();
+    } else if meta.file_type().is_symlink() {
+        if replace {
+            replace_with(&dst, |tmp| copy_symlink(src, tmp))?;
+        } else {
+            copy_symlink(src, &dst)?;
+        }
         ctx.item_done();
     } else if meta.is_dir() {
         if !is_real_dir(&dst) {
@@ -301,7 +336,11 @@ fn begin_entry(ctx: &mut Ctx, src: &Path, dst: &Path) -> Result<Option<DirFrame>
         let names = list_names(src).map_err(io_err(src))?.into_iter();
         return Ok(Some(DirFrame { src: src.to_path_buf(), dst, meta, names }));
     } else if meta.is_file() {
-        copy_file(ctx, src, &dst, &meta)?;
+        if replace {
+            replace_with(&dst, |tmp| copy_file(ctx, src, tmp, &meta))?;
+        } else {
+            copy_file(ctx, src, &dst, &meta)?;
+        }
         ctx.item_done();
     } else {
         // Sockets, devices, fifos: not copied.
@@ -348,7 +387,18 @@ fn copy_entry(ctx: &mut Ctx, src: &Path, dst: &Path) -> Result<(), OpError> {
     Ok(())
 }
 
+/// Copies one file. If anything fails after the output file was created (disk
+/// full, unreadable source, cancel, failed verification) the partial output is
+/// removed again.
 fn copy_file(ctx: &mut Ctx, src: &Path, dst: &Path, meta: &fs::Metadata) -> Result<(), OpError> {
+    let result = copy_file_inner(ctx, src, dst, meta);
+    if result.is_err() {
+        let _ = fs::remove_file(dst);
+    }
+    result
+}
+
+fn copy_file_inner(ctx: &mut Ctx, src: &Path, dst: &Path, meta: &fs::Metadata) -> Result<(), OpError> {
     let mut input = File::open(src).map_err(io_err(src))?;
     let mut output = File::create(dst).map_err(io_err(dst))?;
     let mut buf = vec![0u8; CHUNK];

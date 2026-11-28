@@ -1,0 +1,39 @@
+# UNVERIFIED: written without access to a Windows runner. Builds the Windows zip in MSYS2 (MINGW64).
+name: windows-package
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  package:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gtk4
+            mingw-w64-x86_64-rust
+            mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-pkgconf
+            python
+            zip
+      - name: Test the portable crates
+        run: cargo test --locked -p core-config -p core-ops -p core-tools -p core-vfs
+      - name: Build the package
+        env:
+          # Where recipients can request the source of the bundled LGPL libraries (repository variable).
+          SOURCE_OFFER_CONTACT: ${{ vars.SOURCE_OFFER_CONTACT }}
+        run: bash packaging/windows/build-windows.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: multipane-file-manager-windows
+          path: |
+            dist/windows/*.zip
+            dist/windows/SHA256SUMS-windows

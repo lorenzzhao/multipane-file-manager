@@ -9,13 +9,24 @@ use std::path::{Component, Path, PathBuf};
 /// `.` and `..` are resolved without touching the file system. `None` for
 /// empty input.
 pub fn resolve_address(text: &str, cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    resolve_address_for(text, cwd, home, cfg!(windows))
+}
+
+/// A path separator: `/`, and `\\` as well on Windows.
+fn is_separator(c: char, windows: bool) -> bool {
+    c == '/' || (windows && c == '\\')
+}
+
+fn resolve_address_for(text: &str, cwd: &Path, home: Option<&Path>, windows: bool) -> Option<PathBuf> {
     let text = text.trim();
     if text.is_empty() {
         return None;
     }
     let expanded: PathBuf = if text == "~" {
         home?.to_path_buf()
-    } else if let Some(rest) = text.strip_prefix("~/") {
+    } else if let Some(rest) =
+        text.strip_prefix("~/").or_else(|| if windows { text.strip_prefix("~\\") } else { None })
+    {
         home?.join(rest)
     } else {
         PathBuf::from(text)
@@ -65,7 +76,7 @@ pub fn complete_folders(text: &str, cwd: &Path, home: Option<&Path>, show_hidden
     if text.contains("://") {
         return None;
     }
-    let split = text.rfind('/').map_or(0, |i| i + 1);
+    let split = text.rfind(|c| is_separator(c, cfg!(windows))).map_or(0, |i| i + 1);
     let (base, typed) = text.split_at(split);
     let dir = if base.is_empty() { cwd.to_path_buf() } else { resolve_address(base, cwd, home)? };
 
@@ -132,6 +143,16 @@ mod tests {
 
     fn complete(root: &Path, text: &str) -> Option<Completion> {
         complete_folders(text, root, Some(root), false)
+    }
+
+    #[test]
+    fn windows_separators_are_recognised_only_on_windows() {
+        assert!(is_separator('/', false) && is_separator('/', true));
+        assert!(!is_separator('\\', false) && is_separator('\\', true));
+        // `~\docs` expands on Windows; on Unix it is just a strange file name.
+        let (cwd, home) = (Path::new("/work"), Some(Path::new("/home/me")));
+        assert_eq!(resolve_address_for("~\\docs", cwd, home, true), Some(PathBuf::from("/home/me/docs")));
+        assert_eq!(resolve_address_for("~\\docs", cwd, home, false), Some(PathBuf::from("/work/~\\docs")));
     }
 
     #[test]

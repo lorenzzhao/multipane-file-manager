@@ -5,10 +5,54 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const APP_DIR: &str = "multipane-file-manager";
+
+type Env<'a> = &'a dyn Fn(&str) -> Option<OsString>;
+
+fn absolute_env(get: Env, name: &str) -> Option<PathBuf> {
+    get(name).map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+/// The user's home folder. On Windows `USERPROFILE` wins over `HOME` (MSYS and
+/// Git Bash set `HOME` to a path that is not a Windows path).
+pub fn home_dir_from(get: Env, windows: bool) -> Option<PathBuf> {
+    let non_empty = |name: &str| get(name).map(PathBuf::from).filter(|p| !p.as_os_str().is_empty());
+    if windows {
+        non_empty("USERPROFILE").or_else(|| non_empty("HOME"))
+    } else {
+        non_empty("HOME")
+    }
+}
+
+/// Where settings live: `XDG_CONFIG_HOME`, else `%APPDATA%` (Windows), else `~/.config`.
+pub fn config_base_from(get: Env, windows: bool) -> Option<PathBuf> {
+    absolute_env(get, "XDG_CONFIG_HOME")
+        .or_else(|| if windows { absolute_env(get, "APPDATA") } else { None })
+        .or_else(|| home_dir_from(get, windows).map(|h| h.join(".config")))
+}
+
+/// Where temporary data lives: `XDG_CACHE_HOME`, else `%LOCALAPPDATA%` (Windows), else `~/.cache`.
+pub fn cache_base_from(get: Env, windows: bool) -> Option<PathBuf> {
+    absolute_env(get, "XDG_CACHE_HOME")
+        .or_else(|| if windows { absolute_env(get, "LOCALAPPDATA") } else { None })
+        .or_else(|| home_dir_from(get, windows).map(|h| h.join(".cache")))
+}
+
+pub fn home_dir() -> Option<PathBuf> {
+    home_dir_from(&|n| std::env::var_os(n), cfg!(windows))
+}
+
+pub fn config_base() -> Option<PathBuf> {
+    config_base_from(&|n| std::env::var_os(n), cfg!(windows))
+}
+
+pub fn cache_base() -> Option<PathBuf> {
+    cache_base_from(&|n| std::env::var_os(n), cfg!(windows))
+}
 
 /// A user-defined command run on the selection. The command is an argument
 /// list, never a shell line, so file names cannot inject shell syntax.
@@ -130,11 +174,7 @@ impl Config {
     }
 
     pub fn default_path() -> Option<PathBuf> {
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-        Some(base.join(APP_DIR).join("config.toml"))
+        Some(config_base()?.join(APP_DIR).join("config.toml"))
     }
 }
 
@@ -537,6 +577,31 @@ mod tests {
         let evil = vec![PathBuf::from("/d/$(rm -rf ~)"), PathBuf::from("/d/--option=1"), PathBuf::from("/d/-rf")];
         let args = expand_command(&t(&["x", "{files}"]), &evil, Path::new("/d"), Path::new("/o")).unwrap();
         assert_eq!(args[1..], ["/d/$(rm -rf ~)", "/d/--option=1", "/d/-rf"]);
+    }
+
+    #[test]
+    fn user_folders_follow_the_platform_conventions() {
+        use std::collections::HashMap;
+        let env = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, OsString> = pairs.iter().map(|(k, v)| (k.to_string(), OsString::from(v))).collect();
+            move |name: &str| map.get(name).cloned()
+        };
+        // Linux: XDG wins, else ~/.config and ~/.cache; relative XDG values are ignored.
+        let linux = env(&[("HOME", "/home/me"), ("XDG_CONFIG_HOME", "/cfg")]);
+        assert_eq!(config_base_from(&linux, false), Some(PathBuf::from("/cfg")));
+        assert_eq!(cache_base_from(&linux, false), Some(PathBuf::from("/home/me/.cache")));
+        let relative = env(&[("HOME", "/home/me"), ("XDG_CONFIG_HOME", "relative/dir")]);
+        assert_eq!(config_base_from(&relative, false), Some(PathBuf::from("/home/me/.config")));
+        assert_eq!(config_base_from(&env(&[]), false), None);
+        // Windows: USERPROFILE beats an MSYS-style HOME; APPDATA / LOCALAPPDATA are used.
+        let abs = if cfg!(windows) { "C:\\Users\\me" } else { "/Users/me" };
+        let win = env(&[("USERPROFILE", abs), ("HOME", "/home/msys"), ("APPDATA", abs), ("LOCALAPPDATA", abs)]);
+        assert_eq!(home_dir_from(&win, true), Some(PathBuf::from(abs)));
+        assert_eq!(home_dir_from(&win, false), Some(PathBuf::from("/home/msys")));
+        assert_eq!(config_base_from(&win, true), Some(PathBuf::from(abs)));
+        assert_eq!(cache_base_from(&win, true), Some(PathBuf::from(abs)));
+        // An empty HOME is no home.
+        assert_eq!(home_dir_from(&env(&[("HOME", "")]), false), None);
     }
 
     #[test]
