@@ -52,6 +52,9 @@ fn split_name(name: &str) -> (&str, &str) {
     }
 }
 
+/// Zero padding is capped: a typo like `[C:99999999999]` must not allocate gigabytes.
+const MAX_PADDING: usize = 64;
+
 fn expand(template: &str, stem: &str, ext: &str, counter: u64) -> String {
     let template = if ext.is_empty() { template.replace(".[E]", "") } else { template.to_owned() };
     let mut out = String::new();
@@ -70,7 +73,7 @@ fn expand(template: &str, stem: &str, ext: &str, counter: u64) -> String {
             "E" => out.push_str(ext),
             "C" => out.push_str(&counter.to_string()),
             _ => match token.strip_prefix("C:").and_then(|w| w.parse::<usize>().ok()) {
-                Some(width) => out.push_str(&format!("{counter:0width$}")),
+                Some(width) => out.push_str(&format!("{counter:0width$}", width = width.min(MAX_PADDING))),
                 None => {
                     out.push('[');
                     out.push_str(token);
@@ -91,7 +94,8 @@ pub fn preview(names: &[String], spec: &RenameSpec) -> Vec<String> {
         .enumerate()
         .map(|(i, name)| {
             let (stem, ext) = split_name(name);
-            let counter = spec.start + spec.step * i as u64;
+            // Wrapping: huge start/step values must not panic (debug builds trap on overflow).
+            let counter = spec.start.wrapping_add(spec.step.wrapping_mul(i as u64));
             let mut new = expand(&spec.template, stem, ext, counter);
             if !spec.find.is_empty() {
                 new = new.replace(&spec.find, &spec.replace);

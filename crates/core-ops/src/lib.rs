@@ -13,6 +13,7 @@
 pub mod hash;
 
 use sha2::{Digest, Sha256};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -121,21 +122,37 @@ impl<'a> Ctx<'a> {
 }
 
 /// Number of items (files, dirs, links) and total file bytes below `path`.
+/// Names (not paths) of everything in `dir`. The directory is closed again
+/// at once, so walking a very deep tree cannot run out of file descriptors.
+pub fn list_names(dir: &Path) -> io::Result<Vec<OsString>> {
+    fs::read_dir(dir)?.map(|entry| entry.map(|e| e.file_name())).collect()
+}
+
 fn scan(path: &Path) -> (u64, u64) {
     let Ok(meta) = fs::symlink_metadata(path) else { return (0, 0) };
-    if meta.is_dir() {
-        let mut total = (1, 0);
-        if let Ok(rd) = fs::read_dir(path) {
-            for entry in rd.flatten() {
-                let (i, b) = scan(&entry.path());
-                total.0 += i;
-                total.1 += b;
-            }
-        }
-        total
-    } else {
-        (1, if meta.is_file() { meta.len() } else { 0 })
+    let (mut items, mut bytes) = (1u64, if meta.is_file() { meta.len() } else { 0 });
+    if !meta.is_dir() {
+        return (items, bytes);
     }
+    // Explicit stack instead of recursion: a deep tree must not overflow the
+    // (small) stack of a worker thread.
+    let mut stack = vec![(path.to_path_buf(), list_names(path).unwrap_or_default().into_iter())];
+    while let Some((dir, names)) = stack.last_mut() {
+        let Some(name) = names.next() else {
+            stack.pop();
+            continue;
+        };
+        let child = dir.join(&name);
+        let Ok(meta) = fs::symlink_metadata(&child) else { continue };
+        items += 1;
+        if meta.is_dir() {
+            let names = list_names(&child).unwrap_or_default().into_iter();
+            stack.push((child, names));
+        } else if meta.is_file() {
+            bytes += meta.len();
+        }
+    }
+    (items, bytes)
 }
 
 /// Number of items (files, dirs, links) and total file bytes below `path`.
@@ -198,14 +215,47 @@ fn unique_name(path: &Path) -> PathBuf {
 
 fn remove_path(path: &Path) -> Result<(), OpError> {
     let meta = fs::symlink_metadata(path).map_err(io_err(path))?;
-    if meta.is_dir() {
-        fs::remove_dir_all(path).map_err(io_err(path))
-    } else {
-        fs::remove_file(path).map_err(io_err(path))
+    if !meta.is_dir() {
+        return fs::remove_file(path).map_err(io_err(path));
     }
+    remove_tree(path, &mut |_| {})
 }
 
-fn copy_entry(ctx: &mut Ctx, src: &Path, dst: &Path) -> Result<(), OpError> {
+/// Removes a directory tree without recursion; `on_item` sees every removed path.
+fn remove_tree(root: &Path, on_item: &mut dyn FnMut(&Path)) -> Result<(), OpError> {
+    let mut stack = vec![(root.to_path_buf(), list_names(root).map_err(io_err(root))?.into_iter())];
+    while let Some((dir, names)) = stack.last_mut() {
+        let Some(name) = names.next() else {
+            let (done, _) = stack.pop().expect("stack is not empty");
+            fs::remove_dir(&done).map_err(io_err(&done))?;
+            on_item(&done);
+            continue;
+        };
+        let child = dir.join(&name);
+        let meta = fs::symlink_metadata(&child).map_err(io_err(&child))?;
+        if meta.is_dir() {
+            let names = list_names(&child).map_err(io_err(&child))?.into_iter();
+            stack.push((child, names));
+        } else {
+            fs::remove_file(&child).map_err(io_err(&child))?;
+            on_item(&child);
+        }
+    }
+    Ok(())
+}
+
+/// A directory that has been created in the destination and is being filled.
+struct DirFrame {
+    src: PathBuf,
+    dst: PathBuf,
+    meta: fs::Metadata,
+    names: std::vec::IntoIter<OsString>,
+}
+
+/// Copies one item. A directory is only created (and its names listed): the
+/// frame to fill it is returned, so that the caller can walk the tree with an
+/// explicit stack.
+fn begin_entry(ctx: &mut Ctx, src: &Path, dst: &Path) -> Result<Option<DirFrame>, OpError> {
     ctx.check()?;
     ctx.progress.current = src.to_path_buf();
     let meta = fs::symlink_metadata(src).map_err(io_err(src))?;
@@ -226,7 +276,7 @@ fn copy_entry(ctx: &mut Ctx, src: &Path, dst: &Path) -> Result<(), OpError> {
                 ctx.progress.items_done += items;
                 ctx.progress.bytes_done += bytes;
                 ctx.report();
-                return Ok(());
+                return Ok(None);
             }
             Conflict::Overwrite => {
                 if meta.is_dir() || is_real_dir(&dst) {
@@ -248,12 +298,8 @@ fn copy_entry(ctx: &mut Ctx, src: &Path, dst: &Path) -> Result<(), OpError> {
         if !is_real_dir(&dst) {
             fs::create_dir(&dst).map_err(io_err(&dst))?;
         }
-        for entry in fs::read_dir(src).map_err(io_err(src))? {
-            let entry = entry.map_err(io_err(src))?;
-            copy_entry(ctx, &entry.path(), &dst.join(entry.file_name()))?;
-        }
-        let _ = fs::set_permissions(&dst, meta.permissions());
-        ctx.item_done();
+        let names = list_names(src).map_err(io_err(src))?.into_iter();
+        return Ok(Some(DirFrame { src: src.to_path_buf(), dst, meta, names }));
     } else if meta.is_file() {
         copy_file(ctx, src, &dst, &meta)?;
         ctx.item_done();
@@ -262,6 +308,42 @@ fn copy_entry(ctx: &mut Ctx, src: &Path, dst: &Path) -> Result<(), OpError> {
         ctx.summary.skipped += 1;
         ctx.progress.items_done += 1;
         ctx.report();
+    }
+    Ok(None)
+}
+
+/// A directory is complete: give it the source's modification time and mode.
+/// (Time first: a mode without write permission would not matter for the
+/// time, but a mode without read permission would stop us opening it.)
+fn finish_dir(ctx: &mut Ctx, frame: DirFrame) {
+    if let Ok(modified) = frame.meta.modified() {
+        let _ = fs::File::open(&frame.dst).and_then(|dir| dir.set_modified(modified));
+    }
+    let _ = fs::set_permissions(&frame.dst, frame.meta.permissions());
+    ctx.item_done();
+}
+
+/// Copies `src` to `dst`, walking directories with an explicit stack (deep
+/// trees must not overflow the stack of a worker thread).
+fn copy_entry(ctx: &mut Ctx, src: &Path, dst: &Path) -> Result<(), OpError> {
+    let mut stack: Vec<DirFrame> = Vec::new();
+    if let Some(root) = begin_entry(ctx, src, dst)? {
+        stack.push(root);
+    }
+    while let Some(frame) = stack.last_mut() {
+        ctx.check()?;
+        let next = frame.names.next().map(|name| (frame.src.join(&name), frame.dst.join(&name)));
+        match next {
+            Some((child_src, child_dst)) => {
+                if let Some(child) = begin_entry(ctx, &child_src, &child_dst)? {
+                    stack.push(child);
+                }
+            }
+            None => {
+                let done = stack.pop().expect("stack is not empty");
+                finish_dir(ctx, done);
+            }
+        }
     }
     Ok(())
 }
@@ -288,6 +370,9 @@ fn copy_file(ctx: &mut Ctx, src: &Path, dst: &Path, meta: &fs::Metadata) -> Resu
         ctx.progress.bytes_done += n as u64;
         ctx.summary.bytes += n as u64;
         ctx.report();
+    }
+    if let Ok(modified) = meta.modified() {
+        let _ = output.set_modified(modified);
     }
     drop(output);
     if let Some(h) = hasher {
@@ -447,17 +532,34 @@ fn delete_tree(ctx: &mut Ctx, path: &Path) -> Result<(), OpError> {
     ctx.check()?;
     ctx.progress.current = path.to_path_buf();
     let meta = fs::symlink_metadata(path).map_err(io_err(path))?;
-    if meta.is_dir() {
-        for entry in fs::read_dir(path).map_err(io_err(path))? {
-            let entry = entry.map_err(io_err(path))?;
-            delete_tree(ctx, &entry.path())?;
-        }
-        fs::remove_dir(path).map_err(io_err(path))?;
-    } else {
+    if !meta.is_dir() {
         fs::remove_file(path).map_err(io_err(path))?;
         ctx.progress.bytes_done += if meta.is_file() { meta.len() } else { 0 };
+        ctx.item_done();
+        return Ok(());
     }
-    ctx.item_done();
+    // Same walk as `remove_tree`, but with cancel checks and progress.
+    let mut stack = vec![(path.to_path_buf(), list_names(path).map_err(io_err(path))?.into_iter())];
+    while let Some((dir, names)) = stack.last_mut() {
+        ctx.check()?;
+        let Some(name) = names.next() else {
+            let (done, _) = stack.pop().expect("stack is not empty");
+            fs::remove_dir(&done).map_err(io_err(&done))?;
+            ctx.item_done();
+            continue;
+        };
+        let child = dir.join(&name);
+        ctx.progress.current = child.clone();
+        let meta = fs::symlink_metadata(&child).map_err(io_err(&child))?;
+        if meta.is_dir() {
+            let names = list_names(&child).map_err(io_err(&child))?.into_iter();
+            stack.push((child, names));
+        } else {
+            fs::remove_file(&child).map_err(io_err(&child))?;
+            ctx.progress.bytes_done += if meta.is_file() { meta.len() } else { 0 };
+            ctx.item_done();
+        }
+    }
     Ok(())
 }
 

@@ -113,7 +113,7 @@ pub fn find(
 }
 
 fn walk(
-    dir: &Path,
+    root: &Path,
     q: &Query,
     cancel: &AtomicBool,
     on_match: &mut dyn FnMut(&Path),
@@ -121,31 +121,36 @@ fn walk(
     if cancel.load(Ordering::Relaxed) {
         return Err(OpError::Cancelled);
     }
-    let Ok(entries) = fs::read_dir(dir) else { return Ok(()) };
-    for entry in entries.flatten() {
+    // Explicit stack instead of recursion: a deep tree must not overflow a
+    // worker thread's stack. Unreadable folders are skipped silently.
+    let Ok(names) = core_ops::list_names(root) else { return Ok(()) };
+    let mut stack = vec![(root.to_path_buf(), names.into_iter())];
+    while let Some((dir, names)) = stack.last_mut() {
         if cancel.load(Ordering::Relaxed) {
             return Err(OpError::Cancelled);
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(name_os) = names.next() else {
+            stack.pop();
+            continue;
+        };
+        let name = name_os.to_string_lossy().into_owned();
         if !q.include_hidden && name.starts_with('.') {
             continue;
         }
-        let Ok(file_type) = entry.file_type() else { continue };
-        let path = entry.path();
+        let path = dir.join(&name_os);
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        let file_type = meta.file_type();
         if file_type.is_dir() {
             // Folders only match on name, and only when no file-level filter is set.
             let name_only = q.content.is_none() && q.min_size.is_none() && q.max_size.is_none();
             if name_only && !q.name.is_empty() && name_matches(q, &name) {
                 on_match(&path);
             }
-            walk(&path, q, cancel, on_match)?;
+            if let Ok(children) = core_ops::list_names(&path) {
+                stack.push((path, children.into_iter()));
+            }
         } else if file_type.is_file() && name_matches(q, &name) {
-            let size_ok = match entry.metadata() {
-                Ok(m) => {
-                    q.min_size.map_or(true, |min| m.len() >= min) && q.max_size.map_or(true, |max| m.len() <= max)
-                }
-                Err(_) => false,
-            };
+            let size_ok = q.min_size.map_or(true, |min| meta.len() >= min) && q.max_size.map_or(true, |max| meta.len() <= max);
             let content_ok = q.content.as_deref().map_or(true, |c| file_contains(&path, c, q.case_sensitive));
             if size_ok && content_ok {
                 on_match(&path);

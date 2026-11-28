@@ -44,10 +44,15 @@ fn check(cancel: &AtomicBool) -> Result<(), OpError> {
     }
 }
 
-fn names_in(dir: &Path) -> BTreeSet<OsString> {
-    fs::read_dir(dir)
-        .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
-        .unwrap_or_default()
+/// Names in `dir`; a folder that does not exist counts as empty, but one that
+/// cannot be read is an error: treating it as empty would report everything on
+/// the other side as "only there", and a sync could act on that.
+fn names_in(dir: &Path) -> Result<BTreeSet<OsString>, OpError> {
+    match core_ops::list_names(dir) {
+        Ok(names) => Ok(names.into_iter().collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(source) => Err(OpError::Io { path: dir.to_path_buf(), source }),
+    }
 }
 
 fn time_order(a: Option<SystemTime>, b: Option<SystemTime>) -> Ordering {
@@ -97,33 +102,21 @@ pub fn compare_dirs(
     cancel: &AtomicBool,
 ) -> Result<Vec<Diff>, OpError> {
     let mut out = Vec::new();
-    walk(left, right, Path::new(""), by_content, cancel, &mut out)?;
-    out.sort_by(|a, b| a.rel.cmp(&b.rel));
-    Ok(out)
-}
-
-fn walk(
-    left: &Path,
-    right: &Path,
-    rel: &Path,
-    by_content: bool,
-    cancel: &AtomicBool,
-    out: &mut Vec<Diff>,
-) -> Result<(), OpError> {
-    check(cancel)?;
-    let names: BTreeSet<OsString> =
-        names_in(&left.join(rel)).union(&names_in(&right.join(rel))).cloned().collect();
-    for name in names {
+    // Explicit stack instead of recursion (deep trees, small worker stacks).
+    let mut stack = vec![open_level(left, right, PathBuf::new())?];
+    while let Some(level) = stack.last_mut() {
         check(cancel)?;
-        let child = rel.join(&name);
+        let Some(name) = level.names.next() else {
+            stack.pop();
+            continue;
+        };
+        let child = level.rel.join(&name);
         let (lp, rp) = (left.join(&child), right.join(&child));
         let (lm, rm) = (fs::symlink_metadata(&lp).ok(), fs::symlink_metadata(&rp).ok());
         match (lm, rm) {
             (Some(l), None) => out.push(Diff { rel: child, kind: DiffKind::OnlyLeft, is_dir: l.is_dir() }),
             (None, Some(r)) => out.push(Diff { rel: child, kind: DiffKind::OnlyRight, is_dir: r.is_dir() }),
-            (Some(l), Some(r)) if l.is_dir() && r.is_dir() => {
-                walk(left, right, &child, by_content, cancel, out)?;
-            }
+            (Some(l), Some(r)) if l.is_dir() && r.is_dir() => stack.push(open_level(left, right, child)?),
             (Some(l), Some(r)) if l.is_file() && r.is_file() => {
                 if let Some(kind) = compare_files(&lp, &rp, &l, &r, by_content, cancel)? {
                     out.push(Diff { rel: child, kind, is_dir: false });
@@ -138,7 +131,20 @@ fn walk(
             (None, None) => {}
         }
     }
-    Ok(())
+    out.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(out)
+}
+
+/// One folder level of the walk: the names found on either side.
+struct Level {
+    rel: PathBuf,
+    names: std::collections::btree_set::IntoIter<OsString>,
+}
+
+fn open_level(left: &Path, right: &Path, rel: PathBuf) -> Result<Level, OpError> {
+    let mut names = names_in(&left.join(&rel))?;
+    names.extend(names_in(&right.join(&rel))?);
+    Ok(Level { rel, names: names.into_iter() })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

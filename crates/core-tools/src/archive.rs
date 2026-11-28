@@ -318,16 +318,20 @@ fn append_zip(
 
 /// The zip entry names `add_entry` will create for `path`.
 fn collect_names(path: &Path, name: &str, out: &mut Vec<String>) {
-    let Ok(meta) = fs::symlink_metadata(path) else { return };
-    if meta.is_dir() {
-        out.push(format!("{name}/"));
-        if let Ok(entries) = fs::read_dir(path) {
-            for entry in entries.flatten() {
-                collect_names(&entry.path(), &format!("{name}/{}", entry.file_name().to_string_lossy()), out);
+    // Explicit stack: deep trees must not overflow a worker thread's stack.
+    let mut stack = vec![(path.to_path_buf(), name.to_owned())];
+    while let Some((path, name)) = stack.pop() {
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if meta.is_dir() {
+            out.push(format!("{name}/"));
+            if let Ok(children) = core_ops::list_names(&path) {
+                for child in children {
+                    stack.push((path.join(&child), format!("{name}/{}", child.to_string_lossy())));
+                }
             }
+        } else if meta.is_file() {
+            out.push(name);
         }
-    } else if meta.is_file() {
-        out.push(name.to_owned());
     }
 }
 
@@ -374,15 +378,37 @@ fn write_zip(
     Ok(job.summary)
 }
 
+/// Adds `path` and everything below it. Walks with an explicit stack.
 fn add_entry(job: &mut ZipJob, path: &Path, name: &str) -> Result<(), OpError> {
+    type Level = (PathBuf, String, std::vec::IntoIter<std::ffi::OsString>);
+    let mut stack: Vec<Level> = Vec::new();
+    if let Some(children) = add_one(job, path, name)? {
+        stack.push((path.to_path_buf(), name.to_owned(), children.into_iter()));
+    }
+    while let Some((dir, dir_name, children)) = stack.last_mut() {
+        let Some(child) = children.next() else {
+            stack.pop();
+            continue;
+        };
+        let child_path = dir.join(&child);
+        let child_name = format!("{dir_name}/{}", child.to_string_lossy());
+        if let Some(grandchildren) = add_one(job, &child_path, &child_name)? {
+            stack.push((child_path, child_name, grandchildren.into_iter()));
+        }
+    }
+    Ok(())
+}
+
+/// Adds one entry. For a folder, returns the names of its children.
+fn add_one(job: &mut ZipJob, path: &Path, name: &str) -> Result<Option<Vec<std::ffi::OsString>>, OpError> {
     check(job.cancel)?;
     if path == job.out || path == job.partial {
-        return Ok(()); // never zip the archive into itself
+        return Ok(None); // never zip the archive into itself
     }
     let meta = fs::symlink_metadata(path).map_err(io_err(path))?;
     if meta.file_type().is_symlink() {
         job.summary.skipped += 1;
-        return Ok(());
+        return Ok(None);
     }
     let mut options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
@@ -394,15 +420,12 @@ fn add_entry(job: &mut ZipJob, path: &Path, name: &str) -> Result<(), OpError> {
     }
     job.progress.current = path.to_path_buf();
 
+    let mut children = None;
     if meta.is_dir() {
         job.writer
             .add_directory(format!("{name}/"), options)
             .map_err(|e| bad_archive(path, e))?;
-        for entry in fs::read_dir(path).map_err(io_err(path))? {
-            let entry = entry.map_err(io_err(path))?;
-            let child = format!("{name}/{}", entry.file_name().to_string_lossy());
-            add_entry(job, &entry.path(), &child)?;
-        }
+        children = Some(core_ops::list_names(path).map_err(io_err(path))?);
     } else if meta.is_file() {
         job.writer.start_file(name, options).map_err(|e| bad_archive(path, e))?;
         let mut input = File::open(path).map_err(io_err(path))?;
@@ -420,12 +443,12 @@ fn add_entry(job: &mut ZipJob, path: &Path, name: &str) -> Result<(), OpError> {
         }
     } else {
         job.summary.skipped += 1;
-        return Ok(());
+        return Ok(None);
     }
     job.progress.items_done += 1;
     job.summary.processed += 1;
     (job.on_progress)(&job.progress);
-    Ok(())
+    Ok(children)
 }
 
 #[cfg(test)]
