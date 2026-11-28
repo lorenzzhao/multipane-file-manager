@@ -277,6 +277,29 @@ fn perform(action: Action, ctx: &ActionCtx) {
     let src = ctx.src();
     let dst = ctx.dst();
 
+    // A pane that lists the shares of a server has no folder to work in.
+    let needs_folder = matches!(
+        action,
+        Action::Copy
+            | Action::Move
+            | Action::Trash
+            | Action::Delete
+            | Action::MakeDir
+            | Action::Rename
+            | Action::MultiRename
+            | Action::Pack
+            | Action::Extract
+            | Action::AddToArchive
+            | Action::View
+            | Action::OpenWith
+            | Action::Checksum
+            | Action::Find
+            | Action::Compare
+    );
+    if needs_folder && (src.is_virtual() || dst.is_virtual()) {
+        return ops_ui::show_info(window, "Open a share first", "A pane lists the shares of a server. Open one of them (Enter) to work with its files.");
+    }
+
     match action {
         Action::ToggleHidden => {
             ctx.state.show_hidden.set(!ctx.state.show_hidden.get());
@@ -615,6 +638,11 @@ fn build_ui(app: &gtk::Application, state: &Rc<AppState>) {
 }
 
 fn main() -> glib::ExitCode {
+    // GTK's Vulkan renderer prints "VK_SUBOPTIMAL_KHR" warnings whenever the window is resized;
+    // the OpenGL renderer is just as fast for this program. A GSK_RENDERER set by the user wins.
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        std::env::set_var("GSK_RENDERER", "gl");
+    }
     let selftest = std::env::var_os("MPFM_SELFTEST").is_some();
     let screenshot_dir = std::env::var_os("MPFM_SCREENSHOT").map(PathBuf::from);
     let stress_spec = std::env::var("MPFM_STRESS").ok();

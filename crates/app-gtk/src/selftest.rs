@@ -317,6 +317,49 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         }));
     }
     {
+        // Navigating keeps the keyboard focus in the same pane, and a lone tab is still shown as a tab.
+        let (layout, window, dir) = (layout.clone(), window.clone(), dir.clone());
+        let mut phase = 0;
+        let mut ticks = 0;
+        steps.push_back(step("focus after navigating", 60, move |r| {
+            let pane = layout.panes()[0].clone();
+            match phase {
+                0 => {
+                    r.check("a pane with a single tab still shows its tab", pane.root.shows_tabs(), || "tabs hidden".into());
+                    pane.current().view.grab_focus();
+                    pane.current().navigate(dir.join("sub"));
+                    phase = 1;
+                    false
+                }
+                _ => {
+                    ticks += 1;
+                    if ticks < 8 {
+                        return false;
+                    }
+                    let focus = gtk::prelude::GtkWindowExt::focus(&window);
+                    let inside = focus.as_ref().is_some_and(|f| f.is_ancestor(&pane.root) || *f == *pane.root.upcast_ref::<gtk::Widget>());
+                    r.check("the focus is still in the pane after navigating into a folder", inside, || format!("focus on {focus:?}"));
+                    pane.current().navigate(dir.clone());
+                    true
+                }
+            }
+        }));
+    }
+    {
+        // A server's share list is shown in the pane like a folder; file operations are refused there.
+        let layout = layout.clone();
+        steps.push_back(step("share list in the pane", 1, move |r| {
+            let tab = layout.panes()[0].current();
+            let before = tab.address.text().to_string();
+            tab.show_uri("smb://example-server/".to_owned());
+            r.check("a server address is shown as the pane's address", tab.address.text() == "smb://example-server/" && tab.is_virtual(), || tab.address.text().to_string());
+            r.check("a share list has no selected files", tab.selected_paths().is_empty(), || "paths".into());
+            tab.navigate(std::path::PathBuf::from(&before));
+            r.check("navigating leaves the share list", !tab.is_virtual() && tab.address.text() == before.as_str(), || tab.address.text().to_string());
+            true
+        }));
+    }
+    {
         // Buttons on the sash of a pair: new pair above, then close it again.
         let layout = layout.clone();
         let mut phase = 0;
@@ -470,7 +513,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             // Last sash: its end child is the last row itself, not another divider.
             d1.set_position(100);
             relayout();
-            let (above, below) = (100, last_row_height(&d1));
+            let (above, below) = (d1.start_child().map_or(0, |c| c.height()), last_row_height(&d1));
             let clicked = double_click_sash(&d1);
             r.check(
                 "double click on the last sash: the two neighbouring rows get equal height",

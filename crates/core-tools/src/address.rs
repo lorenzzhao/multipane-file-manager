@@ -107,6 +107,91 @@ pub fn complete_folders(text: &str, cwd: &Path, home: Option<&Path>, show_hidden
     Some(Completion { base: base.to_owned(), candidates, common })
 }
 
+/// Decodes `%XX` escapes (GVfs writes special characters of host and share names that way).
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() + 0 && bytes.len() >= i + 3 {
+            if let Ok(v) = u8::from_str_radix(&text[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A mounted server location below GVfs' FUSE folder (`/run/user/1000/gvfs/smb-share:server=h,share=s/dir`),
+/// split into the server URI without a path (`smb://h/s`) and the path inside it (`/dir`).
+fn gvfs_location(path: &Path) -> Option<(String, String, bool)> {
+    let parts: Vec<String> = path.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let at = parts.iter().position(|p| p == "gvfs")?;
+    let mount = parts.get(at + 1)?;
+    let (kind, fields) = mount.split_once(':')?;
+    let field = |name: &str| {
+        fields.split(',').find_map(|f| f.strip_prefix(name).and_then(|v| v.strip_prefix('='))).map(percent_decode)
+    };
+    let base = match kind {
+        "smb-share" => format!("smb://{}/{}", field("server")?, field("share")?),
+        "sftp" | "ftp" => {
+            let user = field("user").map(|u| format!("{u}@")).unwrap_or_default();
+            let port = field("port").map(|p| format!(":{p}")).unwrap_or_default();
+            format!("{kind}://{user}{}{port}", field("host")?)
+        }
+        _ => return None,
+    };
+    let rest: Vec<&str> = parts[at + 2..].iter().map(String::as_str).collect();
+    let rest = if rest.is_empty() { String::new() } else { format!("/{}", rest.join("/")) };
+    Some((base, rest, kind == "smb-share"))
+}
+
+/// How the address bar shows a folder: server locations that are mounted through GVfs appear as
+/// their URI (`smb://server/share/dir`) instead of the FUSE path; everything else as the path.
+pub fn display_address(path: &Path) -> String {
+    match gvfs_location(path) {
+        Some((base, rest, _)) => format!("{base}{rest}"),
+        None => path.to_string_lossy().into_owned(),
+    }
+}
+
+/// For the root folder of an SMB share: the URI of its server (`smb://server/`), which lists the
+/// server's shares. `None` for any other path.
+pub fn smb_server_of_share_root(path: &Path) -> Option<String> {
+    let (base, rest, is_smb) = gvfs_location(path)?;
+    if !is_smb || !rest.is_empty() {
+        return None;
+    }
+    let server = base.strip_prefix("smb://")?.split('/').next()?;
+    Some(format!("smb://{server}/"))
+}
+
+/// The folder part of the address `text` that ends with the path segment at byte `index`: clicking
+/// `docs` in `/home/me/docs/old` gives `/home/me/docs`; in `smb://srv/share/dir`, clicking `share`
+/// gives `smb://srv/share` and clicking the scheme or server gives `smb://srv`. `None` if the
+/// text is not an absolute path or URI.
+pub fn path_prefix_at(text: &str, index: usize) -> Option<String> {
+    let index = index.min(text.len());
+    let start = match text.find("://") {
+        Some(p) => p + 3,
+        None if text.starts_with('/') => 0,
+        None => return None,
+    };
+    let host_end = text[start..].find('/').map_or(text.len(), |i| start + i);
+    if start > 0 && index <= host_end {
+        return (host_end > start).then(|| text[..host_end].to_owned());
+    }
+    if start == 0 && index == 0 {
+        return Some("/".to_owned());
+    }
+    let end = text[index..].find('/').map_or(text.len(), |i| index + i);
+    Some(if end == 0 { "/".to_owned() } else { text[..end].to_owned() })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -244,5 +329,35 @@ mod tests {
         assert_eq!(common_prefix(&names(&["äpfel", "äpfelmus"])), "äpfel");
         assert_eq!(common_prefix(&names(&["a", "b"])), "");
         assert_eq!(common_prefix(&[]), "");
+    }
+
+    #[test]
+    fn gvfs_mounts_are_shown_as_uris() {
+        let p = Path::new("/run/user/1000/gvfs/smb-share:server=server.example,share=docs/docs/a b");
+        assert_eq!(display_address(p), "smb://server.example/docs/docs/a b");
+        let root = Path::new("/run/user/1000/gvfs/smb-share:server=server.example,share=docs");
+        assert_eq!(display_address(root), "smb://server.example/docs");
+        assert_eq!(smb_server_of_share_root(root).as_deref(), Some("smb://server.example/"));
+        assert_eq!(smb_server_of_share_root(&root.join("docs")), None);
+        assert_eq!(display_address(Path::new("/run/user/1000/gvfs/sftp:host=h.example,user=bob,port=2222/x")), "sftp://bob@h.example:2222/x");
+        assert_eq!(display_address(Path::new("/run/user/1000/gvfs/smb-share:server=a%20b,share=c")), "smb://a b/c");
+        assert_eq!(display_address(Path::new("/home/me/gvfs/docs")), "/home/me/gvfs/docs");
+        assert_eq!(display_address(Path::new("/tmp/x")), "/tmp/x");
+    }
+
+    #[test]
+    fn clicking_a_path_segment_gives_the_folder_up_to_it() {
+        let t = "/home/me/docs/old";
+        assert_eq!(path_prefix_at(t, 0).as_deref(), Some("/"));
+        assert_eq!(path_prefix_at(t, 2).as_deref(), Some("/home"));
+        assert_eq!(path_prefix_at(t, 6).as_deref(), Some("/home/me"));
+        assert_eq!(path_prefix_at(t, 10).as_deref(), Some("/home/me/docs"));
+        assert_eq!(path_prefix_at(t, 14).as_deref(), Some("/home/me/docs/old"));
+        let u = "smb://srv/share/dir";
+        assert_eq!(path_prefix_at(u, 1).as_deref(), Some("smb://srv"));
+        assert_eq!(path_prefix_at(u, 7).as_deref(), Some("smb://srv"));
+        assert_eq!(path_prefix_at(u, 11).as_deref(), Some("smb://srv/share"));
+        assert_eq!(path_prefix_at(u, 17).as_deref(), Some("smb://srv/share/dir"));
+        assert_eq!(path_prefix_at("relative/path", 3), None);
     }
 }

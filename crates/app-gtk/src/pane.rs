@@ -177,6 +177,12 @@ pub struct Tab {
     filter_entry: gtk::SearchEntry,
     selection: gtk::MultiSelection,
     pub cwd: RefCell<PathBuf>,
+    /// Set while the pane lists the shares of an SMB server (`smb://server/`) instead of a folder;
+    /// `cwd` then still holds the folder shown before and file operations are refused.
+    virtual_uri: RefCell<Option<String>>,
+    /// After navigating with the keyboard focus in the list: put it back once the new listing
+    /// replaced the rows (GTK would otherwise move it to some other widget, maybe another pane).
+    refocus: Cell<bool>,
     state: Rc<AppState>,
     /// While browsing an extracted archive: (extracted root, folder to return to).
     archive_origin: RefCell<Option<(PathBuf, PathBuf)>>,
@@ -267,12 +273,14 @@ impl Tab {
             filter_entry,
             selection,
             cwd: RefCell::new(start.clone()),
+            virtual_uri: RefCell::new(None),
+            refocus: Cell::new(false),
             state,
             archive_origin: RefCell::new(None),
             completion: RefCell::new(None),
             completing: Cell::new(false),
         });
-        tab.address.set_text(&start.to_string_lossy());
+        tab.address.set_text(&core_tools::address::display_address(&start));
 
         // Enter / double click opens a folder, an archive or a file.
         let weak = Rc::downgrade(&tab);
@@ -280,10 +288,85 @@ impl Tab {
             let Some(tab) = weak.upgrade() else { return };
             let info = view.model().and_then(|m| m.item(position)).and_downcast::<gio::FileInfo>();
             if let Some(info) = info {
+                let server = tab.virtual_uri.borrow().clone();
+                if let (Some(server), Some(window)) = (server, tab.window()) {
+                    // A share of the server: mount it and show it like a folder.
+                    let share = gio::File::for_uri(&server).child(info.name()).uri();
+                    crate::places_ui::connect_to(&window, tab.clone(), share.as_str());
+                    return;
+                }
                 let path = tab.cwd.borrow().join(info.name());
                 tab.activate_path(&path, info.file_type() == gio::FileType::Directory);
             }
         });
+
+        // Focus back into the list after a listing was replaced (see `refocus`).
+        let weak = Rc::downgrade(&tab);
+        tab.list.connect_loading_notify(move |list| {
+            if list.is_loading() {
+                return;
+            }
+            if let Some(tab) = weak.upgrade() {
+                if tab.refocus.replace(false) {
+                    tab.focus_list_if_in_window();
+                }
+            }
+        });
+
+        // A click on a folder name in the address bar (while it is not being edited) opens that
+        // folder; a click anywhere else in it starts editing.
+        let editing = Rc::new(Cell::new(false));
+        let focus = gtk::EventControllerFocus::new();
+        {
+            let (a, b) = (editing.clone(), editing.clone());
+            focus.connect_enter(move |_| a.set(true));
+            focus.connect_leave(move |_| b.set(false));
+        }
+        tab.address.add_controller(focus);
+        let segment_at = |tab: &Tab, x: f64, y: f64| -> Option<String> {
+            // Which character is under the pointer? The text widget knows where each cursor
+            // position is, with its scrolling taken into account.
+            let text = tab.address.delegate()?.downcast::<gtk::Text>().ok()?;
+            let origin = text.compute_bounds(&tab.address)?;
+            let (tx, _) = (x - f64::from(origin.x()), y);
+            let content = text.text();
+            let chars: Vec<(usize, char)> = content.char_indices().collect();
+            let cursor_x = |i: usize| f64::from(text.compute_cursor_extents(i).0.x());
+            if chars.is_empty() || tx < cursor_x(0) || tx >= cursor_x(chars.len()) {
+                return None;
+            }
+            let at = (0..chars.len()).rev().find(|&i| cursor_x(i) <= tx)?;
+            core_tools::address::path_prefix_at(content.as_str(), chars[at].0)
+        };
+        let weak = Rc::downgrade(&tab);
+        let click = gtk::GestureClick::new();
+        click.set_button(gdk::BUTTON_PRIMARY);
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        {
+            let editing = editing.clone();
+            click.connect_pressed(move |gesture, _, x, y| {
+                if editing.get() {
+                    return;
+                }
+                let Some(tab) = weak.upgrade() else { return };
+                if let Some(target) = segment_at(&tab, x, y) {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    tab.open_text(&target);
+                }
+            });
+        }
+        tab.address.add_controller(click);
+        let weak = Rc::downgrade(&tab);
+        let motion = gtk::EventControllerMotion::new();
+        {
+            let editing = editing.clone();
+            motion.connect_motion(move |_, x, y| {
+                let Some(tab) = weak.upgrade() else { return };
+                let over_name = !editing.get() && segment_at(&tab, x, y).is_some();
+                tab.address.set_cursor_from_name(Some(if over_name { "pointer" } else { "text" }));
+            });
+        }
+        tab.address.add_controller(motion);
 
         // Quick filter: Enter or Esc hands the focus back to the list.
         let weak = Rc::downgrade(&tab);
@@ -412,8 +495,17 @@ impl Tab {
     /// Shows the tab's folder again if the address bar holds text that was
     /// typed but never opened. Used when the focus moves away: the bar must
     /// always say where the pane really is.
+    /// The address of what this tab shows: the server URI while listing shares, otherwise the
+    /// folder (a GVfs mount appears as `smb://server/share/...`, not as its FUSE path).
+    fn shown_address(&self) -> String {
+        match &*self.virtual_uri.borrow() {
+            Some(uri) => uri.clone(),
+            None => core_tools::address::display_address(&self.cwd.borrow()),
+        }
+    }
+
     pub fn revert_address_text(&self) {
-        let shown = self.cwd.borrow().to_string_lossy().into_owned();
+        let shown = self.shown_address();
         if self.address.text().as_str() != shown {
             self.set_address_text(&shown);
         }
@@ -422,7 +514,7 @@ impl Tab {
 
     /// Forgets what was typed and gives the focus back to the list.
     pub fn cancel_address(&self) {
-        self.address.set_text(&self.cwd.borrow().to_string_lossy());
+        self.address.set_text(&self.shown_address());
         self.address.set_position(-1);
         self.view.grab_focus();
     }
@@ -432,10 +524,16 @@ impl Tab {
     /// the text stays for correction.
     pub fn open_address(self: &Rc<Self>) {
         let text = self.address.text().to_string();
-        let Some(window) = self.window() else { return };
         if text.trim().is_empty() {
             return self.cancel_address();
         }
+        self.open_text(&text);
+    }
+
+    /// Opens the folder or server location `text` (typed, or taken from a click on the address bar).
+    pub fn open_text(self: &Rc<Self>, text: &str) {
+        let Some(window) = self.window() else { return };
+        let text = text.to_owned();
         if crate::places_ui::is_server_address(text.trim()) {
             crate::places_ui::connect_to(&window, self.clone(), &text);
             self.view.grab_focus();
@@ -469,7 +567,7 @@ impl Tab {
     /// If this tab's folder no longer exists (deleted or moved away, for example
     /// from the other pane), show the nearest folder that still does.
     /// Returns true if the tab moved.
-    pub fn repair_if_missing(&self) -> bool {
+    pub fn repair_if_missing(self: &Rc<Self>) -> bool {
         let cwd = self.cwd.borrow().clone();
         if cwd.is_dir() || self.in_archive_view() {
             return false;
@@ -524,11 +622,60 @@ impl Tab {
         }
     }
 
-    pub fn navigate(&self, target: PathBuf) {
+    /// True if the keyboard focus is in this tab's list.
+    fn list_has_focus(&self) -> bool {
+        let Some(window) = self.window() else { return false };
+        gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|f| f == *self.view.upcast_ref::<gtk::Widget>() || f.is_ancestor(&self.view))
+    }
+
+    /// Remembers that the focus has to return to the list when the new listing is there.
+    fn keep_focus_for_new_listing(self: &Rc<Self>, had_focus: bool) {
+        if !had_focus {
+            return;
+        }
+        self.refocus.set(true);
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_secs(3), move || {
+            if let Some(tab) = weak.upgrade() {
+                tab.refocus.set(false);
+            }
+        });
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(tab) = weak.upgrade() {
+                tab.focus_list_if_in_window();
+            }
+        });
+    }
+
+    pub fn is_virtual(&self) -> bool {
+        self.virtual_uri.borrow().is_some()
+    }
+
+    /// Lists the shares of an SMB server (`smb://server/`) in this pane, like a folder.
+    pub fn show_uri(self: &Rc<Self>, uri: String) {
+        let had_focus = self.list_has_focus();
+        self.list.set_monitored(false);
+        self.list.set_file(Some(&gio::File::for_uri(&uri)));
+        self.address.set_text(&uri);
+        self.address.set_position(-1);
+        self.title.set_text(&tab_title_of(&uri));
+        if self.filter_entry.is_visible() {
+            self.filter_entry.set_text("");
+        }
+        *self.virtual_uri.borrow_mut() = Some(uri);
+        self.keep_focus_for_new_listing(had_focus);
+    }
+
+    pub fn navigate(self: &Rc<Self>, target: PathBuf) {
+        let had_focus = self.list_has_focus();
+        *self.virtual_uri.borrow_mut() = None;
+        self.list.set_monitored(true);
         self.list.set_file(Some(&gio::File::for_path(&target)));
-        self.address.set_text(&target.to_string_lossy());
+        self.address.set_text(&core_tools::address::display_address(&target));
         self.address.set_position(-1);
         self.title.set_text(&tab_title(&target));
+        self.keep_focus_for_new_listing(had_focus);
         self.state.record_recent(&target);
         if self.filter_entry.is_visible() {
             self.filter_entry.set_text("");
@@ -554,13 +701,20 @@ impl Tab {
     }
 
     /// Shows an extracted archive; Backspace at its root returns to `back`.
-    pub fn enter_archive(&self, extracted: PathBuf, back: PathBuf) {
+    pub fn enter_archive(self: &Rc<Self>, extracted: PathBuf, back: PathBuf) {
         *self.archive_origin.borrow_mut() = Some((extracted.clone(), back));
         self.navigate(extracted);
     }
 
-    pub fn go_parent(&self) {
+    pub fn go_parent(self: &Rc<Self>) {
+        if self.is_virtual() {
+            return;
+        }
         let cwd = self.cwd.borrow().clone();
+        // The root of a share goes up to the list of the server's shares.
+        if let Some(server) = core_tools::address::smb_server_of_share_root(&cwd) {
+            return self.show_uri(server);
+        }
         let origin = self.archive_origin.borrow().clone();
         if let Some((root, back)) = origin {
             if cwd == root {
@@ -576,6 +730,9 @@ impl Tab {
 
     /// Full paths of the selected rows, in display order.
     pub fn selected_paths(&self) -> Vec<PathBuf> {
+        if self.is_virtual() {
+            return Vec::new();
+        }
         let cwd = self.cwd.borrow();
         (0..self.selection.n_items())
             .filter(|&i| self.selection.is_selected(i))
@@ -618,7 +775,14 @@ impl Tab {
 }
 
 fn tab_title(path: &Path) -> String {
-    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "/".to_owned())
+    tab_title_of(&core_tools::address::display_address(path))
+}
+
+/// The last folder name of a shown address (`/a/b` gives `b`, `smb://srv/share` gives `share`).
+fn tab_title_of(shown: &str) -> String {
+    let trimmed = shown.trim_end_matches('/');
+    let name = trimmed.rsplit('/').next().unwrap_or("");
+    if name.is_empty() || trimmed.ends_with(':') { "/".to_owned() } else { name.to_owned() }
 }
 
 /// A pane: a notebook of tabs. Notebook page index == index in `tabs`.
@@ -632,10 +796,12 @@ impl Pane {
     pub fn new(start: PathBuf, state: Rc<AppState>) -> Rc<Self> {
         let root = gtk::Notebook::new();
         root.set_scrollable(true);
-        root.set_show_tabs(false);
+        // Always shown, also for a single tab: the two panes of a pair then line up.
+        root.set_show_tabs(true);
         root.add_css_class("pane-frame");
         let pane = Rc::new(Pane { root, tabs: RefCell::new(Vec::new()), state });
         pane.add_tab_with_focus(start, false);
+        pane.install_favorites_button();
         pane
     }
 
@@ -659,17 +825,17 @@ impl Pane {
     }
 
     /// Opens a tab and moves the keyboard focus into it.
-    pub fn add_tab(&self, path: PathBuf) {
+    pub fn add_tab(self: &Rc<Self>, path: PathBuf) {
         self.add_tab_with_focus(path, true);
     }
 
     /// Building a layout must not move the focus: every pane would queue a
     /// request and the last one built would win.
-    fn add_tab_with_focus(&self, path: PathBuf, focus: bool) {
+    fn add_tab_with_focus(self: &Rc<Self>, path: PathBuf, focus: bool) {
         let tab = Tab::new(path, self.state.clone());
-        let index = self.root.append_page(&tab.root, Some(&tab.title));
+        let label = self.tab_label(&tab);
+        let index = self.root.append_page(&tab.root, Some(&label));
         self.tabs.borrow_mut().push(tab.clone());
-        self.root.set_show_tabs(self.tabs.borrow().len() > 1);
         self.root.set_current_page(Some(index));
         if focus {
             // The page is only mapped after this call returns. Weak: the tab may be
@@ -682,6 +848,159 @@ impl Pane {
                 }
             });
         }
+    }
+
+    /// The widget in the tab row for `tab`: middle click closes the tab, right click opens its menu.
+    fn tab_label(self: &Rc<Self>, tab: &Rc<Tab>) -> gtk::Box {
+        let label = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        label.add_css_class("tab-label");
+        label.append(&tab.title);
+        let (weak_pane, weak_tab) = (Rc::downgrade(self), Rc::downgrade(tab));
+        let click = gtk::GestureClick::new();
+        click.set_button(0);
+        click.connect_pressed(move |gesture, _, x, y| {
+            let (Some(pane), Some(tab)) = (weak_pane.upgrade(), weak_tab.upgrade()) else { return };
+            let Some(index) = pane.index_of(&tab) else { return };
+            match gesture.current_button() {
+                gdk::BUTTON_MIDDLE => {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    // Not inside the handler: closing destroys the label that is handling the click.
+                    let weak = Rc::downgrade(&pane);
+                    glib::idle_add_local_once(move || {
+                        if let Some(pane) = weak.upgrade() {
+                            pane.close_tab_at(index);
+                        }
+                    });
+                }
+                gdk::BUTTON_SECONDARY => {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    if let Some(widget) = gesture.widget() {
+                        pane.tab_menu(&widget, index, x, y);
+                    }
+                }
+                _ => {}
+            }
+        });
+        label.add_controller(click);
+        label
+    }
+
+    fn index_of(&self, tab: &Rc<Tab>) -> Option<usize> {
+        self.tabs.borrow().iter().position(|t| Rc::ptr_eq(t, tab))
+    }
+
+    /// Right-click menu of a tab.
+    fn tab_menu(self: &Rc<Self>, anchor: &gtk::Widget, index: usize, x: f64, y: f64) {
+        let popover = gtk::Popover::new();
+        popover.set_parent(anchor);
+        popover.set_has_arrow(false);
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let many = self.tabs.borrow().len() > 1;
+        let entries: [(&str, bool, fn(&Rc<Pane>, usize)); 3] = [
+            ("New tab here", true, |p, i| {
+                if let Some(tab) = p.tabs.borrow().get(i).cloned() {
+                    p.add_tab(tab.persistent_dir());
+                }
+            }),
+            ("Close tab", many, |p, i| p.close_tab_at(i)),
+            ("Close other tabs", many, |p, i| p.close_other_tabs(i)),
+        ];
+        for (title, enabled, action) in entries {
+            let item = gtk::Button::with_label(title);
+            item.add_css_class("flat");
+            item.set_sensitive(enabled);
+            if let Some(child) = item.child().and_downcast::<gtk::Label>() {
+                child.set_xalign(0.0);
+            }
+            let (weak, popover) = (Rc::downgrade(self), popover.clone());
+            item.connect_clicked(move |_| {
+                popover.popdown();
+                let weak = weak.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(pane) = weak.upgrade() {
+                        action(&pane, index);
+                    }
+                });
+            });
+            menu.append(&item);
+        }
+        popover.set_child(Some(&menu));
+        popover.connect_closed(|popover| {
+            let popover = popover.clone();
+            glib::idle_add_local_once(move || popover.unparent());
+        });
+        popover.popup();
+    }
+
+    /// The star at the right end of the tab row: a menu of the favorites (bookmarks).
+    fn install_favorites_button(self: &Rc<Self>) {
+        let button = gtk::MenuButton::new();
+        button.set_icon_name("starred-symbolic");
+        button.set_tooltip_text(Some("Favorites"));
+        button.set_focusable(false);
+        button.set_focus_on_click(false);
+        button.add_css_class("flat");
+        let weak = Rc::downgrade(self);
+        button.set_create_popup_func(move |button| {
+            let Some(pane) = weak.upgrade() else { return };
+            let popover = gtk::Popover::new();
+            let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            let add_item = |title: &str, tooltip: Option<&str>, action: Box<dyn Fn()>| {
+                let item = gtk::Button::with_label(title);
+                item.add_css_class("flat");
+                item.set_tooltip_text(tooltip);
+                if let Some(child) = item.child().and_downcast::<gtk::Label>() {
+                    child.set_xalign(0.0);
+                    child.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                    child.set_max_width_chars(48);
+                }
+                let popover = popover.clone();
+                item.connect_clicked(move |_| {
+                    popover.popdown();
+                    action();
+                });
+                list.append(&item);
+            };
+            let bookmarks = pane.state.bookmarks.borrow().bookmarks.clone();
+            for folder in bookmarks {
+                let target = folder.clone();
+                let weak = Rc::downgrade(&pane);
+                let shown = core_tools::address::display_address(Path::new(&folder));
+                add_item(&shown, Some(&folder), Box::new(move || {
+                    let weak = weak.clone();
+                    let target = target.clone();
+                    glib::idle_add_local_once(move || {
+                        if let Some(pane) = weak.upgrade() {
+                            pane.current().open_text(&target);
+                        }
+                    });
+                }));
+            }
+            if list.first_child().is_none() {
+                let none = gtk::Label::new(Some("No favorites yet"));
+                none.add_css_class("dim-label");
+                none.set_margin_top(6);
+                none.set_margin_bottom(6);
+                none.set_margin_start(10);
+                none.set_margin_end(10);
+                list.append(&none);
+            }
+            list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            let weak = Rc::downgrade(&pane);
+            add_item("Add this folder to the favorites", None, Box::new(move || {
+                if let Some(pane) = weak.upgrade() {
+                    let folder = pane.current().persistent_dir().to_string_lossy().into_owned();
+                    if pane.state.bookmarks.borrow_mut().add(&folder) {
+                        pane.state.save_bookmarks();
+                    }
+                }
+            }));
+            let scroll = gtk::ScrolledWindow::builder().child(&list).propagate_natural_height(true).max_content_height(380).build();
+            popover.set_child(Some(&scroll));
+            button.set_popover(Some(&popover));
+        });
+        self.root.set_action_widget(&button, gtk::PackType::End);
     }
 
     pub fn debug_state(&self) -> String {
@@ -712,14 +1031,28 @@ impl Pane {
 
     /// Closes the current tab; the last remaining tab is never closed.
     pub fn close_tab(&self) {
-        if self.tabs.borrow().len() <= 1 {
+        self.close_tab_at(self.current_index());
+    }
+
+    /// Closes tab `index` (the last remaining tab is never closed).
+    pub fn close_tab_at(&self, index: usize) {
+        if self.tabs.borrow().len() <= 1 || index >= self.tabs.borrow().len() {
             return;
         }
-        let index = self.current_index();
+        let had_focus = self.root.focus_child().is_some();
         self.root.remove_page(Some(index as u32));
         self.tabs.borrow_mut().remove(index);
-        self.root.set_show_tabs(self.tabs.borrow().len() > 1);
-        self.current().view.grab_focus();
+        if had_focus {
+            self.current().view.grab_focus();
+        }
+    }
+
+    /// Closes every tab except `keep`.
+    pub fn close_other_tabs(&self, keep: usize) {
+        let count = self.tabs.borrow().len();
+        for index in (0..count).rev().filter(|&i| i != keep) {
+            self.close_tab_at(index);
+        }
     }
 
     /// Switches tab by `step` (wraps around).
@@ -836,6 +1169,7 @@ fn pane_css(p: &Palette) -> String {
 
         /* The sash between the panes of a pair is as wide as the button strip that sits on it. */
         paned.pair-row > separator {{ min-width: {PAIR_SASH}px; background-color: alpha(currentColor, 0.06); }}
+        .tab-label {{ padding: 3px 12px; }}
         .pair-strip button {{ min-height: 0; min-width: 0; padding: 4px 2px; margin: 0; }}
         .pair-strip separator {{ margin: 3px 4px; }}
 
@@ -847,7 +1181,7 @@ fn pane_css(p: &Palette) -> String {
         }}
         .pane-frame > header.top > tabs > tab {{
             min-height: 0;
-            padding: 3px 12px;
+            padding: 0;
             margin: 0 3px 0 0;
             border: 1px solid alpha(currentColor, 0.30);
             border-bottom: none;
@@ -924,7 +1258,8 @@ fn add_sash_reset(paned: &gtk::Paned, reset: impl Fn(&gtk::Paned) + 'static) {
     click.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak = paned.downgrade();
     let last: Cell<Option<(std::time::Instant, f64, f64)>> = Cell::new(None);
-    click.connect_pressed(move |_, _, x, y| {
+    let reset = Rc::new(reset);
+    click.connect_pressed(move |gesture, _, x, y| {
         let Some(paned) = weak.upgrade() else { return };
         if !is_on_sash(&paned, x, y) {
             last.set(None);
@@ -934,7 +1269,20 @@ fn add_sash_reset(paned: &gtk::Paned, reset: impl Fn(&gtk::Paned) + 'static) {
         let max_ms = gtk::Settings::default().map_or(400, |s| s.gtk_double_click_time().max(0) as u64);
         if is_double_press(last.get(), now, x, y, max_ms) {
             last.set(None);
+            // Claimed: otherwise the paned's own drag gesture starts with the old handle
+            // position and puts the sash back at the first mouse movement.
+            gesture.set_state(gtk::EventSequenceState::Claimed);
             reset(&paned);
+            // Once more after GTK has settled (only for the left/right sash: the reset of a
+            // vertical sash is relative to the current layout and must run exactly once).
+            if paned.orientation() == gtk::Orientation::Horizontal {
+                let (weak, reset) = (paned.downgrade(), reset.clone());
+                glib::idle_add_local_once(move || {
+                    if let Some(paned) = weak.upgrade() {
+                        reset(&paned);
+                    }
+                });
+            }
         } else {
             last.set(Some((now, x, y)));
         }
@@ -986,6 +1334,13 @@ impl Layout {
         outer.add_overlay(&strip);
         outer.set_hexpand(true);
         outer.set_vexpand(true);
+        // Dragging the sash does not reallocate the overlay, so ask for it.
+        let weak_outer = outer.downgrade();
+        row.connect_notify_local(Some("position"), move |_, _| {
+            if let Some(outer) = weak_outer.upgrade() {
+                outer.queue_allocate();
+            }
+        });
         // The strip sits on the sash, in the middle of the row's height.
         let paned = row.clone();
         outer.connect_get_child_position(move |overlay, widget| {
@@ -1041,8 +1396,8 @@ impl Layout {
         };
         wire(&button(["edit-copy-symbolic", "go-next-symbolic"], "Copy to the right pane (F5)"), |l, i| l.pair_transfer(i, 0, "copy"));
         wire(&button(["go-previous-symbolic", "edit-copy-symbolic"], "Copy to the left pane (F5)"), |l, i| l.pair_transfer(i, 1, "copy"));
-        wire(&button(["edit-cut-symbolic", "go-next-symbolic"], "Move to the right pane (F6)"), |l, i| l.pair_transfer(i, 0, "move"));
-        wire(&button(["go-previous-symbolic", "edit-cut-symbolic"], "Move to the left pane (F6)"), |l, i| l.pair_transfer(i, 1, "move"));
+        wire(&button(["go-jump-symbolic", "go-next-symbolic"], "Move to the right pane (F6)"), |l, i| l.pair_transfer(i, 0, "move"));
+        wire(&button(["go-previous-symbolic", "go-jump-symbolic"], "Move to the left pane (F6)"), |l, i| l.pair_transfer(i, 1, "move"));
         strip.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         wire(&button(["list-add-symbolic", "go-up-symbolic"], "New pair above (copies these folders)"), |l, i| l.pair_add(i, true));
         wire(&button(["list-add-symbolic", "go-down-symbolic"], "New pair below (copies these folders)"), |l, i| l.pair_add(i, false));
@@ -1472,6 +1827,15 @@ fn text_column(
 #[cfg(test)]
 mod tests {
     use super::{is_double_press, sash_hit};
+
+    #[test]
+    fn tab_titles_use_the_last_folder_name() {
+        use super::tab_title_of;
+        assert_eq!(tab_title_of("/home/me/docs"), "docs");
+        assert_eq!(tab_title_of("/"), "/");
+        assert_eq!(tab_title_of("smb://srv/share"), "share");
+        assert_eq!(tab_title_of("smb://srv/"), "srv");
+    }
 
     #[test]
     fn double_press_needs_time_and_place_to_match() {

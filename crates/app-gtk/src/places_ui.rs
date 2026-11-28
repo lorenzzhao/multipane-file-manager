@@ -208,50 +208,17 @@ pub fn is_smb_server_root(address: &str) -> bool {
     })
 }
 
-/// Lists the shares of the SMB server at `address` and connects to the one picked.
-fn choose_share(window: &gtk::ApplicationWindow, tab: Rc<crate::pane::Tab>, address: &str) {
+/// Shows the shares of the SMB server at `address` in the pane, like a folder. Servers that need
+/// a login ask for it first.
+fn browse_server(window: &gtk::ApplicationWindow, tab: Rc<crate::pane::Tab>, address: &str) {
     let server = format!("smb://{}/", address.trim().trim_start_matches("smb://").trim_end_matches('/'));
     let file = gio::File::for_uri(&server);
     let window = window.clone();
     glib::spawn_future_local(async move {
         let operation = gtk::MountOperation::new(Some(&window));
-        // Servers that need a login ask for it here; "already mounted" or "not supported" is fine.
+        // "Already mounted" and "not supported" are fine: the share list is browsable anyway.
         let _ = file.mount_enclosing_volume_future(gio::MountMountFlags::NONE, Some(&operation)).await;
-        let listing = async {
-            let children = file
-                .enumerate_children_future("standard::name,standard::display-name", gio::FileQueryInfoFlags::NONE, glib::Priority::DEFAULT)
-                .await?;
-            let infos = children.next_files_future(1000, glib::Priority::DEFAULT).await?;
-            Ok::<_, glib::Error>(infos)
-        };
-        let infos = match listing.await {
-            Ok(infos) => infos,
-            Err(e) => return ops_ui::show_error(&window, &format!("Cannot list the shares of {server}: {e}")),
-        };
-        let mut shares: Vec<String> = infos.iter().map(|i| i.name().to_string_lossy().into_owned()).collect();
-        shares.sort_by_key(|n| n.to_lowercase());
-        if shares.is_empty() {
-            return ops_ui::show_error(&window, &format!("{server} offers no shares."));
-        }
-        let win = ops_ui::dialog_window(&window, &format!("Shares on {server}"), 420, 360, false);
-        let list = gtk::ListBox::new();
-        for share in &shares {
-            list.append(&row_label(share, false));
-        }
-        let weak = win.downgrade();
-        let (window2, server2) = (window.clone(), server.clone());
-        list.connect_row_activated(move |_, row| {
-            if let Some(share) = shares.get(row.index() as usize) {
-                connect_to(&window2, tab.clone(), &format!("{server2}{share}"));
-            }
-            if let Some(win) = weak.upgrade() {
-                win.destroy();
-            }
-        });
-        win.set_child(Some(&gtk::ScrolledWindow::builder().child(&list).build()));
-        ops_ui::close_on_escape(&win);
-        win.present();
-        list.grab_focus();
+        tab.show_uri(server);
     });
 }
 
@@ -262,7 +229,7 @@ pub fn connect_to(window: &gtk::ApplicationWindow, tab: Rc<crate::pane::Tab>, ad
         return ops_ui::show_error(window, "Use an address starting with sftp://, smb:// or ftp://");
     }
     if is_smb_server_root(&address) {
-        return choose_share(window, tab, &address);
+        return browse_server(window, tab, &address);
     }
     let file = gio::File::for_uri(&address);
     let operation = gtk::MountOperation::new(Some(window));
