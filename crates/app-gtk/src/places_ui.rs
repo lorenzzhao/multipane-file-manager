@@ -199,11 +199,70 @@ pub fn is_server_address(address: &str) -> bool {
     ["sftp://", "smb://", "ftp://"].iter().any(|scheme| address.starts_with(scheme))
 }
 
+/// True for `smb://host` and `smb://host/`: a server without a share. Such an address cannot be
+/// mounted (and has no local path); it can only be browsed for the list of shares.
+pub fn is_smb_server_root(address: &str) -> bool {
+    address.trim().strip_prefix("smb://").is_some_and(|rest| {
+        let rest = rest.trim_end_matches('/');
+        !rest.is_empty() && !rest.contains('/')
+    })
+}
+
+/// Lists the shares of the SMB server at `address` and connects to the one picked.
+fn choose_share(window: &gtk::ApplicationWindow, tab: Rc<crate::pane::Tab>, address: &str) {
+    let server = format!("smb://{}/", address.trim().trim_start_matches("smb://").trim_end_matches('/'));
+    let file = gio::File::for_uri(&server);
+    let window = window.clone();
+    glib::spawn_future_local(async move {
+        let operation = gtk::MountOperation::new(Some(&window));
+        // Servers that need a login ask for it here; "already mounted" or "not supported" is fine.
+        let _ = file.mount_enclosing_volume_future(gio::MountMountFlags::NONE, Some(&operation)).await;
+        let listing = async {
+            let children = file
+                .enumerate_children_future("standard::name,standard::display-name", gio::FileQueryInfoFlags::NONE, glib::Priority::DEFAULT)
+                .await?;
+            let infos = children.next_files_future(1000, glib::Priority::DEFAULT).await?;
+            Ok::<_, glib::Error>(infos)
+        };
+        let infos = match listing.await {
+            Ok(infos) => infos,
+            Err(e) => return ops_ui::show_error(&window, &format!("Cannot list the shares of {server}: {e}")),
+        };
+        let mut shares: Vec<String> = infos.iter().map(|i| i.name().to_string_lossy().into_owned()).collect();
+        shares.sort_by_key(|n| n.to_lowercase());
+        if shares.is_empty() {
+            return ops_ui::show_error(&window, &format!("{server} offers no shares."));
+        }
+        let win = ops_ui::dialog_window(&window, &format!("Shares on {server}"), 420, 360, false);
+        let list = gtk::ListBox::new();
+        for share in &shares {
+            list.append(&row_label(share, false));
+        }
+        let weak = win.downgrade();
+        let (window2, server2) = (window.clone(), server.clone());
+        list.connect_row_activated(move |_, row| {
+            if let Some(share) = shares.get(row.index() as usize) {
+                connect_to(&window2, tab.clone(), &format!("{server2}{share}"));
+            }
+            if let Some(win) = weak.upgrade() {
+                win.destroy();
+            }
+        });
+        win.set_child(Some(&gtk::ScrolledWindow::builder().child(&list).build()));
+        ops_ui::close_on_escape(&win);
+        win.present();
+        list.grab_focus();
+    });
+}
+
 /// Mounts the server location `address` through GVfs and shows it in `tab`.
 pub fn connect_to(window: &gtk::ApplicationWindow, tab: Rc<crate::pane::Tab>, address: &str) {
     let address = address.trim().to_owned();
     if !is_server_address(&address) || address.contains(char::is_whitespace) {
         return ops_ui::show_error(window, "Use an address starting with sftp://, smb:// or ftp://");
+    }
+    if is_smb_server_root(&address) {
+        return choose_share(window, tab, &address);
     }
     let file = gio::File::for_uri(&address);
     let operation = gtk::MountOperation::new(Some(window));
@@ -241,4 +300,18 @@ pub fn connect_dialog(ctx: &ActionCtx) {
         "sftp://",
         move |address| connect_to(&window, tab.clone(), &address),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_smb_server_root;
+
+    #[test]
+    fn smb_server_without_share_is_recognised() {
+        assert!(is_smb_server_root("smb://server.example"));
+        assert!(is_smb_server_root("smb://server.example/"));
+        assert!(!is_smb_server_root("smb://server.example/docs"));
+        assert!(!is_smb_server_root("smb://"));
+        assert!(!is_smb_server_root("sftp://host"));
+    }
 }

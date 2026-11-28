@@ -747,9 +747,20 @@ impl Pane {
 
 /// One row: left and right pane next to each other.
 struct Pair {
+    /// What goes into the layout: `row` with the button strip over its sash.
+    outer: gtk::Overlay,
     row: gtk::Paned,
+    close_button: gtk::Button,
     left: Rc<Pane>,
     right: Rc<Pane>,
+}
+
+/// Width of the sash between the panes of a pair: it carries the button strip (see `pair_strip`).
+pub const PAIR_SASH: i32 = 44;
+
+/// 50:50 position of the sash of a pair that is `width` wide.
+fn half_position(width: i32) -> i32 {
+    ((width - PAIR_SASH) / 2).max(0)
 }
 
 /// Which rows get their left/right split reset to 50:50.
@@ -823,6 +834,11 @@ fn pane_css(p: &Palette) -> String {
             box-shadow: inset 0 0 0 2px {accent_bg};
         }}
 
+        /* The sash between the panes of a pair is as wide as the button strip that sits on it. */
+        paned.pair-row > separator {{ min-width: {PAIR_SASH}px; background-color: alpha(currentColor, 0.06); }}
+        .pair-strip button {{ min-height: 0; min-width: 0; padding: 4px 2px; margin: 0; }}
+        .pair-strip separator {{ margin: 3px 4px; }}
+
         /* Tabs as separate, bordered shapes. */
         .pane-frame > header.top {{
             padding: 3px 4px 0 4px;
@@ -852,7 +868,8 @@ fn pane_css(p: &Palette) -> String {
             color: {accent_fg};
             border-color: {accent_bg};
         }}
-        "
+        ",
+        PAIR_SASH = PAIR_SASH
     )
 }
 
@@ -888,21 +905,38 @@ fn is_on_sash(paned: &gtk::Paned, x: f64, y: f64) -> bool {
     }
 }
 
+/// Two presses this close in time and place count as a double click.
+fn is_double_press(previous: Option<(std::time::Instant, f64, f64)>, now: std::time::Instant, x: f64, y: f64, max_ms: u64) -> bool {
+    previous.is_some_and(|(t, px, py)| {
+        now.duration_since(t).as_millis() as u64 <= max_ms && (x - px).abs() <= 8.0 && (y - py).abs() <= 8.0
+    })
+}
+
 /// Double click on the sash of `paned` calls `reset`.
+///
+/// GTK's own drag gesture on the paned claims the press as soon as it lands on the handle and
+/// cancels other gestures on the sequence, which resets a GestureClick's press counter: it
+/// never reports `n_press == 2`. So the double click is detected here from two presses.
 fn add_sash_reset(paned: &gtk::Paned, reset: impl Fn(&gtk::Paned) + 'static) {
     paned.set_wide_handle(true);
     let click = gtk::GestureClick::new();
     click.set_button(gdk::BUTTON_PRIMARY);
     click.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak = paned.downgrade();
-    click.connect_pressed(move |gesture, n_press, x, y| {
-        if n_press != 2 {
+    let last: Cell<Option<(std::time::Instant, f64, f64)>> = Cell::new(None);
+    click.connect_pressed(move |_, _, x, y| {
+        let Some(paned) = weak.upgrade() else { return };
+        if !is_on_sash(&paned, x, y) {
+            last.set(None);
             return;
         }
-        let Some(paned) = weak.upgrade() else { return };
-        if is_on_sash(&paned, x, y) {
+        let now = std::time::Instant::now();
+        let max_ms = gtk::Settings::default().map_or(400, |s| s.gtk_double_click_time().max(0) as u64);
+        if is_double_press(last.get(), now, x, y, max_ms) {
+            last.set(None);
             reset(&paned);
-            gesture.set_state(gtk::EventSequenceState::Claimed);
+        } else {
+            last.set(Some((now, x, y)));
         }
     });
     paned.add_controller(click);
@@ -933,8 +967,9 @@ impl Layout {
         layout
     }
 
-    fn make_pair(&self, left: Rc<Pane>, right: Rc<Pane>) -> Pair {
+    fn make_pair(self: &Rc<Self>, left: Rc<Pane>, right: Rc<Pane>) -> Pair {
         let row = gtk::Paned::new(gtk::Orientation::Horizontal);
+        row.add_css_class("pair-row");
         row.set_start_child(Some(&left.root));
         row.set_end_child(Some(&right.root));
         row.set_resize_start_child(true);
@@ -944,8 +979,109 @@ impl Layout {
         row.set_hexpand(true);
         row.set_vexpand(true);
         // Double click on the sash: back to 50:50.
-        add_sash_reset(&row, |paned| paned.set_position(paned.width() / 2));
-        Pair { row, left, right }
+        add_sash_reset(&row, |paned| paned.set_position(half_position(paned.width())));
+        let (strip, close_button) = self.pair_strip(&row);
+        let outer = gtk::Overlay::new();
+        outer.set_child(Some(&row));
+        outer.add_overlay(&strip);
+        outer.set_hexpand(true);
+        outer.set_vexpand(true);
+        // The strip sits on the sash, in the middle of the row's height.
+        let paned = row.clone();
+        outer.connect_get_child_position(move |overlay, widget| {
+            let (a, b) = (paned.start_child()?.compute_bounds(overlay)?, paned.end_child()?.compute_bounds(overlay)?);
+            let gap_x = (a.x() + a.width()) as i32;
+            let gap = ((b.x() as i32) - gap_x).max(0);
+            let (_, natural, _, _) = widget.measure(gtk::Orientation::Vertical, gap.max(1));
+            let height = natural.min(overlay.height()).max(1);
+            Some(gdk::Rectangle::new(gap_x, (overlay.height() - height) / 2, gap, height))
+        });
+        Pair { outer, row, close_button, left, right }
+    }
+
+    /// The buttons on the sash of a pair: copy and move in both directions, a new pair above or
+    /// below, and closing the pair. They never take the keyboard focus, so Tab keeps cycling panes.
+    fn pair_strip(self: &Rc<Self>, row: &gtk::Paned) -> (gtk::Box, gtk::Button) {
+        let strip = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        strip.add_css_class("pair-strip");
+        strip.set_valign(gtk::Align::Center);
+        let button = |icons: [&str; 2], tip: &str| {
+            let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            content.set_halign(gtk::Align::Center);
+            for name in icons {
+                let image = gtk::Image::from_icon_name(name);
+                image.set_pixel_size(14);
+                content.append(&image);
+            }
+            let b = gtk::Button::new();
+            b.set_child(Some(&content));
+            b.set_tooltip_text(Some(tip));
+            b.set_focusable(false);
+            b.set_focus_on_click(false);
+            b.add_css_class("flat");
+            strip.append(&b);
+            b
+        };
+        let weak_layout = Rc::downgrade(self);
+        let weak_row = row.downgrade();
+        // Runs `f(layout, pair index)` after the click handler has returned (the pair may be
+        // destroyed by it), for the pair this strip belongs to.
+        let wire = |b: &gtk::Button, f: fn(&Rc<Layout>, usize)| {
+            let (weak_layout, weak_row) = (weak_layout.clone(), weak_row.clone());
+            b.connect_clicked(move |_| {
+                let (weak_layout, weak_row) = (weak_layout.clone(), weak_row.clone());
+                glib::idle_add_local_once(move || {
+                    let (Some(layout), Some(row)) = (weak_layout.upgrade(), weak_row.upgrade()) else { return };
+                    let index = layout.rows.borrow().iter().position(|p| p.row == row);
+                    if let Some(index) = index {
+                        f(&layout, index);
+                    }
+                });
+            });
+        };
+        wire(&button(["edit-copy-symbolic", "go-next-symbolic"], "Copy to the right pane (F5)"), |l, i| l.pair_transfer(i, 0, "copy"));
+        wire(&button(["go-previous-symbolic", "edit-copy-symbolic"], "Copy to the left pane (F5)"), |l, i| l.pair_transfer(i, 1, "copy"));
+        wire(&button(["edit-cut-symbolic", "go-next-symbolic"], "Move to the right pane (F6)"), |l, i| l.pair_transfer(i, 0, "move"));
+        wire(&button(["go-previous-symbolic", "edit-cut-symbolic"], "Move to the left pane (F6)"), |l, i| l.pair_transfer(i, 1, "move"));
+        strip.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        wire(&button(["list-add-symbolic", "go-up-symbolic"], "New pair above (copies these folders)"), |l, i| l.pair_add(i, true));
+        wire(&button(["list-add-symbolic", "go-down-symbolic"], "New pair below (copies these folders)"), |l, i| l.pair_add(i, false));
+        let close = button(["window-close-symbolic", "view-dual-symbolic"], "Close this pair of panes");
+        wire(&close, |l, i| l.pair_close(i));
+        (strip, close)
+    }
+
+    /// Strip button: copy or move from the pane on `side` (0 = left) to the other one.
+    fn pair_transfer(&self, index: usize, side: usize, action: &str) {
+        let panes = self.panes();
+        let Some(source) = panes.get(index * 2 + side) else { return };
+        source.current().view.grab_focus();
+        if let Some(window) = self.root.root().and_then(|r| r.downcast::<gtk::ApplicationWindow>().ok()) {
+            gio::prelude::ActionGroupExt::activate_action(&window, action, None);
+        }
+    }
+
+    /// Strip button: a new pair above or below pair `index`, opened in the same folders.
+    fn pair_add(self: &Rc<Self>, index: usize, above: bool) {
+        let (left_dir, right_dir) = {
+            let rows = self.rows.borrow();
+            let Some(pair) = rows.get(index) else { return };
+            (pair.left.current().persistent_dir(), pair.right.current().persistent_dir())
+        };
+        let at = if above { index } else { index + 1 };
+        if !self.add_pair_at(at, left_dir, right_dir) {
+            if let Some(window) = self.root.root().and_then(|r| r.downcast::<gtk::ApplicationWindow>().ok()) {
+                ops_ui::show_info(&window, "Maximum number of pairs reached", &format!("At most {} pairs are supported.", MAX_PAIRS));
+            }
+        }
+    }
+
+    /// Strip button: close pair `index`; the focus goes to the pair that took its place.
+    fn pair_close(self: &Rc<Self>, index: usize) {
+        if self.close_pair(index) {
+            let panes = self.panes();
+            panes[index.min(panes.len() / 2 - 1) * 2].current().view.grab_focus();
+        }
     }
 
     /// Re-creates the nested vertical dividers around the current rows.
@@ -962,7 +1098,11 @@ impl Layout {
         while let Some(child) = self.root.first_child() {
             self.root.remove(&child);
         }
-        let rows: Vec<gtk::Widget> = self.rows.borrow().iter().map(|p| p.row.clone().upcast()).collect();
+        let rows: Vec<gtk::Widget> = self.rows.borrow().iter().map(|p| p.outer.clone().upcast()).collect();
+        let only_one = rows.len() <= 1;
+        for pair in self.rows.borrow().iter() {
+            pair.close_button.set_sensitive(!only_one);
+        }
         let mut dividers = Vec::new();
         let top = chain(&rows, &mut dividers);
         self.root.append(&top);
@@ -1054,6 +1194,11 @@ impl Layout {
 
     /// Inserts a new pair below pair `after`. False if the limit is reached.
     pub fn add_pair_below(self: &Rc<Self>, after: usize, left_dir: PathBuf, right_dir: PathBuf) -> bool {
+        self.add_pair_at(after + 1, left_dir, right_dir)
+    }
+
+    /// Inserts a new pair at position `at` (0 = on top). False if the limit is reached.
+    pub fn add_pair_at(self: &Rc<Self>, at: usize, left_dir: PathBuf, right_dir: PathBuf) -> bool {
         let count = self.rows.borrow().len();
         if count >= MAX_PAIRS {
             return false;
@@ -1061,7 +1206,7 @@ impl Layout {
         let left = Pane::new(left_dir, self.state.clone());
         let right = Pane::new(right_dir, self.state.clone());
         let pair = self.make_pair(left.clone(), right);
-        let at = (after + 1).min(count);
+        let at = at.min(count);
         self.rows.borrow_mut().insert(at, pair);
         self.rebuild();
         self.schedule_equalize(Split::One(at));
@@ -1098,6 +1243,7 @@ impl Layout {
         }
         let closed = self.rows.borrow_mut().remove(index);
         self.rebuild();
+        closed.outer.set_child(None::<&gtk::Widget>);
         closed.row.set_start_child(None::<&gtk::Widget>);
         closed.row.set_end_child(None::<&gtk::Widget>);
         self.schedule_equalize(Split::None);
@@ -1145,7 +1291,7 @@ impl Layout {
             };
             // A row is as wide as the layout; the row itself may not be laid out yet.
             if reset && self.root.width() > 0 {
-                pair.row.set_position(self.root.width() / 2);
+                pair.row.set_position(half_position(self.root.width()));
             }
         }
     }
@@ -1325,7 +1471,17 @@ fn text_column(
 
 #[cfg(test)]
 mod tests {
-    use super::sash_hit;
+    use super::{is_double_press, sash_hit};
+
+    #[test]
+    fn double_press_needs_time_and_place_to_match() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        assert!(is_double_press(Some((t0, 10.0, 10.0)), t0 + Duration::from_millis(200), 12.0, 9.0, 400));
+        assert!(!is_double_press(Some((t0, 10.0, 10.0)), t0 + Duration::from_millis(900), 10.0, 10.0, 400));
+        assert!(!is_double_press(Some((t0, 10.0, 10.0)), t0 + Duration::from_millis(100), 40.0, 10.0, 400));
+        assert!(!is_double_press(None, t0, 0.0, 0.0, 400));
+    }
 
     #[test]
     fn sash_hit_has_a_little_slack_but_not_much() {

@@ -68,11 +68,31 @@ fn double_click_sash(paned: &gtk::Paned) -> bool {
     for i in 0..controllers.n_items() {
         let click = controllers.item(i).and_then(|o| o.downcast::<gtk::GestureClick>().ok());
         if let Some(click) = click.filter(|c| c.propagation_phase() == gtk::PropagationPhase::Capture) {
-            click.emit_by_name::<()>("pressed", &[&2i32, &x, &y]);
+            // Two presses of a real double click: GTK reports both with n_press 1 (see add_sash_reset).
+            click.emit_by_name::<()>("pressed", &[&1i32, &x, &y]);
+            click.emit_by_name::<()>("pressed", &[&1i32, &x, &y]);
             return true;
         }
     }
     false
+}
+
+/// The first button below `root` whose tooltip starts with `tip`.
+fn find_button(root: &gtk::Widget, tip: &str) -> Option<gtk::Button> {
+    let mut stack = vec![root.clone()];
+    while let Some(w) = stack.pop() {
+        if let Ok(b) = w.clone().downcast::<gtk::Button>() {
+            if b.tooltip_text().is_some_and(|t| t.starts_with(tip)) {
+                return Some(b);
+            }
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            stack.push(c);
+        }
+    }
+    None
 }
 
 fn setup_tree() -> PathBuf {
@@ -262,7 +282,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             if width < 100 || splits[0] <= 0 {
                 return false;
             }
-            r.check("left/right divider starts in the middle", (splits[0] - width / 2).abs() <= 2, || format!("{} of {width}", splits[0]));
+            r.check("left/right divider starts in the middle", (splits[0] - (width - crate::pane::PAIR_SASH) / 2).abs() <= 2, || format!("{} of {width}", splits[0]));
             true
         }));
     }
@@ -292,8 +312,43 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                 return false;
             }
             r.check("two rows get equal height (divider in the middle)", (dividers[0] - height / 2).abs() <= 2, || format!("{} of {height}", dividers[0]));
-            r.check("the new pair's divider starts in the middle", (splits[1] - width / 2).abs() <= 2, || format!("{} of {width}", splits[1]));
+            r.check("the new pair's divider starts in the middle", (splits[1] - (width - crate::pane::PAIR_SASH) / 2).abs() <= 2, || format!("{} of {width}", splits[1]));
             true
+        }));
+    }
+    {
+        // Buttons on the sash of a pair: new pair above, then close it again.
+        let layout = layout.clone();
+        let mut phase = 0;
+        let mut before = 0;
+        let mut first_dirs = (PathBuf::new(), PathBuf::new());
+        steps.push_back(step("sash buttons", 60, move |r| {
+            match phase {
+                0 => {
+                    before = layout.pair_count();
+                    let p = layout.panes();
+                    first_dirs = (p[0].current().persistent_dir(), p[1].current().persistent_dir());
+                    let Some(btn) = find_button(layout.root.upcast_ref(), "New pair above") else { return false };
+                    r.check("sash buttons never take the keyboard focus", !btn.is_focusable(), || "focusable".into());
+                    btn.emit_clicked();
+                    phase = 1;
+                    false
+                }
+                1 if layout.pair_count() == before + 1 => {
+                    let p = layout.panes();
+                    let same = (p[0].current().persistent_dir(), p[1].current().persistent_dir()) == first_dirs;
+                    r.check("'new pair above' inserts a pair on top with the same folders", same, || "different folders".into());
+                    let Some(btn) = find_button(layout.root.upcast_ref(), "Close this pair") else { return false };
+                    btn.emit_clicked();
+                    phase = 2;
+                    false
+                }
+                2 if layout.pair_count() == before => {
+                    r.check("the close button on the sash removes its pair again", true, || String::new());
+                    true
+                }
+                _ => false,
+            }
         }));
     }
     {
@@ -381,7 +436,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             row.set_position(150);
             let clicked = double_click_sash(&row);
             let width = row.width();
-            r.check("double click on a left/right sash restores 50:50", clicked && (row.position() - width / 2).abs() <= 2, || format!("clicked={clicked} pos={} width={width}", row.position()));
+            r.check("double click on a left/right sash restores 50:50", clicked && (row.position() - (width - crate::pane::PAIR_SASH) / 2).abs() <= 2, || format!("clicked={clicked} pos={} width={width}", row.position()));
 
             let relayout = || {
                 for _ in 0..2 {
