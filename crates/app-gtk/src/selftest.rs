@@ -67,12 +67,14 @@ fn double_click_sash(paned: &gtk::Paned) -> bool {
     let controllers = paned.observe_controllers();
     for i in 0..controllers.n_items() {
         let click = controllers.item(i).and_then(|o| o.downcast::<gtk::GestureClick>().ok());
-        if let Some(click) = click.filter(|c| c.propagation_phase() == gtk::PropagationPhase::Capture) {
+        if let Some(click) = click.filter(|c| c.propagation_phase() == gtk::PropagationPhase::Capture && c.button() == gtk::gdk::BUTTON_PRIMARY) {
             // Two presses of a real double click: GTK reports both with n_press 1 (see add_sash_reset).
             click.emit_by_name::<()>("pressed", &[&1i32, &x, &y]);
             click.emit_by_name::<()>("released", &[&1i32, &x, &y]);
             click.emit_by_name::<()>("pressed", &[&1i32, &x, &y]);
             click.emit_by_name::<()>("released", &[&1i32, &x, &y]);
+            // The reset is held for a moment (see add_sash_reset); let that pass.
+            std::thread::sleep(std::time::Duration::from_millis(350));
             return true;
         }
     }
@@ -321,6 +323,58 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         }));
     }
     {
+        // Right-click menu of the sash: the same actions and texts as the strip's tooltips.
+        let layout = layout.clone();
+        let mut phase = 0;
+        let mut before = 0;
+        steps.push_back(step("sash menu", 60, move |r| {
+            let menu_buttons = |layout: &Rc<Layout>| -> Vec<gtk::Button> {
+                let mut out = Vec::new();
+                let mut child = layout.root.first_child();
+                while let Some(c) = child {
+                    child = c.next_sibling();
+                    if let Ok(p) = c.downcast::<gtk::Popover>() {
+                        let mut item = p.child().and_then(|b| b.first_child());
+                        while let Some(i) = item {
+                            item = i.next_sibling();
+                            if let Ok(b) = i.downcast::<gtk::Button>() {
+                                out.push(b);
+                            }
+                        }
+                    }
+                }
+                out
+            };
+            match phase {
+                0 => {
+                    before = layout.pair_count();
+                    let row = layout.row_paned(0).expect("row");
+                    layout.pair_menu(&row, row.upcast_ref(), 10.0, 10.0);
+                    let items = menu_buttons(&layout);
+                    let texts: Vec<String> = items.iter().filter_map(|b| b.label().map(|l| l.to_string())).collect();
+                    let tip = |t: &str| find_button(layout.root.upcast_ref(), t).and_then(|b| b.tooltip_text()).map(|t| t.to_string());
+                    let same = texts.len() == 3 && [("New pair above", 0), ("New pair below", 1), ("Close this pair", 2)].iter().all(|(start, i)| tip(start).as_deref() == Some(texts[*i].as_str()));
+                    r.check("the sash menu has three entries with the texts of the strip tooltips", same, || format!("{texts:?}"));
+                    r.check("all sash menu entries are enabled", items.iter().all(|b| b.is_sensitive()), || "insensitive".into());
+                    if let Some(first) = items.first() {
+                        first.emit_clicked();
+                    }
+                    phase = 1;
+                    false
+                }
+                1 if layout.pair_count() == before + 1 => {
+                    r.check("'New pair above' in the sash menu adds a pair", true, || String::new());
+                    let Some(btn) = find_button(layout.root.upcast_ref(), "Close this pair") else { return false };
+                    btn.emit_clicked();
+                    phase = 2;
+                    false
+                }
+                2 if layout.pair_count() == before => true,
+                _ => false,
+            }
+        }));
+    }
+    {
         // Navigating keeps the keyboard focus in the same pane, and a lone tab is still shown as a tab.
         let (layout, window, dir) = (layout.clone(), window.clone(), dir.clone());
         let mut phase = 0;
@@ -531,7 +585,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                 let controllers = row.observe_controllers();
                 for i in 0..controllers.n_items() {
                     let click = controllers.item(i).and_then(|o| o.downcast::<gtk::GestureClick>().ok());
-                    if let Some(click) = click.filter(|c| c.propagation_phase() == gtk::PropagationPhase::Capture) {
+                    if let Some(click) = click.filter(|c| c.propagation_phase() == gtk::PropagationPhase::Capture && c.button() == gtk::gdk::BUTTON_PRIMARY) {
                         let x = f64::from(row.start_child().and_then(|c| c.compute_bounds(&row)).map_or(0.0, |b| b.x() + b.width())) + 2.0;
                         click.emit_by_name::<()>("pressed", &[&1i32, &x, &50.0f64]);
                         click.emit_by_name::<()>("released", &[&1i32, &x, &50.0f64]);
@@ -539,6 +593,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                         row.set_position(150); // what the paned's drag update does
                         r.check("the sash reset is not undone by a drag update while the button is down", (row.position() - wanted).abs() <= 2, || format!("pos={} wanted {wanted}", row.position()));
                         click.emit_by_name::<()>("released", &[&1i32, &x, &50.0f64]);
+                        std::thread::sleep(std::time::Duration::from_millis(350));
                     }
                 }
             }
@@ -590,7 +645,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             let controllers = row.observe_controllers();
             for i in 0..controllers.n_items() {
                 let click = controllers.item(i).and_then(|o| o.downcast::<gtk::GestureClick>().ok());
-                if let Some(click) = click.filter(|c| c.propagation_phase() == gtk::PropagationPhase::Capture) {
+                if let Some(click) = click.filter(|c| c.propagation_phase() == gtk::PropagationPhase::Capture && c.button() == gtk::gdk::BUTTON_PRIMARY) {
                     click.emit_by_name::<()>("pressed", &[&2i32, &inside, &50.0f64]);
                 }
             }

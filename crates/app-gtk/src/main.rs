@@ -591,6 +591,24 @@ fn make_window(app: &gtk::Application, layout: &Rc<Layout>, state: &Rc<AppState>
         .child(&content)
         .build();
 
+    // Debugging aid for the sash: fullscreen (so window and screen coordinates agree) and report
+    // where the first left/right sash is, once the window has settled.
+    if std::env::var_os("MPFM_TRACE_SASH").is_some() {
+        window.fullscreen();
+        let (weak, layout) = (window.downgrade(), layout.clone());
+        glib::timeout_add_local(std::time::Duration::from_secs(3), move || {
+            if let (Some(window), Some(row)) = (weak.upgrade(), layout.row_paned(0)) {
+                if let (Some(a), Some(b)) = (row.start_child(), row.end_child()) {
+                    let (a, b) = (a.compute_bounds(&window), b.compute_bounds(&window));
+                    if let (Some(a), Some(b)) = (a, b) {
+                        eprintln!("SASH x={} y={} position={} width={}", (a.x() + a.width() + b.x()) / 2.0, a.y() + a.height() / 2.0, row.position(), row.width());
+                    }
+                }
+            }
+            glib::ControlFlow::Break
+        });
+    }
+
     // One GAction per menu entry; each runs the same code as its key binding.
     let weak_window = window.downgrade();
     let run = |action: Action| {

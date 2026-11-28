@@ -859,6 +859,8 @@ pub struct Pane {
     pub root: gtk::Notebook,
     back_button: gtk::Button,
     forward_button: gtk::Button,
+    /// Right end of the tab row: back, forward, favorites.
+    end_box: gtk::Box,
     tabs: RefCell<Vec<Rc<Tab>>>,
     state: Rc<AppState>,
 }
@@ -880,10 +882,11 @@ impl Pane {
         };
         let back_button = flat_button("go-previous-symbolic", "Back in this tab (Alt+Left)");
         let forward_button = flat_button("go-next-symbolic", "Forward in this tab (Alt+Right)");
-        let pane = Rc::new(Pane { root, back_button, forward_button, tabs: RefCell::new(Vec::new()), state });
+        let end_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        let pane = Rc::new(Pane { root, back_button, forward_button, end_box, tabs: RefCell::new(Vec::new()), state });
         pane.add_tab_with_focus(start, false);
-        pane.install_favorites_button();
         pane.install_history_buttons();
+        pane.install_favorites_button();
         pane
     }
 
@@ -979,12 +982,12 @@ impl Pane {
         label
     }
 
-    /// "<" and ">" at the left end of the tab row: back and forward in the current tab only.
+    /// "<" and ">" at the right end of the tab row, left of the favorites star: back and forward in the
+    /// current tab only.
     fn install_history_buttons(self: &Rc<Self>) {
-        let nav = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        nav.append(&self.back_button);
-        nav.append(&self.forward_button);
-        self.root.set_action_widget(&nav, gtk::PackType::Start);
+        self.end_box.append(&self.back_button);
+        self.end_box.append(&self.forward_button);
+        self.root.set_action_widget(&self.end_box, gtk::PackType::End);
         for (button, step) in [(&self.back_button, -1), (&self.forward_button, 1)] {
             let weak = Rc::downgrade(self);
             button.connect_clicked(move |_| {
@@ -1144,7 +1147,7 @@ impl Pane {
                 button.set_popover(Some(&pane.favorites_popover()));
             }
         });
-        self.root.set_action_widget(&button, gtk::PackType::End);
+        self.end_box.append(&button);
     }
 
     pub fn debug_state(&self) -> String {
@@ -1231,6 +1234,10 @@ struct Pair {
     left: Rc<Pane>,
     right: Rc<Pane>,
 }
+
+const PAIR_ABOVE: &str = "New pair above (copies these folders)";
+const PAIR_BELOW: &str = "New pair below (copies these folders)";
+const PAIR_CLOSE: &str = "Close this pair of panes";
 
 /// Width of the sash between the panes of a pair: it carries the button strip (see `pair_strip`).
 pub const PAIR_SASH: i32 = 44;
@@ -1405,7 +1412,7 @@ fn add_sash_reset(paned: &gtk::Paned, reset: impl Fn(&gtk::Paned) + 'static) {
     // GTK's own drag gesture on the paned runs first and has already read the old handle
     // position when we get the press; its next update (even a pixel of mouse movement before the
     // button goes up) would put the sash back there. So the new position is held until the button
-    // is released (at most 600 ms).
+    // is released (at most 300 ms).
     let pinned: Rc<Cell<Option<(std::time::Instant, i32)>>> = Rc::new(Cell::new(None));
     {
         let pinned = pinned.clone();
@@ -1417,13 +1424,32 @@ fn add_sash_reset(paned: &gtk::Paned, reset: impl Fn(&gtk::Paned) + 'static) {
             }
         });
     }
-    // The hold ends with the mouse button (released, or the gesture being cancelled).
+    // The hold ends with the mouse button. This has to be seen on the raw events: the paned's own
+    // gesture has claimed the sequence, so ours is cancelled right after the press and never
+    // reports a release.
     {
-        let (a, b) = (pinned.clone(), pinned.clone());
-        click.connect_released(move |_, _, _, _| a.set(None));
-        click.connect_stopped(move |_| b.set(None));
+        let pinned = pinned.clone();
+        let legacy = gtk::EventControllerLegacy::new();
+        legacy.set_propagation_phase(gtk::PropagationPhase::Capture);
+        legacy.connect_event(move |_, event| {
+            if event.event_type() == gdk::EventType::ButtonRelease {
+                pinned.set(None);
+            }
+            glib::Propagation::Proceed
+        });
+        paned.add_controller(legacy);
     }
-    click.connect_pressed(move |_, _, x, y| {
+    // MPFM_TRACE_SASH=1 prints what happens to the sash (see make_window).
+    let trace = std::env::var_os("MPFM_TRACE_SASH").is_some();
+    if trace {
+        let t0 = std::time::Instant::now();
+        paned.connect_notify_local(Some("position"), move |p, _| eprintln!("TRACE {:>6}ms position -> {} ({:?})", t0.elapsed().as_millis(), p.position(), p.orientation()));
+        click.connect_stopped(move |_| eprintln!("TRACE {:>6}ms click stopped", t0.elapsed().as_millis()));
+    }
+    click.connect_pressed(move |_, n, x, y| {
+        if trace {
+            eprintln!("TRACE press n={n} at {x:.0},{y:.0}");
+        }
         let Some(paned) = weak.upgrade() else { return };
         if !is_on_sash(&paned, x, y) {
             last.set(None);
@@ -1435,7 +1461,7 @@ fn add_sash_reset(paned: &gtk::Paned, reset: impl Fn(&gtk::Paned) + 'static) {
             last.set(None);
             pinned.set(None);
             reset(&paned);
-            pinned.set(Some((std::time::Instant::now() + Duration::from_millis(600), paned.position())));
+            pinned.set(Some((std::time::Instant::now() + Duration::from_millis(300), paned.position())));
         } else {
             last.set(Some((now, x, y)));
         }
@@ -1482,6 +1508,7 @@ impl Layout {
         // Double click on the sash: back to 50:50.
         add_sash_reset(&row, |paned| paned.set_position(half_position(paned.width())));
         let (strip, close_button) = self.pair_strip(&row);
+        self.add_pair_menu_gesture(&row, row.upcast_ref(), true);
         let outer = gtk::Overlay::new();
         outer.set_child(Some(&row));
         outer.add_overlay(&strip);
@@ -1530,33 +1557,87 @@ impl Layout {
             strip.append(&b);
             b
         };
-        let weak_layout = Rc::downgrade(self);
-        let weak_row = row.downgrade();
-        // Runs `f(layout, pair index)` after the click handler has returned (the pair may be
-        // destroyed by it), for the pair this strip belongs to.
-        let wire = |b: &gtk::Button, f: fn(&Rc<Layout>, usize)| {
-            let (weak_layout, weak_row) = (weak_layout.clone(), weak_row.clone());
-            b.connect_clicked(move |_| {
-                let (weak_layout, weak_row) = (weak_layout.clone(), weak_row.clone());
-                glib::idle_add_local_once(move || {
-                    let (Some(layout), Some(row)) = (weak_layout.upgrade(), weak_row.upgrade()) else { return };
-                    let index = layout.rows.borrow().iter().position(|p| p.row == row);
-                    if let Some(index) = index {
-                        f(&layout, index);
-                    }
-                });
-            });
-        };
+        let wire = |b: &gtk::Button, f: fn(&Rc<Layout>, usize)| self.connect_pair_action(row, b, f);
         wire(&button(["edit-copy-symbolic", "go-next-symbolic"], "Copy to the right pane (F5)"), |l, i| l.pair_transfer(i, 0, "copy"));
         wire(&button(["go-previous-symbolic", "edit-copy-symbolic"], "Copy to the left pane (F5)"), |l, i| l.pair_transfer(i, 1, "copy"));
         wire(&button(["go-jump-symbolic", "go-next-symbolic"], "Move to the right pane (F6)"), |l, i| l.pair_transfer(i, 0, "move"));
         wire(&button(["go-previous-symbolic", "go-jump-symbolic"], "Move to the left pane (F6)"), |l, i| l.pair_transfer(i, 1, "move"));
         strip.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        wire(&button(["list-add-symbolic", "go-up-symbolic"], "New pair above (copies these folders)"), |l, i| l.pair_add(i, true));
-        wire(&button(["list-add-symbolic", "go-down-symbolic"], "New pair below (copies these folders)"), |l, i| l.pair_add(i, false));
-        let close = button(["window-close-symbolic", "view-dual-symbolic"], "Close this pair of panes");
+        wire(&button(["list-add-symbolic", "go-up-symbolic"], PAIR_ABOVE), |l, i| l.pair_add(i, true));
+        wire(&button(["list-add-symbolic", "go-down-symbolic"], PAIR_BELOW), |l, i| l.pair_add(i, false));
+        let close = button(["window-close-symbolic", "view-dual-symbolic"], PAIR_CLOSE);
         wire(&close, |l, i| l.pair_close(i));
+        // Right click on the strip: the same pair actions as a menu.
+        self.add_pair_menu_gesture(row, strip.upcast_ref(), false);
         (strip, close)
+    }
+
+    /// Makes `button` run `f(layout, index of the pair of `row`)` when clicked, after the click
+    /// handler has returned (the pair may be destroyed by it).
+    fn connect_pair_action(self: &Rc<Self>, row: &gtk::Paned, button: &gtk::Button, f: fn(&Rc<Layout>, usize)) {
+        let (weak_layout, weak_row) = (Rc::downgrade(self), row.downgrade());
+        button.connect_clicked(move |_| {
+            let (weak_layout, weak_row) = (weak_layout.clone(), weak_row.clone());
+            glib::idle_add_local_once(move || {
+                let (Some(layout), Some(row)) = (weak_layout.upgrade(), weak_row.upgrade()) else { return };
+                let index = layout.rows.borrow().iter().position(|p| p.row == row);
+                if let Some(index) = index {
+                    f(&layout, index);
+                }
+            });
+        });
+    }
+
+    /// Right click on `widget` (the sash of `row`, or the button strip on it) opens the pair menu.
+    fn add_pair_menu_gesture(self: &Rc<Self>, row: &gtk::Paned, widget: &gtk::Widget, check_sash: bool) {
+        let click = gtk::GestureClick::new();
+        click.set_button(gdk::BUTTON_SECONDARY);
+        click.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let (weak_layout, weak_row) = (Rc::downgrade(self), row.downgrade());
+        click.connect_pressed(move |gesture, _, x, y| {
+            let (Some(layout), Some(row), Some(anchor)) = (weak_layout.upgrade(), weak_row.upgrade(), gesture.widget()) else { return };
+            if check_sash && !is_on_sash(&row, x, y) {
+                return;
+            }
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            layout.pair_menu(&row, &anchor, x, y);
+        });
+        widget.add_controller(click);
+    }
+
+    /// The menu for the pair of `row`, opened at (x, y) of `anchor`.
+    pub fn pair_menu(self: &Rc<Self>, row: &gtk::Paned, anchor: &gtk::Widget, x: f64, y: f64) {
+        // Parented to the layout, which outlives every pair (a pair may be closed by the menu).
+        let popover = gtk::Popover::new();
+        popover.set_parent(&self.root);
+        popover.set_has_arrow(false);
+        let at = anchor.compute_point(&self.root, &gtk::graphene::Point::new(x as f32, y as f32));
+        let at = at.map_or((x as i32, y as i32), |p| (p.x() as i32, p.y() as i32));
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(at.0, at.1, 1, 1)));
+        let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let entries: [(&str, bool, fn(&Rc<Layout>, usize)); 3] = [
+            (PAIR_ABOVE, true, |l, i| l.pair_add(i, true)),
+            (PAIR_BELOW, true, |l, i| l.pair_add(i, false)),
+            (PAIR_CLOSE, self.rows.borrow().len() > 1, |l, i| l.pair_close(i)),
+        ];
+        for (title, enabled, action) in entries {
+            let item = gtk::Button::with_label(title);
+            item.add_css_class("flat");
+            item.set_sensitive(enabled);
+            if let Some(label) = item.child().and_downcast::<gtk::Label>() {
+                label.set_xalign(0.0);
+            }
+            self.connect_pair_action(row, &item, action);
+            let popover = popover.clone();
+            item.connect_clicked(move |_| popover.popdown());
+            menu.append(&item);
+        }
+        popover.set_child(Some(&menu));
+        popover.connect_closed(|popover| {
+            let popover = popover.clone();
+            glib::idle_add_local_once(move || popover.unparent());
+        });
+        popover.popup();
     }
 
     /// Strip button: copy or move from the pane on `side` (0 = left) to the other one.
