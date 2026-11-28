@@ -61,18 +61,38 @@ BUNDLED="$OUT/BUNDLED_COMPONENTS.md"
 } > "$BUNDLED"
 LICENSE_LINES="$OUT/package-licenses.txt"; : > "$LICENSE_LINES"
 : > "$OUT/missing-licenses.txt"
+OWNERS="$OUT/owners.txt"; UNOWNED="$OUT/unowned-files.txt"; : > "$OWNERS"; : > "$UNOWNED"
+# Every bundled file must belong to an installed package, except files that are generated at
+# packaging time (their sources are the packages listed in the table).
 find "$PKG/bin" "$PKG/share" "$PKG/lib" -type f ! -name mpfm.exe 2>/dev/null | sed "s|^$PKG/||" | while read -r rel; do
-    pacman -Qoq "$PREFIX/$rel" 2>/dev/null || true
-done | sort | uniq -c | sort -rn | while read -r count pkg; do
+    case "$rel" in
+        share/glib-2.0/schemas/gschemas.compiled|lib/gdk-pixbuf-2.0/*/loaders.cache|share/icons/*/icon-theme.cache) continue ;;
+    esac
+    if owner=$(pacman -Qoq "$PREFIX/$rel" 2>/dev/null) && [ -n "$owner" ]; then
+        echo "$owner" >> "$OWNERS"
+    else
+        echo "$rel" >> "$UNOWNED"
+    fi
+done
+if [ -s "$UNOWNED" ]; then
+    echo "ERROR: bundled files that belong to no installed package (license unknown):" >&2
+    cat "$UNOWNED" >&2
+    exit 1
+fi
+sort "$OWNERS" | uniq -c | sort -rn | while read -r count pkg; do
     ver=$(pacman -Q "$pkg" | awk '{print $2}')
     lic=$(pacman -Qi "$pkg" | sed -n 's/^Licenses *: *//p')
     echo "| $pkg | $ver | $lic | $count |" >> "$BUNDLED"
     echo "$pkg|$lic" >> "$LICENSE_LINES"
-    if [ -d "$PREFIX/share/licenses/$pkg" ]; then
-        mkdir -p "$PKG/licenses/$pkg" && cp -r "$PREFIX/share/licenses/$pkg/." "$PKG/licenses/$pkg/"
-    else
-        echo "$pkg" >> "$OUT/missing-licenses.txt"
-    fi
+    # MSYS2 stores license files under share/licenses/<base name>/ (not the full package name):
+    # ask pacman which license files this package installed instead of guessing the folder.
+    found=0
+    while read -r f; do
+        [ -f "$f" ] || continue
+        rel=${f#*share/licenses/}
+        mkdir -p "$PKG/licenses/$(dirname "$rel")" && cp "$f" "$PKG/licenses/$rel" && found=1
+    done < <(pacman -Ql "$pkg" | awk '{print $2}' | grep '/share/licenses/' || true)
+    [ "$found" = 1 ] || echo "$pkg" >> "$OUT/missing-licenses.txt"
 done
 cat >> "$BUNDLED" <<'NOTE'
 
@@ -117,6 +137,7 @@ cat > "$PKG/INSTALL.txt" <<EOF
 multipane-file-manager $VERSION (Windows, x86_64)
 
 Unzip anywhere and start "Multipane File Manager.cmd" (or bin\\mpfm.exe). Nothing is installed.
+SOURCE_OFFER.txt: how to obtain the source code of the bundled libraries.
 Settings are stored in %APPDATA%\\multipane-file-manager.
 SFTP/SMB/FTP browsing (Ctrl+K) relies on GVfs and is not available on Windows; open network shares as
 UNC paths (\\\\server\\share) in the address bar. Symbolic links are skipped when copying.
