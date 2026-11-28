@@ -7,6 +7,7 @@
 mod ops_ui;
 mod pane;
 mod places_ui;
+mod screenshot;
 mod selftest;
 mod tools_ui;
 
@@ -254,14 +255,22 @@ fn transfer(ctx: &ActionCtx, kind: OpKind, src: &Tab, dst: &Tab) {
     }
 }
 
-fn make_window(app: &gtk::Application, layout: &Layout) -> gtk::ApplicationWindow {
-    gtk::ApplicationWindow::builder()
+fn make_window(app: &gtk::Application, layout: &Rc<Layout>) -> gtk::ApplicationWindow {
+    let window = gtk::ApplicationWindow::builder()
         .application(app)
         .title("multipane-file-manager")
         .default_width(1100)
         .default_height(800)
         .child(&layout.root)
-        .build()
+        .build();
+    // Highlight the path bar of the pane that has the focus.
+    let weak = Rc::downgrade(layout);
+    window.connect_focus_widget_notify(move |window| {
+        if let Some(layout) = weak.upgrade() {
+            layout.update_active(window);
+        }
+    });
+    window
 }
 
 fn build_ui(app: &gtk::Application, state: &Rc<AppState>) {
@@ -313,12 +322,17 @@ fn build_ui(app: &gtk::Application, state: &Rc<AppState>) {
     });
     window.add_controller(keys);
     window.present();
-    layout.panes()[0].current().view.grab_focus();
+    // After the window is mapped; also shows the active-pane highlight.
+    let first = layout.panes()[0].current();
+    glib::idle_add_local_once(move || {
+        first.view.grab_focus();
+    });
 }
 
 fn main() -> glib::ExitCode {
     let selftest = std::env::var_os("MPFM_SELFTEST").is_some();
-    if selftest {
+    let screenshot_dir = std::env::var_os("MPFM_SCREENSHOT").map(PathBuf::from);
+    if selftest || screenshot_dir.is_some() {
         // Isolated config and cache: the self-test must not touch the user's files.
         let sandbox = std::env::temp_dir().join(format!("mpfm-selftest-home-{}", std::process::id()));
         std::env::set_var("XDG_CONFIG_HOME", sandbox.join("config"));
@@ -339,6 +353,8 @@ fn main() -> glib::ExitCode {
         app.connect_activate(move |app| {
             if selftest {
                 selftest::start(app, &state)
+            } else if let Some(dir) = &screenshot_dir {
+                screenshot::start(app, &state, dir)
             } else {
                 build_ui(app, &state)
             }

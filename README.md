@@ -115,6 +115,10 @@ Bookmarks and recent folders are stored in `bookmarks.toml`, the layout in
 - Pack, extract, copy and move always target the other pane of the active
   pair. Folders that no longer exist are replaced by your home folder when
   restoring.
+- Screenshots: `MPFM_SCREENSHOT=/some/folder cargo run -p app-gtk` renders the
+  main window (two and three rows of pairs) and the find, multi-rename,
+  bookmarks and viewer dialogs to PNG files using a demo folder, without
+  needing the window to be visible. Window decorations are not included.
 - Self-test: `MPFM_SELFTEST=1 cargo run -p app-gtk` drives the real panes
   through a scripted scenario in a temporary folder and exits 0 if all
   checks pass.

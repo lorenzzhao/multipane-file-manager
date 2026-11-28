@@ -277,7 +277,13 @@ pub fn multi_rename(ctx: &ActionCtx) {
     let help = gtk::Label::new(Some("[N] name  [E] extension  [C] counter  [C:3] zero-padded counter"));
     help.set_xalign(0.0);
     help.add_css_class("dim-label");
-    let preview_view = gtk::TextView::builder().editable(false).cursor_visible(false).monospace(true).build();
+    let preview_view = gtk::TextView::builder()
+        .editable(false)
+        .cursor_visible(false)
+        .monospace(true)
+        .left_margin(6)
+        .top_margin(4)
+        .build();
     let scrolled = gtk::ScrolledWindow::builder().child(&preview_view).vexpand(true).build();
     let error = gtk::Label::new(None);
     error.set_xalign(0.0);

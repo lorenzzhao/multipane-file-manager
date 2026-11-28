@@ -212,10 +212,7 @@ impl Tab {
         let label = gtk::Label::new(None);
         label.set_xalign(0.0);
         label.set_ellipsize(gtk::pango::EllipsizeMode::Start);
-        label.set_margin_start(6);
-        label.set_margin_end(6);
-        label.set_margin_top(4);
-        label.set_margin_bottom(4);
+        label.add_css_class("pane-path");
 
         let filter_entry = gtk::SearchEntry::new();
         filter_entry.set_placeholder_text(Some("Filter (Esc to close)"));
@@ -235,6 +232,7 @@ impl Tab {
         root.append(&scrolled);
 
         let title = gtk::Label::new(Some(&tab_title(&start)));
+        title.set_width_chars(8);
         title.set_max_width_chars(20);
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
 
@@ -279,6 +277,15 @@ impl Tab {
         });
 
         tab
+    }
+
+    /// Marks the path bar of the pane that has the keyboard focus.
+    pub fn set_active(&self, active: bool) {
+        if active {
+            self.label.add_css_class("pane-active");
+        } else {
+            self.label.remove_css_class("pane-active");
+        }
     }
 
     pub fn window(&self) -> Option<gtk::ApplicationWindow> {
@@ -399,7 +406,7 @@ impl Pane {
         root.set_scrollable(true);
         root.set_show_tabs(false);
         let pane = Rc::new(Pane { root, tabs: RefCell::new(Vec::new()), state });
-        pane.add_tab(start);
+        pane.add_tab_with_focus(start, false);
         pane
     }
 
@@ -409,7 +416,7 @@ impl Pane {
         let first = tabs.next().unwrap_or_else(|| PathBuf::from("/"));
         let pane = Pane::new(first, state);
         for tab in tabs {
-            pane.add_tab(tab);
+            pane.add_tab_with_focus(tab, false);
         }
         pane.root.set_current_page(Some(session.current as u32));
         pane
@@ -422,16 +429,25 @@ impl Pane {
         }
     }
 
+    /// Opens a tab and moves the keyboard focus into it.
     pub fn add_tab(&self, path: PathBuf) {
+        self.add_tab_with_focus(path, true);
+    }
+
+    /// Building a layout must not move the focus: every pane would queue a
+    /// request and the last one built would win.
+    fn add_tab_with_focus(&self, path: PathBuf, focus: bool) {
         let tab = Tab::new(path, self.state.clone());
         let index = self.root.append_page(&tab.root, Some(&tab.title));
         self.tabs.borrow_mut().push(tab.clone());
         self.root.set_show_tabs(self.tabs.borrow().len() > 1);
         self.root.set_current_page(Some(index));
-        // The page is only mapped after this call returns.
-        glib::idle_add_local_once(move || {
-            tab.view.grab_focus();
-        });
+        if focus {
+            // The page is only mapped after this call returns.
+            glib::idle_add_local_once(move || {
+                tab.view.grab_focus();
+            });
+        }
     }
 
     fn current_index(&self) -> usize {
@@ -466,6 +482,10 @@ impl Pane {
     pub fn refilter(&self) {
         self.tabs.borrow().iter().for_each(|t| t.refilter());
     }
+
+    pub fn set_active(&self, active: bool) {
+        self.tabs.borrow().iter().for_each(|t| t.set_active(active));
+    }
 }
 
 
@@ -493,8 +513,27 @@ pub struct Layout {
     state: Rc<AppState>,
 }
 
+/// Styles shared by all panes; installed once per process.
+fn install_css() {
+    thread_local! {
+        static DONE: Cell<bool> = const { Cell::new(false) };
+    }
+    if DONE.with(|done| done.replace(true)) {
+        return;
+    }
+    let Some(display) = gdk::Display::default() else { return };
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(
+        ".pane-path { padding: 4px 6px; }
+         .pane-path.pane-active { background-color: alpha(currentColor, 0.16); font-weight: bold; }",
+    );
+    #[allow(deprecated)]
+    gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
+}
+
 impl Layout {
     pub fn new(state: &Rc<AppState>, session: &Session) -> Rc<Self> {
+        install_css();
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.set_hexpand(true);
         root.set_vexpand(true);
@@ -543,6 +582,19 @@ impl Layout {
         let top = chain(&rows, &mut dividers);
         self.root.append(&top);
         *self.dividers.borrow_mut() = dividers;
+    }
+
+    /// Highlights the pane that contains the window's focus widget. If the
+    /// focus is elsewhere, the previous highlight stays.
+    pub fn update_active(&self, window: &gtk::ApplicationWindow) {
+        let Some(focus) = gtk::prelude::GtkWindowExt::focus(window) else { return };
+        let panes = self.panes();
+        let Some(active) = panes.iter().position(|p| focus.is_ancestor(&p.root) || focus == p.root) else {
+            return;
+        };
+        for (i, pane) in panes.iter().enumerate() {
+            pane.set_active(i == active);
+        }
     }
 
     /// All panes in Tab order.
@@ -604,6 +656,11 @@ impl Layout {
         self.rebuild();
         self.schedule_equalize(Split::None);
         true
+    }
+
+    /// Applies the equal heights and 50:50 splits right now (needs a known size).
+    pub fn equalize_now(&self) {
+        self.equalize(Split::All);
     }
 
     /// Gives every row the same height (and new rows a 50:50 split) once the
