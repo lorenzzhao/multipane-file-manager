@@ -194,19 +194,21 @@ enum Action {
     Copy,
     Move,
     MakeDir,
+    Trash,
     Delete,
     Rename,
 }
 
 /// Action -> name used in the `[keybindings]` config table.
-const ACTIONS: [(Action, &str); 8] = [
+const ACTIONS: [(Action, &str); 9] = [
     (Action::ToggleHidden, "toggle_hidden"),
     (Action::ParentDir, "parent_dir"),
     (Action::SwitchPane, "switch_pane"),
     (Action::Copy, "copy"),
     (Action::Move, "move"),
     (Action::MakeDir, "make_dir"),
-    (Action::Delete, "delete"),
+    (Action::Trash, "delete"),
+    (Action::Delete, "delete_permanent"),
     (Action::Rename, "rename"),
 ];
 
@@ -266,6 +268,14 @@ fn perform(action: Action, window: &gtk::ApplicationWindow, panes: &[Rc<Pane>], 
                     ops_ui::show_error(&win, &e.to_string());
                 }
             });
+        }
+        Action::Trash => {
+            let sources = src.selected_paths();
+            if sources.is_empty() {
+                return;
+            }
+            let cwd = src.cwd.borrow().clone();
+            ops_ui::run(window, OpKind::Trash, sources, cwd, Conflict::Skip);
         }
         Action::Delete => {
             let sources = src.selected_paths();

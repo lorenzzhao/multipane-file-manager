@@ -28,6 +28,7 @@ impl Default for Config {
             ("move", "F6"),
             ("make_dir", "F7"),
             ("delete", "F8"),
+            ("delete_permanent", "<Shift>F8"),
             ("rename", "F2"),
         ]
         .into_iter()

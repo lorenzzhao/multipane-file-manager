@@ -364,6 +364,25 @@ pub fn delete(
     Ok(ctx.summary)
 }
 
+/// Moves `paths` to the system trash (freedesktop trash on Linux, Recycle Bin
+/// on Windows). Cancel is checked between items.
+pub fn trash_items(
+    paths: &[PathBuf],
+    cancel: &AtomicBool,
+    on_progress: &mut dyn FnMut(&Progress),
+) -> Result<Summary, OpError> {
+    let mut ctx = Ctx::new(Conflict::Skip, cancel, on_progress, &[]);
+    ctx.progress.items_total = paths.len() as u64;
+    for path in paths {
+        ctx.check()?;
+        ctx.progress.current = path.clone();
+        trash::delete(path)
+            .map_err(|e| OpError::Invalid(format!("cannot move {} to the trash: {e}", path.display())))?;
+        ctx.item_done();
+    }
+    Ok(ctx.summary)
+}
+
 fn delete_tree(ctx: &mut Ctx, path: &Path) -> Result<(), OpError> {
     ctx.check()?;
     ctx.progress.current = path.to_path_buf();
@@ -597,6 +616,31 @@ mod tests {
         assert!(!exists(&root.join("victim")));
         assert_eq!(read(root.join("outside/precious")), "keep");
         assert_eq!(last.items_done, last.items_total);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn trash_respects_cancel_before_touching_anything() {
+        let root = scratch("trash-cancel");
+        fs::write(root.join("a"), "x").unwrap();
+        let cancel = AtomicBool::new(true);
+        let r = trash_items(&[root.join("a")], &cancel, &mut |_| {});
+        assert!(matches!(r, Err(OpError::Cancelled)));
+        assert!(exists(&root.join("a")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Touches the real user trash, so it only runs on request:
+    /// `cargo test -p core-ops -- --ignored`
+    #[test]
+    #[ignore]
+    fn trash_moves_a_real_file_out_of_place() {
+        let root = scratch("trash-real");
+        let victim = root.join(format!("mpfm-trash-test-{}.txt", std::process::id()));
+        fs::write(&victim, "x").unwrap();
+        let s = trash_items(&[victim.clone()], &no_cancel(), &mut |_| {}).unwrap();
+        assert_eq!(s.processed, 1);
+        assert!(!exists(&victim));
         let _ = fs::remove_dir_all(&root);
     }
 

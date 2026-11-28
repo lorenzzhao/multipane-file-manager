@@ -16,6 +16,7 @@ pub enum OpKind {
     Copy,
     Move,
     Delete,
+    Trash,
 }
 
 impl OpKind {
@@ -24,6 +25,7 @@ impl OpKind {
             OpKind::Copy => "Copying",
             OpKind::Move => "Moving",
             OpKind::Delete => "Deleting",
+            OpKind::Trash => "Moving to trash",
         }
     }
 }
@@ -34,7 +36,7 @@ enum Msg {
 }
 
 /// Starts `kind` on a worker thread and shows a progress window with Cancel.
-/// For `Delete`, `dest` is ignored.
+/// For `Delete` and `Trash`, `dest` is ignored.
 pub fn run(window: &gtk::ApplicationWindow, kind: OpKind, sources: Vec<PathBuf>, dest: PathBuf, conflict: Conflict) {
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<Msg>();
@@ -54,6 +56,7 @@ pub fn run(window: &gtk::ApplicationWindow, kind: OpKind, sources: Vec<PathBuf>,
                 OpKind::Copy => core_ops::copy(&sources, &dest, conflict, &cancel, &mut report),
                 OpKind::Move => core_ops::move_items(&sources, &dest, conflict, &cancel, &mut report),
                 OpKind::Delete => core_ops::delete(&sources, &cancel, &mut report),
+                OpKind::Trash => core_ops::trash_items(&sources, &cancel, &mut report),
             };
             let _ = tx.send(Msg::Done(result));
         });
@@ -104,7 +107,7 @@ pub fn run(window: &gtk::ApplicationWindow, kind: OpKind, sources: Vec<PathBuf>,
     glib::timeout_add_local(Duration::from_millis(50), move || loop {
         match rx.try_recv() {
             Ok(Msg::Progress(p)) => {
-                let fraction = if p.bytes_total > 0 && kind != OpKind::Delete {
+                let fraction = if p.bytes_total > 0 && matches!(kind, OpKind::Copy | OpKind::Move) {
                     p.bytes_done as f64 / p.bytes_total as f64
                 } else if p.items_total > 0 {
                     p.items_done as f64 / p.items_total as f64
