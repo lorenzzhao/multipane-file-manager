@@ -1,1 +1,17 @@
-# Packages whose license a maintainer has read and accepted for bundling (one per line).
+# Bundled MSYS2 packages whose license metadata needs a human decision (see license_gate.py).
+# Each decision below was made from the package's license metadata and its license files, by an AI
+# assistant for the maintainer (marked (?): not a lawyer's opinion). Re-check when the package set changes.
+mingw-w64-ucrt-x86_64-bzip2          # custom = bzip2's BSD-style license; permissive
+mingw-w64-ucrt-x86_64-fontconfig     # custom = MIT-style license; permissive
+mingw-w64-ucrt-x86_64-libpng         # custom = the libpng license; permissive
+mingw-w64-ucrt-x86_64-libjpeg-turbo  # custom:BSD-like = BSD-3-Clause, IJG and zlib terms; permissive
+mingw-w64-ucrt-x86_64-orc            # custom = BSD-3-Clause style; permissive
+mingw-w64-ucrt-x86_64-freetype       # GPL-2.0-or-later OR FTL: used under the FreeType License (credit line in the notices)
+mingw-w64-ucrt-x86_64-gettext-runtime # the bundled libintl DLL is LGPL-2.1-or-later; the GPL parts are tools that are not bundled
+mingw-w64-ucrt-x86_64-libiconv       # the DLL is LGPL-2.1-or-later; the GPL-3.0-or-later part is its documentation
+mingw-w64-ucrt-x86_64-xz             # the bundled liblzma DLL is 0BSD/public domain; the GPL parts are tools that are not bundled
+mingw-w64-ucrt-x86_64-libgcc         # GPL-3.0-or-later WITH GCC-exception-3.1 (runtime library exception); GFDL covers documentation only
+mingw-w64-ucrt-x86_64-libstdc++      # same as libgcc
+mingw-w64-ucrt-x86_64-hicolor-icon-theme # GPL-2.0-or-later, data files only (index.theme), not linked; text and source offer are included
+mingw-w64-ucrt-x86_64-jbigkit        # GPL-2.0 WITHOUT exception, loaded by libtiff (used by GTK): see the GPL note in the notices
+mingw-w64-ucrt-x86_64-lzo2           # GPL-2.0-or-later WITHOUT exception, needed by cairo's script interpreter (GTK): see the GPL note

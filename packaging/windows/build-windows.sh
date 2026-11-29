@@ -102,6 +102,15 @@ schemas of the packages above (GLib, GTK), and `lib/gdk-pixbuf-2.0/*/loaders.cac
 Portions of this software are copyright The FreeType Project (www.freetype.org). All rights reserved.
 (FreeType is bundled when it appears in the table above.)
 
+### GPL-licensed libraries in this package
+
+`libjbig` (jbigkit, GPL-2.0) and `liblzo2` (GPL-2.0-or-later) have no linking exception. GTK needs them
+indirectly (TIFF image support through libtiff, and cairo's script interpreter); multipane-file-manager does not
+use their functions. Whoever distributes this package therefore has to satisfy the GPL for them: their full license
+texts are in `licenses/`, their source is offered in `SOURCE_OFFER.txt`, and the DLLs are separate files that can be
+replaced. multipane-file-manager's own MIT license is compatible with the GPL; the program's source is public.
+FreeType is used under the FreeType License (FTL), not under its GPL alternative.
+
 Where a package offers alternative licenses (for example the icon themes), the texts of all alternatives are in its
 `licenses/<package>/` folder and the recipient may use any of them.
 NOTE
