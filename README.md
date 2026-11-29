@@ -21,7 +21,8 @@ Panes come in left/right pairs; pairs are stacked vertically (up to 8).
   with background progress, cancel, skip / keep both / overwrite, and optional
   verify-after-copy (SHA-256)
 - Quick filter (Ctrl+F) and type-ahead (just type a name); a ".." row at the top of every folder goes one level up
-- Favorites (star menu and Ctrl+B manager, reorderable), recent folders, mounted devices
+- Two kinds of bookmarks: folder favorites (star menu in the tab row) and pane pair bookmarks (star on the sash: one folder per pane, opened in the current tabs, in new tabs, as a new pair above/below or in a new program instance; Ctrl/Shift+click on an entry); File > Bookmarks manager (Ctrl+B) adds, modifies, deletes and reorders them
+- Named sessions: File > Session (submenu) and File > Session manager save, load, rename and delete layouts; "Copy parent path" in the file menu and the right-click menu; eye icon at the right of the menu bar toggles hidden files; recent folders, mounted devices
 - File and folder icons; right-click menu on files; Ctrl+C / Ctrl+X / Ctrl+V with the desktop clipboard (works with other file managers)
 - SFTP / SMB / FTP via GVfs (see Requirements)
 - Zip, 7z and tar archives: Enter browses them (read-only copy), extract; create a zip or add files to an existing zip
@@ -88,7 +89,7 @@ mount dialog; never put one in the address.
 | Ctrl+Shift+A | add the selection to the .zip selected in the other pane |
 | Ctrl+T / Ctrl+W | new tab / close tab |
 | Ctrl+PageDown / Ctrl+PageUp | next / previous tab |
-| Ctrl+D / Ctrl+B | bookmark current folder / bookmarks and recent |
+| Ctrl+D / Ctrl+B | bookmark current folder / bookmarks manager |
 | Ctrl+Shift+M | places and devices |
 | Ctrl+K | connect to server (sftp://, smb://, ftp://) |
 | F9 | user-defined actions |
@@ -96,7 +97,7 @@ mount dialog; never put one in the address.
 ## Settings
 
 Three files in `~/.config/multipane-file-manager/`: `settings.toml` (settings, keybindings, custom actions),
-`bookmarks.toml` (bookmarks and recent folders) and `session.toml` (the open pairs and tabs).
+`bookmarks.toml` (folder and pane pair bookmarks, recent folders), `session.toml` (the open pairs and tabs of the last run) and `sessions.toml` (sessions saved by name).
 
 The yes/no settings can be changed in the **Settings** window (File menu, Ctrl+,), which saves them into
 `settings.toml` and keeps everything else in that file (comments, keybindings, actions) as it is. The file

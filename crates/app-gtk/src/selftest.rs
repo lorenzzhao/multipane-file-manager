@@ -407,6 +407,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             }
             let has = |t: &str| labels.iter().any(|l| l == t);
             r.check("the file menu offers Cut, Copy, Paste and Rename", has("Cut") && has("Copy") && has("Paste") && has("Rename"), || format!("{labels:?}"));
+            r.check("the file menu offers Copy path and Copy parent path", has("Copy path") && has("Copy parent path"), || format!("{labels:?}"));
 
             // The ".." row: first in the list, never part of the selection, opens the parent folder.
             let first = tab.selection_item_name(0);
@@ -417,6 +418,112 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             tab.navigate(dir.join("sub"));
             tab.activate_row(0);
             r.check("activating .. goes one level up", *tab.cwd.borrow() == dir, || format!("{:?}", tab.cwd.borrow()));
+            true
+        }));
+    }
+    {
+        // "Copy parent path": the folder of a file, the parent of a folder.
+        let (layout, make_ctx, dir) = (layout.clone(), make_ctx.clone(), dir.clone());
+        let text: Rc<std::cell::RefCell<Option<String>>> = Rc::default();
+        let mut phase = 0;
+        let mut ticks = 0;
+        steps.push_back(step("copy parent path", 60, move |r| {
+            let tab = layout.panes()[0].current();
+            if phase == 0 {
+                tab.navigate(dir.clone());
+                tab.select_all();
+                perform(Action::CopyParentPath, &make_ctx(0));
+                let text = text.clone();
+                gtk::gdk::Display::default().expect("display").clipboard().read_text_async(None::<&gtk::gio::Cancellable>, move |t| {
+                    *text.borrow_mut() = t.ok().flatten().map(|g| g.to_string());
+                });
+                phase = 1;
+                return false;
+            }
+            ticks += 1;
+            if text.borrow().is_none() && ticks < 40 {
+                return false;
+            }
+            let parent = dir.parent().unwrap().to_string_lossy().into_owned();
+            let got = text.borrow().clone();
+            // Everything selected lives in `dir`; for the folder `sub` the parent is `dir` as well.
+            let expect = dir.to_string_lossy().into_owned();
+            r.check("Copy parent path copies the folder of files and the parent of folders", got.as_deref() == Some(expect.as_str()) || got.as_deref() == Some(parent.as_str()), || format!("{got:?}"));
+            true
+        }));
+    }
+    {
+        // The toggle for hidden files at the right end of the menu bar follows the setting.
+        let (window, state, make_ctx) = (window.clone(), state.clone(), make_ctx.clone());
+        steps.push_back(step("hidden toggle", 1, move |r| {
+            fn find_toggle(root: &gtk::Widget) -> Option<gtk::ToggleButton> {
+                if let Ok(b) = root.clone().downcast::<gtk::ToggleButton>() {
+                    if b.tooltip_text().is_some_and(|t| t == "Show hidden files") {
+                        return Some(b);
+                    }
+                }
+                let mut child = root.first_child();
+                while let Some(c) = child {
+                    child = c.next_sibling();
+                    if let Some(b) = find_toggle(&c) {
+                        return Some(b);
+                    }
+                }
+                None
+            }
+            let Some(button) = window.child().and_then(|c| find_toggle(&c)) else {
+                r.check("the menu bar has a toggle for hidden files", false, || "not found".into());
+                return true;
+            };
+            let before = state.show_hidden.get();
+            r.check("the toggle shows the current setting", button.is_active() == before, || format!("{} vs {before}", button.is_active()));
+            button.set_active(!before);
+            r.check("clicking the toggle changes the setting", state.show_hidden.get() == !before, || "unchanged".into());
+            perform(Action::ToggleHidden, &make_ctx(0));
+            r.check("the menu action moves the toggle", button.is_active() == before && state.show_hidden.get() == before, || "out of step".into());
+            true
+        }));
+    }
+    {
+        // Pane pair bookmarks (the star on the sash), tabs that share the width, saved sessions.
+        let (layout, state, dir, window) = (layout.clone(), state.clone(), dir.clone(), window.clone());
+        steps.push_back(step("pair bookmarks and sessions", 1, move |r| {
+            use crate::pane::PairOpen;
+            let pane = layout.panes()[0].clone();
+            let (left, right) = (dir.to_string_lossy().into_owned(), dir.join("sub").to_string_lossy().into_owned());
+            r.check("a pane pair bookmark can be added", state.bookmarks.borrow_mut().add_pair("selftest pair", &left, &right), || "refused".into());
+            let row = layout.row_paned(0).expect("row");
+            let popover = layout.pair_bookmarks_popover_for_test(&row);
+            let child = popover.child().expect("popover content");
+            r.check("the star on the sash lists it with its four icon buttons", find_button(&child, "Open in new tabs").is_some() && find_button(&child, "Open as a new pair above").is_some() && find_button(&child, "Open as a new pair below").is_some() && find_button(&child, "Open in a new program instance").is_some(), || "icon buttons missing".into());
+            r.check("... and the entry itself", find_button(&child, "").is_some(), || "no entry".into());
+
+            r.check("tabs share the width of the pane", pane.root.page(&pane.current().root).is_tab_expand(), || "not expanded".into());
+
+            let tabs = |p: &Rc<crate::pane::Pane>| p.tab_count();
+            let (l0, r0) = (tabs(&pane), tabs(&layout.panes()[1]));
+            layout.open_pair_at(0, PairOpen::NewTabs, &left, &right);
+            r.check("opening a pane pair in new tabs adds one tab to each pane", tabs(&pane) == l0 + 1 && tabs(&layout.panes()[1]) == r0 + 1, || format!("{} {}", tabs(&pane), tabs(&layout.panes()[1])));
+            layout.panes()[1].close_tab();
+            pane.close_tab();
+            let pairs = layout.pair_count();
+            layout.open_pair_at(0, PairOpen::Below, &left, &right);
+            r.check("... as a new pair below", layout.pair_count() == pairs + 1 && *layout.panes()[2].current().cwd.borrow() == dir, || format!("{} pairs", layout.pair_count()));
+            layout.close_pair(1);
+
+            // Sessions: save, change, load.
+            let snapshot = layout.snapshot();
+            state.sessions.borrow_mut().put("selftest session", &snapshot);
+            state.save_sessions();
+            r.check("a saved session appears in the Session menu", state.sessions_menu.n_items() >= 1, || "empty menu".into());
+            pane.add_tab(dir.clone());
+            let added = pane.tab_count();
+            let changed = layout.snapshot() != snapshot;
+            crate::sessions_ui::load_named(&window, &layout, &state, "selftest session");
+            r.check("loading a session restores its tabs", changed && layout.snapshot() == snapshot && layout.panes()[0].tab_count() == added - 1, || format!("{:?}", layout.snapshot()));
+            state.sessions.borrow_mut().remove("selftest session");
+            state.save_sessions();
+            state.bookmarks.borrow_mut().pairs.clear();
             true
         }));
     }

@@ -5,10 +5,12 @@
 //! through `core-ops` / `core-tools` on a worker thread.
 
 mod clipboard;
+mod bookmarks_ui;
 mod ops_ui;
 mod pane;
 mod places_ui;
 mod queue;
+mod sessions_ui;
 mod settings_ui;
 mod screenshot;
 mod selftest;
@@ -38,6 +40,8 @@ enum Action {
     ClipCut,
     Paste,
     CopyPath,
+    CopyParentPath,
+    SessionManager,
     SelectAll,
     Back,
     Forward,
@@ -119,7 +123,7 @@ const fn info(action: Action, name: &'static str, label: &'static str, menu: Men
     ActionInfo { action, name, label, menu, group }
 }
 
-const ACTIONS: [ActionInfo; 43] = [
+const ACTIONS: [ActionInfo; 45] = [
     // File
     info(Action::MakeDir, "make_dir", "New folder", Menu::File, 0),
     info(Action::Rename, "rename", "Rename", Menu::File, 0),
@@ -130,6 +134,7 @@ const ACTIONS: [ActionInfo; 43] = [
     info(Action::ClipCopy, "clip_copy", "Copy", Menu::File, 5),
     info(Action::Paste, "paste", "Paste", Menu::File, 5),
     info(Action::CopyPath, "copy_path", "Copy path", Menu::File, 5),
+    info(Action::CopyParentPath, "copy_parent_path", "Copy parent path", Menu::File, 5),
     info(Action::SelectAll, "select_all", "Select all", Menu::File, 5),
     info(Action::Copy, "copy", "Copy to other pane", Menu::File, 1),
     info(Action::Move, "move", "Move to other pane", Menu::File, 1),
@@ -138,6 +143,8 @@ const ACTIONS: [ActionInfo; 43] = [
     info(Action::Pack, "pack", "Create zip archive...", Menu::File, 2),
     info(Action::Extract, "extract", "Extract archive", Menu::File, 2),
     info(Action::AddToArchive, "add_to_archive", "Add to zip archive...", Menu::File, 2),
+    info(Action::Bookmarks, "bookmarks", "Bookmarks manager...", Menu::File, 3),
+    info(Action::SessionManager, "session_manager", "Session manager...", Menu::File, 3),
     info(Action::Settings, "settings", "Settings...", Menu::File, 3),
     info(Action::Quit, "quit", "Quit", Menu::File, 3),
     // View
@@ -156,7 +163,6 @@ const ACTIONS: [ActionInfo; 43] = [
     info(Action::Back, "back", "Back", Menu::Go, 0),
     info(Action::Forward, "forward", "Forward", Menu::Go, 0),
     info(Action::FocusAddress, "focus_address", "Edit address", Menu::Go, 0),
-    info(Action::Bookmarks, "bookmarks", "Bookmarks...", Menu::Go, 1),
     info(Action::BookmarkAdd, "bookmark_add", "Bookmark this folder", Menu::Go, 1),
     info(Action::Mounts, "mounts", "Places and devices...", Menu::Go, 2),
     info(Action::Connect, "connect", "Connect to server...", Menu::Go, 2),
@@ -184,7 +190,7 @@ fn menu_item(label: &str, action: &str, binding: Option<&String>) -> gio::MenuIt
     item
 }
 
-fn build_menu_model(config: &Config) -> gio::Menu {
+fn build_menu_model(config: &Config, sessions_menu: &gio::Menu) -> gio::Menu {
     let bar = gio::Menu::new();
     for menu in Menu::ALL {
         let submenu = gio::Menu::new();
@@ -194,6 +200,12 @@ fn build_menu_model(config: &Config) -> gio::Menu {
             if group.is_some_and(|g| g != entry.group) {
                 submenu.append_section(None, &section);
                 section = gio::Menu::new();
+                // The saved sessions sit right before the last group of the File menu.
+                if menu == Menu::File && entry.group == 3 {
+                    let sessions = gio::Menu::new();
+                    sessions.append_submenu(Some("Session"), sessions_menu);
+                    submenu.append_section(None, &sessions);
+                }
             }
             group = Some(entry.group);
             section.append_item(&menu_item(entry.label, &gaction_name(entry.name), config.keybindings.get(entry.name)));
@@ -371,6 +383,21 @@ fn perform(action: Action, ctx: &ActionCtx) {
                 clipboard::copy_files(&src.selected_paths(), true);
             }
         }
+        Action::CopyParentPath => {
+            let mut parents: Vec<String> = Vec::new();
+            let selected = src.selected_paths();
+            let folders = if selected.is_empty() { vec![src.cwd.borrow().clone()] } else { selected };
+            for folder in &folders {
+                if let Some(parent) = folder.parent().or(Some(folder.as_path())) {
+                    let text = parent.to_string_lossy().into_owned();
+                    if !parents.contains(&text) {
+                        parents.push(text);
+                    }
+                }
+            }
+            clipboard::copy_text(&parents.join("\n"));
+        }
+        Action::SessionManager => sessions_ui::session_manager(ctx),
         Action::CopyPath => {
             let text = src.selected_paths().iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n");
             if !text.is_empty() {
@@ -392,7 +419,7 @@ fn perform(action: Action, ctx: &ActionCtx) {
         Action::Compare => tools_ui::compare_panes(ctx),
         Action::Checksum => tools_ui::checksums(ctx),
         Action::BookmarkAdd => places_ui::add_bookmark(ctx),
-        Action::Bookmarks => places_ui::bookmarks_dialog(ctx),
+        Action::Bookmarks => bookmarks_ui::manager(ctx),
         Action::Mounts => places_ui::mounts_dialog(ctx),
         Action::Connect => places_ui::connect_dialog(ctx),
         Action::OpenWith => tools_ui::open_with(ctx),
@@ -658,9 +685,24 @@ fn install_keys(window: &gtk::ApplicationWindow, layout: &Rc<Layout>, state: &Rc
 }
 
 fn make_window(app: &gtk::Application, layout: &Rc<Layout>, state: &Rc<AppState>) -> gtk::ApplicationWindow {
-    let menubar = gtk::PopoverMenuBar::from_model(Some(&build_menu_model(&state.config)));
+    state.refresh_sessions_menu();
+    let menubar = gtk::PopoverMenuBar::from_model(Some(&build_menu_model(&state.config, &state.sessions_menu)));
+    menubar.set_hexpand(true);
+    // Menu bar on the left, quick toggles for settings on the right.
+    let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    bar.append(&menubar);
+    let hidden = gtk::ToggleButton::new();
+    hidden.set_icon_name("view-reveal-symbolic");
+    hidden.set_tooltip_text(Some("Show hidden files"));
+    hidden.add_css_class("flat");
+    hidden.set_focusable(false);
+    hidden.set_focus_on_click(false);
+    hidden.set_valign(gtk::Align::Center);
+    hidden.set_margin_end(4);
+    hidden.set_active(state.show_hidden.get());
+    bar.append(&hidden);
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    content.append(&menubar);
+    content.append(&bar);
     content.append(&layout.root);
     let window = gtk::ApplicationWindow::builder()
         .application(app)
@@ -707,6 +749,34 @@ fn make_window(app: &gtk::Application, layout: &Rc<Layout>, state: &Rc<AppState>
         let gaction = gio::SimpleAction::new(&format!("user-action-{index}"), None);
         gaction.connect_activate(run(Action::User(index)));
         window.add_action(&gaction);
+    }
+
+    // The toggle runs the same action as the menu entry and follows changes from anywhere.
+    {
+        let (weak_window, state_for_toggle) = (window.downgrade(), state.clone());
+        hidden.connect_toggled(move |button| {
+            if button.is_active() != state_for_toggle.show_hidden.get() {
+                if let Some(window) = weak_window.upgrade() {
+                    gio::prelude::ActionGroupExt::activate_action(&window, "toggle-hidden", None);
+                }
+            }
+        });
+        let weak_button = hidden.downgrade();
+        state.on_hidden_changed(move |on| {
+            if let Some(button) = weak_button.upgrade() {
+                button.set_active(on);
+            }
+        });
+    }
+    // Loading a saved session by its name (the "Session" submenu).
+    {
+        let load = gio::SimpleAction::new("load-session", Some(glib::VariantTy::STRING));
+        let (weak_window, layout, state) = (window.downgrade(), layout.clone(), state.clone());
+        load.connect_activate(move |_, parameter| {
+            let (Some(window), Some(name)) = (weak_window.upgrade(), parameter.and_then(|p| p.get::<String>())) else { return };
+            sessions_ui::load_named(&window, &layout, &state, &name);
+        });
+        window.add_action(&load);
     }
 
     // Highlight the path bar of the pane that has the focus.
@@ -765,7 +835,7 @@ fn main() -> glib::ExitCode {
     let state = AppState::new(config);
 
     // Test modes must never hand over to (and open windows in) a running instance.
-    let flags = if selftest || screenshot_dir.is_some() || stress_spec.is_some() {
+    let flags = if selftest || screenshot_dir.is_some() || stress_spec.is_some() || state.startup_pair.is_some() {
         gio::ApplicationFlags::NON_UNIQUE
     } else {
         gio::ApplicationFlags::default()

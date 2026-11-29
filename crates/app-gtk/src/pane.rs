@@ -2,7 +2,7 @@
 
 use crate::queue::TaskQueue;
 use crate::{ops_ui, tools_ui};
-use core_config::{Bookmarks, Config, PairSession, PaneSession, Session, MAX_PAIRS};
+use core_config::{Bookmarks, Config, PairSession, PaneSession, Session, Sessions, MAX_PAIRS};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use std::cell::{Cell, RefCell};
@@ -25,6 +25,15 @@ pub struct AppState {
     settings_path: Option<PathBuf>,
     pub bookmarks: RefCell<Bookmarks>,
     bookmarks_path: Option<PathBuf>,
+    /// Sessions the user saved by name (`sessions.toml`) and the "Session" submenu of the File menu.
+    pub sessions: RefCell<Sessions>,
+    sessions_path: Option<PathBuf>,
+    pub sessions_menu: gio::Menu,
+    /// Started by "open in new program instance": the two folders to show, and it must not
+    /// overwrite the files the first instance owns.
+    pub startup_pair: Option<(String, String)>,
+    /// Called with the new value whenever "Show hidden files" changes (keeps the toolbar toggle in step).
+    hidden_listeners: RefCell<Vec<Box<dyn Fn(bool)>>>,
     archive_root: PathBuf,
     archive_counter: Cell<u32>,
     session_path: Option<PathBuf>,
@@ -36,6 +45,16 @@ impl AppState {
     pub fn new(config: Config) -> Rc<Self> {
         let bookmarks_path = Bookmarks::default_path();
         let bookmarks = bookmarks_path.as_deref().map(Bookmarks::load).unwrap_or_default();
+        let sessions_path = Sessions::default_path();
+        let sessions = sessions_path.as_deref().map(Sessions::load).unwrap_or_default();
+        let startup_pair = if std::env::var_os("MPFM_NEW_INSTANCE").is_some() {
+            Some((
+                std::env::var("MPFM_LEFT").unwrap_or_default(),
+                std::env::var("MPFM_RIGHT").unwrap_or_default(),
+            ))
+        } else {
+            None
+        };
         let cache_base = core_config::cache_base().unwrap_or_else(std::env::temp_dir);
         let archives = cache_base.join(core_config::APP_DIR).join("archives");
         remove_stale_archive_dirs(&archives);
@@ -48,6 +67,11 @@ impl AppState {
             config,
             bookmarks: RefCell::new(bookmarks),
             bookmarks_path,
+            sessions: RefCell::new(sessions),
+            sessions_path,
+            sessions_menu: gio::Menu::new(),
+            startup_pair,
+            hidden_listeners: RefCell::new(Vec::new()),
             archive_root: archives.join(std::process::id().to_string()),
             archive_counter: Cell::new(0),
             session_path: Session::default_path(),
@@ -76,10 +100,57 @@ impl AppState {
             "auto_hide_progress" => self.auto_hide_progress.set(value),
             _ => return Err(format!("unknown setting {key}")),
         }
+        if key == "show_hidden" {
+            for listener in self.hidden_listeners.borrow().iter() {
+                listener(value);
+            }
+        }
         match &self.settings_path {
             Some(path) => Config::save_setting(path, key, value).map_err(|e| e.to_string()),
             None => Ok(()),
         }
+    }
+
+    pub fn on_hidden_changed(&self, listener: impl Fn(bool) + 'static) {
+        self.hidden_listeners.borrow_mut().push(Box::new(listener));
+    }
+
+    /// Saves the named sessions and refreshes the "Session" submenu.
+    pub fn save_sessions(&self) {
+        if let Some(path) = &self.sessions_path {
+            if let Err(e) = self.sessions.borrow().save(path) {
+                eprintln!("mpfm: cannot save sessions: {e}");
+            }
+        }
+        self.refresh_sessions_menu();
+    }
+
+    pub fn refresh_sessions_menu(&self) {
+        self.sessions_menu.remove_all();
+        let sessions = self.sessions.borrow();
+        if sessions.sessions.is_empty() {
+            // No such action: shown greyed out.
+            self.sessions_menu.append(Some("(no saved sessions)"), Some("win.no-sessions"));
+        }
+        for session in &sessions.sessions {
+            let item = gio::MenuItem::new(Some(&session.name), None);
+            item.set_action_and_target_value(Some("win.load-session"), Some(&session.name.to_variant()));
+            self.sessions_menu.append_item(&item);
+        }
+    }
+
+    /// Opens another instance of the program showing these two folders.
+    pub fn spawn_instance(&self, left: &str, right: &str) -> std::io::Result<()> {
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .env("MPFM_NEW_INSTANCE", "1")
+            .env("MPFM_LEFT", left)
+            .env("MPFM_RIGHT", right)
+            .spawn()?;
+        // Reap it when it ends, so it does not stay a zombie.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
 
     pub fn save_bookmarks(&self) {
@@ -107,6 +178,10 @@ impl AppState {
     /// otherwise one pair in the home folder.
     pub fn initial_session(&self, home: &Path) -> Session {
         let home_str = home.to_string_lossy().into_owned();
+        if let Some((left, right)) = &self.startup_pair {
+            let session = Session::single_pair(left, right);
+            return session.sanitized(&home_str, |folder| Path::new(folder).is_dir());
+        }
         let restored = if self.restore_session.get() {
             self.session_path.as_deref().and_then(Session::load)
         } else {
@@ -118,7 +193,13 @@ impl AppState {
     }
 
     pub fn shutdown(&self) {
-        self.save_bookmarks();
+        // An extra instance would overwrite what the first one saved.
+        if self.startup_pair.is_none() {
+            self.save_bookmarks();
+        } else {
+            let _ = fs::remove_dir_all(&self.archive_root);
+            return;
+        }
         if let (Some(path), Some(layout)) = (&self.session_path, self.layout.borrow().upgrade()) {
             if let Err(e) = layout.snapshot().save(path) {
                 eprintln!("mpfm: cannot save session: {e}");
@@ -345,8 +426,9 @@ impl Tab {
 
         let title = gtk::Label::new(Some(&tab_title(&start)));
         title.set_width_chars(8);
-        title.set_max_width_chars(20);
-        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title.set_max_width_chars(40);
+        title.set_hexpand(true);
+        title.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
 
         let tab = Rc::new(Tab {
             root,
@@ -595,6 +677,7 @@ impl Tab {
                 Some(("Rename", "rename", single)),
                 Some(("New folder", "make-dir", true)),
                 Some(("Copy path", "copy-path", true)),
+                Some(("Copy parent path", "copy-parent-path", true)),
                 None,
                 Some(("Move to trash", "delete", true)),
                 Some(("Delete permanently...", "delete-permanent", true)),
@@ -1146,6 +1229,11 @@ impl Pane {
             }));
         }
         let index = self.root.append_page(&tab.root, Some(&label));
+        // The tabs of a pane share its whole width, so the folder names are as readable as possible.
+        if let Some(page) = Some(self.root.page(&tab.root)) {
+            page.set_tab_expand(true);
+            page.set_tab_fill(true);
+        }
         self.tabs.borrow_mut().push(tab.clone());
         self.root.set_current_page(Some(index));
         if focus {
@@ -1165,6 +1253,7 @@ impl Pane {
     fn tab_label(self: &Rc<Self>, tab: &Rc<Tab>) -> gtk::Box {
         let label = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         label.add_css_class("tab-label");
+        label.set_hexpand(true);
         label.append(&tab.title);
         let (weak_pane, weak_tab) = (Rc::downgrade(self), Rc::downgrade(tab));
         let click = gtk::GestureClick::new();
@@ -1481,6 +1570,30 @@ struct Pair {
     queue: Rc<TaskQueue>,
     left: Rc<Pane>,
     right: Rc<Pane>,
+}
+
+/// Ways to open the two folders of a pane pair bookmark.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PairOpen {
+    /// In the tabs that are open now.
+    CurrentTabs,
+    NewTabs,
+    Above,
+    Below,
+    NewInstance,
+}
+
+impl PairOpen {
+    /// Plain click: current tabs; Ctrl: new tabs; Shift: new program instance.
+    pub fn from_modifiers(state: gdk::ModifierType) -> Self {
+        if state.contains(gdk::ModifierType::SHIFT_MASK) {
+            PairOpen::NewInstance
+        } else if state.contains(gdk::ModifierType::CONTROL_MASK) {
+            PairOpen::NewTabs
+        } else {
+            PairOpen::CurrentTabs
+        }
+    }
 }
 
 const PAIR_ABOVE: &str = "New pair above (copies these folders)";
@@ -1828,6 +1941,7 @@ impl Layout {
         wire(&button(&["go-previous-symbolic", "go-jump-symbolic"], "Move to the left pane (F6)"), |l, i| l.pair_transfer(i, 1, "move"));
         let queue_button = button(&["view-list-symbolic"], "Task queue");
         wire(&queue_button, |l, i| l.pair_queue(i));
+        strip.append(&self.pair_bookmarks_button(row));
         strip.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         wire(&button(&["list-add-symbolic", "go-up-symbolic"], PAIR_ABOVE), |l, i| l.pair_add(i, true));
         wire(&button(&["list-add-symbolic", "go-down-symbolic"], PAIR_BELOW), |l, i| l.pair_add(i, false));
@@ -1836,6 +1950,228 @@ impl Layout {
         // Right click on the strip: the same pair actions as a menu.
         self.add_pair_menu_gesture(row, strip.upcast_ref(), false);
         (strip, close, queue_button)
+    }
+
+    /// The star on the sash: a menu of the pane pair bookmarks.
+    fn pair_bookmarks_button(self: &Rc<Self>, row: &gtk::Paned) -> gtk::MenuButton {
+        let button = gtk::MenuButton::new();
+        button.set_icon_name("starred-symbolic");
+        button.set_tooltip_text(Some("Pane pair bookmarks"));
+        button.set_focusable(false);
+        button.set_focus_on_click(false);
+        button.add_css_class("flat");
+        let (weak_layout, weak_row) = (Rc::downgrade(self), row.downgrade());
+        button.set_create_popup_func(move |button| {
+            if let (Some(layout), Some(row)) = (weak_layout.upgrade(), weak_row.upgrade()) {
+                button.set_popover(Some(&layout.pair_bookmarks_popover(&row)));
+            }
+        });
+        button
+    }
+
+    /// The popover of the sash star (for tests).
+    pub fn pair_bookmarks_popover_for_test(self: &Rc<Self>, row: &gtk::Paned) -> gtk::Popover {
+        self.pair_bookmarks_popover(row)
+    }
+
+    /// Entries: click = open in the current tabs (Ctrl: new tabs, Shift: new program instance),
+    /// plus one icon button per other way to open it.
+    fn pair_bookmarks_popover(self: &Rc<Self>, row: &gtk::Paned) -> gtk::Popover {
+        let popover = gtk::Popover::new();
+        let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        let pairs = self.state.bookmarks.borrow().pairs.clone();
+        let shown = |folder: &str| core_tools::address::display_address(Path::new(folder));
+        for bookmark in pairs {
+            let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            let item = gtk::Button::with_label(&bookmark.name);
+            item.add_css_class("flat");
+            item.set_hexpand(true);
+            item.set_tooltip_text(Some(&format!(
+                "{}  |  {}\nClick: open in the current tabs. Ctrl+click: in new tabs. Shift+click: in a new program instance.",
+                shown(&bookmark.left),
+                shown(&bookmark.right)
+            )));
+            if let Some(child) = item.child().and_downcast::<gtk::Label>() {
+                child.set_xalign(0.0);
+                child.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                child.set_max_width_chars(36);
+            }
+            let open = {
+                let (weak_layout, weak_row, popover, bookmark) =
+                    (Rc::downgrade(self), row.downgrade(), popover.clone(), bookmark.clone());
+                move |mode: PairOpen| {
+                    popover.popdown();
+                    let (weak_layout, weak_row, bookmark) = (weak_layout.clone(), weak_row.clone(), bookmark.clone());
+                    glib::idle_add_local_once(move || {
+                        let (Some(layout), Some(row)) = (weak_layout.upgrade(), weak_row.upgrade()) else { return };
+                        layout.open_pair_bookmark(&row, mode, &bookmark.left, &bookmark.right);
+                    });
+                }
+            };
+            {
+                let open = open.clone();
+                item.connect_clicked(move |button| {
+                    let state = button
+                        .display()
+                        .default_seat()
+                        .and_then(|seat| seat.keyboard())
+                        .map(|keyboard| keyboard.modifier_state())
+                        .unwrap_or_else(gdk::ModifierType::empty);
+                    open(PairOpen::from_modifiers(state));
+                });
+            }
+            line.append(&item);
+            for (icons, tip, mode) in [
+                (&["tab-new-symbolic"][..], "Open in new tabs of this pair", PairOpen::NewTabs),
+                (&["list-add-symbolic", "go-up-symbolic"][..], "Open as a new pair above", PairOpen::Above),
+                (&["list-add-symbolic", "go-down-symbolic"][..], "Open as a new pair below", PairOpen::Below),
+                (&["window-new-symbolic"][..], "Open in a new program instance", PairOpen::NewInstance),
+            ] {
+                let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+                for name in icons {
+                    let image = gtk::Image::from_icon_name(name);
+                    image.set_pixel_size(14);
+                    content.append(&image);
+                }
+                let button = gtk::Button::new();
+                button.set_child(Some(&content));
+                button.add_css_class("flat");
+                button.set_focusable(false);
+                button.set_tooltip_text(Some(tip));
+                let open = open.clone();
+                button.connect_clicked(move |_| open(mode));
+                line.append(&button);
+            }
+            list.append(&line);
+        }
+        if list.first_child().is_none() {
+            let none = gtk::Label::new(Some("No pane pair bookmarks yet"));
+            none.add_css_class("dim-label");
+            none.set_margin_top(6);
+            none.set_margin_bottom(6);
+            none.set_margin_start(10);
+            none.set_margin_end(10);
+            list.append(&none);
+        }
+        list.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        let footer = |title: &str, action: Box<dyn Fn()>| {
+            let item = gtk::Button::with_label(title);
+            item.add_css_class("flat");
+            if let Some(child) = item.child().and_downcast::<gtk::Label>() {
+                child.set_xalign(0.0);
+            }
+            let popover = popover.clone();
+            item.connect_clicked(move |_| {
+                popover.popdown();
+                action();
+            });
+            list.append(&item);
+        };
+        {
+            let (weak_layout, weak_row) = (Rc::downgrade(self), row.downgrade());
+            footer("Bookmark this pair of folders", Box::new(move || {
+                let (Some(layout), Some(row)) = (weak_layout.upgrade(), weak_row.upgrade()) else { return };
+                layout.bookmark_pair(&row);
+            }));
+        }
+        {
+            let weak_layout = Rc::downgrade(self);
+            footer("Bookmarks manager...", Box::new(move || {
+                let weak_layout = weak_layout.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(window) = weak_layout.upgrade().and_then(|l| l.window()) {
+                        gio::prelude::ActionGroupExt::activate_action(&window, "bookmarks", None);
+                    }
+                });
+            }));
+        }
+        let scroll = gtk::ScrolledWindow::builder()
+            .child(&list)
+            .propagate_natural_height(true)
+            .propagate_natural_width(true)
+            .max_content_height(380)
+            .min_content_width(320)
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .build();
+        popover.set_child(Some(&scroll));
+        popover
+    }
+
+    fn window(&self) -> Option<gtk::ApplicationWindow> {
+        self.root.root().and_then(|r| r.downcast::<gtk::ApplicationWindow>().ok())
+    }
+
+    fn pair_index(&self, row: &gtk::Paned) -> Option<usize> {
+        self.rows.borrow().iter().position(|p| p.row == *row)
+    }
+
+    /// Bookmarks the current folders of the pair of `row`; the name is "left | right" (renamed in
+    /// the bookmarks manager).
+    fn bookmark_pair(self: &Rc<Self>, row: &gtk::Paned) {
+        let Some(index) = self.pair_index(row) else { return };
+        let (left, right) = {
+            let rows = self.rows.borrow();
+            (rows[index].left.current().persistent_dir(), rows[index].right.current().persistent_dir())
+        };
+        let (left, right) = (left.to_string_lossy().into_owned(), right.to_string_lossy().into_owned());
+        let Some(window) = self.window() else { return };
+        let name = format!("{} | {}", tab_title_of(&left), tab_title_of(&right));
+        let (state, parent) = (self.state.clone(), window.clone());
+        ops_ui::ask_text(&window, "Bookmark this pair of folders", "Name of the bookmark:", &name, move |name| {
+            if state.bookmarks.borrow_mut().add_pair(&name, &left, &right) {
+                state.save_bookmarks();
+            } else {
+                ops_ui::show_info(&parent, "Not bookmarked", "The name is empty or already used by another pane pair bookmark.");
+            }
+        });
+    }
+
+    /// Opens the folders of a pane pair bookmark relative to the pair of `row`.
+    pub fn open_pair_bookmark(self: &Rc<Self>, row: &gtk::Paned, mode: PairOpen, left: &str, right: &str) {
+        if let Some(index) = self.pair_index(row) {
+            self.open_pair_at(index, mode, left, right);
+        }
+    }
+
+    /// Like `open_pair_bookmark`, for pair number `index`.
+    pub fn open_pair_at(self: &Rc<Self>, index: usize, mode: PairOpen, left: &str, right: &str) {
+        if index >= self.rows.borrow().len() {
+            return;
+        }
+        let (left_pane, right_pane) = {
+            let rows = self.rows.borrow();
+            (rows[index].left.clone(), rows[index].right.clone())
+        };
+        match mode {
+            PairOpen::CurrentTabs => {
+                left_pane.current().open_text(left);
+                right_pane.current().open_text(right);
+                left_pane.current().view.grab_focus();
+            }
+            PairOpen::NewTabs => {
+                if left_pane.tab_count() < core_config::MAX_TABS && right_pane.tab_count() < core_config::MAX_TABS {
+                    right_pane.add_tab(PathBuf::from(right));
+                    left_pane.add_tab(PathBuf::from(left));
+                } else if let Some(window) = self.window() {
+                    ops_ui::show_info(&window, "Too many tabs", &format!("At most {} tabs per pane are supported.", core_config::MAX_TABS));
+                }
+            }
+            PairOpen::Above | PairOpen::Below => {
+                let at = if mode == PairOpen::Above { index } else { index + 1 };
+                if !self.add_pair_at(at, PathBuf::from(left), PathBuf::from(right)) {
+                    if let Some(window) = self.window() {
+                        ops_ui::show_info(&window, "Maximum number of pairs reached", &format!("At most {} pairs are supported.", MAX_PAIRS));
+                    }
+                }
+            }
+            PairOpen::NewInstance => {
+                if let Err(e) = self.state.spawn_instance(left, right) {
+                    if let Some(window) = self.window() {
+                        ops_ui::show_error(&window, &format!("Cannot start another instance: {e}"));
+                    }
+                }
+            }
+        }
     }
 
     /// Makes `button` run `f(layout, index of the pair of `row`)` when clicked, after the click
@@ -2096,6 +2432,37 @@ impl Layout {
                 pane.current().focus_list_if_in_window();
             }
         });
+        true
+    }
+
+    /// Replaces all pairs by those of `session` (already sanitized). Refused (false) while tasks run.
+    pub fn replace_session(self: &Rc<Self>, session: &Session) -> bool {
+        if self.active_task_count() > 0 || session.pairs.is_empty() {
+            return false;
+        }
+        if let Some(window) = self.root.root().and_then(|r| r.downcast::<gtk::Window>().ok()) {
+            gtk::prelude::GtkWindowExt::set_focus(&window, None::<&gtk::Widget>);
+        }
+        for pair in self.rows.borrow().iter() {
+            pair.left.empty();
+            pair.right.empty();
+        }
+        let old: Vec<Pair> = self.rows.borrow_mut().drain(..).collect();
+        for pair in &session.pairs {
+            let left = Pane::from_session(&pair.left, self.state.clone());
+            let right = Pane::from_session(&pair.right, self.state.clone());
+            let pair = self.make_pair(left, right);
+            self.rows.borrow_mut().push(pair);
+        }
+        self.rebuild();
+        for pair in old {
+            pair.outer.set_child(None::<&gtk::Widget>);
+            pair.row.set_start_child(None::<&gtk::Widget>);
+            pair.row.set_end_child(None::<&gtk::Widget>);
+        }
+        self.schedule_equalize(Split::All);
+        let first = self.panes()[0].clone();
+        glib::idle_add_local_once(move || first.current().focus_list_if_in_window());
         true
     }
 
@@ -2411,6 +2778,15 @@ fn text_column(
 #[cfg(test)]
 mod tests {
     use super::{is_double_press, sash_hit};
+
+    #[test]
+    fn pair_bookmark_modifiers_pick_the_way_to_open() {
+        use super::PairOpen;
+        let none = gdk::ModifierType::empty();
+        assert_eq!(PairOpen::from_modifiers(none), PairOpen::CurrentTabs);
+        assert_eq!(PairOpen::from_modifiers(gdk::ModifierType::CONTROL_MASK), PairOpen::NewTabs);
+        assert_eq!(PairOpen::from_modifiers(gdk::ModifierType::SHIFT_MASK), PairOpen::NewInstance);
+    }
 
     #[test]
     fn tab_titles_use_the_last_folder_name() {

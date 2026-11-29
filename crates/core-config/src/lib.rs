@@ -345,6 +345,90 @@ impl Session {
     }
 }
 
+/// A named pair of folders: the left and the right pane.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PairBookmark {
+    pub name: String,
+    pub left: String,
+    pub right: String,
+}
+
+/// A named, saved window layout.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedSession {
+    pub name: String,
+    pub pairs: Vec<PairSession>,
+}
+
+/// Named sessions the user saved, stored in `sessions.toml` (the session of the last run is in
+/// `session.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sessions {
+    pub sessions: Vec<SavedSession>,
+}
+
+impl Sessions {
+    pub fn default_path() -> Option<PathBuf> {
+        Config::default_path().map(|p| p.with_file_name("sessions.toml"))
+    }
+
+    /// A missing or unreadable file yields no sessions.
+    pub fn load(path: &Path) -> Self {
+        fs::read_to_string(path).ok().and_then(|t| toml::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    /// Writes atomically (temp file + rename).
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let text = toml::to_string_pretty(self).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, text)?;
+        fs::rename(&tmp, path)
+    }
+
+    /// Saves `session` under `name`, replacing a session of that name. False if the name is empty.
+    pub fn put(&mut self, name: &str, session: &Session) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let saved = SavedSession { name: name.to_owned(), pairs: session.pairs.clone() };
+        match self.sessions.iter_mut().find(|s| s.name == name) {
+            Some(existing) => *existing = saved,
+            None => self.sessions.push(saved),
+        }
+        true
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        self.sessions.retain(|s| s.name != name);
+    }
+
+    /// Renames a session. False if `to` is empty or taken, or `from` does not exist.
+    pub fn rename(&mut self, from: &str, to: &str) -> bool {
+        let to = to.trim();
+        if to.is_empty() || (to != from && self.sessions.iter().any(|s| s.name == to)) {
+            return false;
+        }
+        match self.sessions.iter_mut().find(|s| s.name == from) {
+            Some(s) => {
+                s.name = to.to_owned();
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn get(&self, name: &str) -> Option<Session> {
+        self.sessions.iter().find(|s| s.name == name).map(|s| Session { pairs: s.pairs.clone() })
+    }
+}
+
 const RECENT_LIMIT: usize = 20;
 
 /// Saved folders plus the most recently visited ones, stored in
@@ -353,6 +437,8 @@ const RECENT_LIMIT: usize = 20;
 #[serde(default)]
 pub struct Bookmarks {
     pub bookmarks: Vec<String>,
+    /// Bookmarks of two folders at once (left and right pane).
+    pub pairs: Vec<PairBookmark>,
     pub recent: Vec<String>,
 }
 
@@ -406,6 +492,42 @@ impl Bookmarks {
         true
     }
 
+    /// Adds a pane pair bookmark. False if the name is empty or taken.
+    pub fn add_pair(&mut self, name: &str, left: &str, right: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() || self.pairs.iter().any(|p| p.name == name) {
+            return false;
+        }
+        self.pairs.push(PairBookmark { name: name.to_owned(), left: left.to_owned(), right: right.to_owned() });
+        true
+    }
+
+    /// Moves the pair bookmark at `from` to position `to`.
+    pub fn move_pair(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.pairs.len() {
+            return false;
+        }
+        let item = self.pairs.remove(from);
+        self.pairs.insert(to.min(self.pairs.len()), item);
+        true
+    }
+
+    /// Replaces the folder bookmark `old` by `new` (keeps its position). False if `old` is not
+    /// bookmarked, `new` is empty, or `new` is already bookmarked as another entry.
+    pub fn replace(&mut self, old: &str, new: &str) -> bool {
+        let new = new.trim();
+        if new.is_empty() || (new != old && self.is_bookmarked(new)) {
+            return false;
+        }
+        match self.bookmarks.iter_mut().find(|b| *b == old) {
+            Some(b) => {
+                *b = new.to_owned();
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Most recent first, no duplicates, capped.
     pub fn push_recent(&mut self, folder: &str) {
         self.recent.retain(|r| r != folder);
@@ -427,6 +549,34 @@ struct PartialConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pair_bookmarks_and_sessions_round_trip() {
+        let mut b = Bookmarks::default();
+        assert!(b.add_pair("work", "/a", "/b"));
+        assert!(!b.add_pair("work", "/c", "/d"), "names are unique");
+        assert!(!b.add_pair("  ", "/c", "/d"));
+        assert!(b.add_pair("x", "/c", "/d"));
+        assert!(b.move_pair(1, 0));
+        assert_eq!(b.pairs[0].name, "x");
+        assert!(b.add("/a") && b.add("/b"));
+        assert!(!b.replace("/a", "/b") && b.replace("/a", "/z") && b.bookmarks[0] == "/z");
+        let again: Bookmarks = toml::from_str(&toml::to_string_pretty(&b).unwrap()).unwrap();
+        assert_eq!(again, b);
+
+        let mut s = Sessions::default();
+        let session = Session::single_pair("/a", "/b");
+        assert!(s.put("one", &session) && !s.put(" ", &session));
+        assert!(s.put("one", &Session::single_pair("/c", "/d")));
+        assert_eq!(s.sessions.len(), 1);
+        assert!(s.put("two", &session));
+        assert!(!s.rename("one", "two") && s.rename("one", "uno"));
+        assert_eq!(s.get("uno").unwrap().pairs[0].left.tabs[0], "/c");
+        let again: Sessions = toml::from_str(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        assert_eq!(again, s);
+        s.remove("uno");
+        assert!(s.get("uno").is_none());
+    }
 
     #[test]
     fn empty_config_gives_defaults() {
