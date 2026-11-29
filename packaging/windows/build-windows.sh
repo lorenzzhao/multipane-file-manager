@@ -139,7 +139,8 @@ Written offer for source code
 This package bundles separate DLL builds of free software libraries, as built and distributed by the MSYS2
 project (which may apply its own patches; see
 THIRD_PARTY_NOTICES.md, section "Bundled runtime components", for the list, versions and licenses).
-For the libraries licensed under the GNU LGPL, the distributor of this package offers, for at least three
+For the libraries licensed under the GNU LGPL or GPL (see the GPL note in THIRD_PARTY_NOTICES.md), the
+distributor of this package offers, for at least three
 years from the date of distribution, to provide the corresponding source code of the exact versions bundled
 here on request, for no more than the cost of performing the distribution. Contact: $SOURCE_OFFER_CONTACT
 The sources and build recipes (PKGBUILD) of the MSYS2 packages are published by the MSYS2 project at
