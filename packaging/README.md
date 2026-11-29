@@ -4,7 +4,7 @@
 |---|---|---|
 | Linux `tar.gz` and `.deb` (x86_64, use the system GTK) | `cargo build --release -p app-gtk && packaging/build-linux.sh` | built and checked on Ubuntu (see below) |
 | Linux AppImage (x86_64, bundles GTK) | `SOURCE_OFFER_CONTACT=... packaging/build-appimage.sh` | AppDir built and self-tested (70/70) on Ubuntu 26.04; the AppImage is built and runs (self-test 87/87 from the extracted image). `~/.local/bin/appimagetool` is a 9-byte "Not Found" file, so the build reuses the runtime of an AppImage already on the machine (`packaging/appimage_pack.py`); install for the current user with `packaging/install-appimage.sh` |
-| Windows `zip` (x86_64) | `packaging/windows/build-windows.sh` inside an MSYS2 MINGW64 shell, or the GitHub workflow `.github/workflows/windows.yml` | **not built or run**: needs a Windows (or MSYS2) environment |
+| Windows `zip` (x86_64) | `packaging/windows/build-windows.sh` inside an MSYS2 UCRT64 shell, or the GitHub workflow `.github/workflows/windows.yml` | **not built or run**: needs a Windows (or MSYS2) environment |
 
 Outputs go to `dist/` (not tracked by git).
 
@@ -32,8 +32,8 @@ The Windows script stops (exit 1) instead of producing a package when
   (`--selftest`).
 
 ## Windows build notes (unverified)
-1. Install MSYS2, open the "MSYS2 MINGW64" shell, run `pacman -S --needed mingw-w64-x86_64-gtk4 mingw-w64-x86_64-rust
-   mingw-w64-x86_64-toolchain mingw-w64-x86_64-pkgconf python zip`.
+1. Install MSYS2, open the "MSYS2 UCRT64" shell, run `pacman -S --needed mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-rust
+   mingw-w64-ucrt-x86_64-toolchain mingw-w64-ucrt-x86_64-pkgconf python zip`.
 2. `bash packaging/windows/build-windows.sh` builds `mpfm.exe`, copies the DLLs it needs (found with `ldd`) and the GTK data
    (schemas, icons), collects the license files of every owning package, and zips the result.
 3. The package layout keeps `share/` next to `bin/`, because GLib locates its data relative to the executable.

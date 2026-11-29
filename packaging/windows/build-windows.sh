@@ -2,18 +2,18 @@
 # Builds the Windows package (zip) of multipane-file-manager.
 #
 # UNVERIFIED: written without access to a Windows build environment. Run it inside an
-# MSYS2 "MINGW64" shell (see packaging/README.md), or let the GitHub workflow do it.
+# MSYS2 "UCRT64" shell (see packaging/README.md), or let the GitHub workflow do it.
 #
 # Needs (pacman -S --needed):
-#   mingw-w64-x86_64-gtk4 mingw-w64-x86_64-rust mingw-w64-x86_64-toolchain
-#   mingw-w64-x86_64-pkgconf python zip
+#   mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-rust mingw-w64-ucrt-x86_64-toolchain
+#   mingw-w64-ucrt-x86_64-pkgconf python zip
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 # The bundled LGPL libraries come with a written offer for their source code (LGPL-2.1 section 6,
 # LGPL-3.0 section 4). The offer is a commitment of whoever distributes the package, so it is
 # never invented: set SOURCE_OFFER_CONTACT (e-mail or URL where the source can be requested).
 : "${SOURCE_OFFER_CONTACT:?set SOURCE_OFFER_CONTACT to the address or URL where source code of the bundled libraries can be requested}"
-PREFIX=${MINGW_PREFIX:-/mingw64}
+PREFIX=${MINGW_PREFIX:-/ucrt64}
 NAME=multipane-file-manager
 VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
 TARGET=x86_64-pc-windows-gnu
@@ -50,7 +50,7 @@ BUNDLED="$OUT/BUNDLED_COMPONENTS.md"
 {
     echo "## Bundled runtime components (Windows package)"
     echo
-    echo "The files below are bundled unchanged from the MSYS2 MINGW64 repository. Each is licensed by its"
+    echo "The files below are bundled unchanged from the MSYS2 UCRT64 repository. Each is licensed by its"
     echo "own project; license texts are in the \`licenses/<package>/\` folders next to this file. The"
     echo "libraries are separate DLLs, not part of mpfm.exe, and can be replaced by other builds of the"
     echo "same libraries. Their source code is available from the MSYS2 package sources"
@@ -107,7 +107,7 @@ NOTE
 
 # Gates: a package without license files, or with a license that needs a human decision, stops the build.
 if [ ! -s "$LICENSE_LINES" ]; then
-    echo "ERROR: no bundled package found; is this an MSYS2 MINGW64 shell?" >&2; exit 1
+    echo "ERROR: no bundled package found; is this an MSYS2 UCRT64 shell?" >&2; exit 1
 fi
 # LGPL-3.0 is written as additional permissions on top of the GPL-3.0: its recipients need that text too.
 while IFS='|' read -r pkg lic; do
