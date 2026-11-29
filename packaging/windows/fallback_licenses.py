@@ -17,7 +17,7 @@ TEXTS = os.path.join(HERE, "..", "licenses")
 # (pattern in the license string, files to copy); LGPL-3 is written on top of the GPL-3.
 RULES = [
     (r"LGPL-?2\.1", ["LGPL-2.1"]),
-    (r"(?<![A-Za-z])LGPL-?2(?![.\d])", ["LGPL-2"]),
+    (r"(?<![A-Za-z])LGPL-?2(\.0)?(?![.\d])", ["LGPL-2"]),
     (r"LGPL-?3", ["LGPL-3", "GPL-3"]),
     (r"(?<![L\w])GPL-?2", ["GPL-2"]),
     (r"(?<![L\w])GPL-?3", ["GPL-3"]),
