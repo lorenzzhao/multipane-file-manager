@@ -28,8 +28,8 @@ jobs:
         run: cargo test --locked -p core-config -p core-ops -p core-tools -p core-vfs
       - name: Build the package
         env:
-          # Where recipients can request the source of the bundled LGPL libraries (repository variable).
-          SOURCE_OFFER_CONTACT: ${{ vars.SOURCE_OFFER_CONTACT }}
+          # Where recipients can request the source of the bundled LGPL libraries.
+          SOURCE_OFFER_CONTACT: https://github.com/${{ github.repository }}/issues
         run: bash packaging/windows/build-windows.sh
       - uses: actions/upload-artifact@v4
         with:
