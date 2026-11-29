@@ -588,13 +588,16 @@ mod tests {
             let map: HashMap<String, OsString> = pairs.iter().map(|(k, v)| (k.to_string(), OsString::from(v))).collect();
             move |name: &str| map.get(name).cloned()
         };
-        // Linux: XDG wins, else ~/.config and ~/.cache; relative XDG values are ignored.
-        let linux = env(&[("HOME", "/home/me"), ("XDG_CONFIG_HOME", "/cfg")]);
-        assert_eq!(config_base_from(&linux, false), Some(PathBuf::from("/cfg")));
-        assert_eq!(cache_base_from(&linux, false), Some(PathBuf::from("/home/me/.cache")));
-        let relative = env(&[("HOME", "/home/me"), ("XDG_CONFIG_HOME", "relative/dir")]);
-        assert_eq!(config_base_from(&relative, false), Some(PathBuf::from("/home/me/.config")));
-        assert_eq!(config_base_from(&env(&[]), false), None);
+        // Linux conventions (the example paths are only absolute on Unix hosts).
+        if cfg!(unix) {
+            // Linux: XDG wins, else ~/.config and ~/.cache; relative XDG values are ignored.
+            let linux = env(&[("HOME", "/home/me"), ("XDG_CONFIG_HOME", "/cfg")]);
+            assert_eq!(config_base_from(&linux, false), Some(PathBuf::from("/cfg")));
+            assert_eq!(cache_base_from(&linux, false), Some(PathBuf::from("/home/me/.cache")));
+            let relative = env(&[("HOME", "/home/me"), ("XDG_CONFIG_HOME", "relative/dir")]);
+            assert_eq!(config_base_from(&relative, false), Some(PathBuf::from("/home/me/.config")));
+            assert_eq!(config_base_from(&env(&[]), false), None);
+        }
         // Windows: USERPROFILE beats an MSYS-style HOME; APPDATA / LOCALAPPDATA are used.
         let abs = if cfg!(windows) { "C:\\Users\\me" } else { "/Users/me" };
         let win = env(&[("USERPROFILE", abs), ("HOME", "/home/msys"), ("APPDATA", abs), ("LOCALAPPDATA", abs)]);
