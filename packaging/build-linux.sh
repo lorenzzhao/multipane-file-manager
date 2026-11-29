@@ -13,6 +13,12 @@ VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
 BIN=target/release/mpfm
 OUT=dist
 [ -x "$BIN" ] || { echo "missing $BIN: run cargo build --release -p app-gtk" >&2; exit 1; }
+# A release binary must not carry the build machine's home folder (panic messages hold source paths).
+if [ -n "${HOME:-}" ] && grep -aqF "$HOME" "$BIN"; then
+    echo "ERROR: $BIN contains the path $HOME. Rebuild with:" >&2
+    echo "  RUSTFLAGS=\"--remap-path-prefix=\$HOME=/build\" cargo build --release -p app-gtk" >&2
+    exit 1
+fi
 
 rm -rf "$OUT/linux" && mkdir -p "$OUT/linux"
 ST="$OUT/linux/stage" && mkdir -p "$ST"
@@ -32,8 +38,8 @@ install -m 0755 "$BIN" "$T/mpfm"
 install -m 0644 LICENSE "$T/LICENSE"
 install -m 0644 "$ST/THIRD_PARTY_NOTICES.md" "$T/THIRD_PARTY_NOTICES.md"
 install -m 0644 README.md "$T/README.md"
-install -m 0644 packaging/org.multipane.FileManager.desktop "$T/org.multipane.FileManager.desktop"
-install -m 0644 packaging/org.multipane.FileManager.svg "$T/org.multipane.FileManager.svg"
+install -m 0644 packaging/io.github.lorenzzhao.MultipaneFileManager.desktop "$T/io.github.lorenzzhao.MultipaneFileManager.desktop"
+install -m 0644 packaging/io.github.lorenzzhao.MultipaneFileManager.svg "$T/io.github.lorenzzhao.MultipaneFileManager.svg"
 cat > "$T/INSTALL.txt" <<EOF
 multipane-file-manager $VERSION (Linux, x86_64)
 
@@ -44,8 +50,8 @@ Needs GTK 4.12 or newer and glibc $GLIBC or newer (Ubuntu 24.04, Debian 13, Fedo
 Run in place:   ./mpfm
 Install for you (no root):
   install -Dm755 mpfm ~/.local/bin/mpfm
-  install -Dm644 org.multipane.FileManager.desktop ~/.local/share/applications/org.multipane.FileManager.desktop
-  install -Dm644 org.multipane.FileManager.svg ~/.local/share/icons/hicolor/scalable/apps/org.multipane.FileManager.svg
+  install -Dm644 io.github.lorenzzhao.MultipaneFileManager.desktop ~/.local/share/applications/io.github.lorenzzhao.MultipaneFileManager.desktop
+  install -Dm644 io.github.lorenzzhao.MultipaneFileManager.svg ~/.local/share/icons/hicolor/scalable/apps/io.github.lorenzzhao.MultipaneFileManager.svg
 
 License: MIT (LICENSE). Third-party components: THIRD_PARTY_NOTICES.md.
 EOF
@@ -60,8 +66,8 @@ D="$OUT/linux/deb"
 rm -rf "$D" && mkdir -p "$D/DEBIAN" "$D/usr/bin" "$D/usr/share/applications" \
       "$D/usr/share/icons/hicolor/scalable/apps" "$D/usr/share/doc/$NAME"
 install -m 0755 "$BIN" "$D/usr/bin/mpfm"
-install -m 0644 packaging/org.multipane.FileManager.desktop "$D/usr/share/applications/"
-install -m 0644 packaging/org.multipane.FileManager.svg "$D/usr/share/icons/hicolor/scalable/apps/"
+install -m 0644 packaging/io.github.lorenzzhao.MultipaneFileManager.desktop "$D/usr/share/applications/"
+install -m 0644 packaging/io.github.lorenzzhao.MultipaneFileManager.svg "$D/usr/share/icons/hicolor/scalable/apps/"
 install -m 0644 LICENSE "$D/usr/share/doc/$NAME/LICENSE"
 install -m 0644 "$ST/THIRD_PARTY_NOTICES.md" "$D/usr/share/doc/$NAME/THIRD_PARTY_NOTICES.md"
 install -m 0644 README.md "$D/usr/share/doc/$NAME/README.md"
@@ -69,6 +75,7 @@ install -m 0644 README.md "$D/usr/share/doc/$NAME/README.md"
 {
   echo "Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/"
   echo "Upstream-Name: $NAME"
+  echo "Source: https://github.com/lorenzzhao/multipane-file-manager"
   echo "Comment: The mpfm binary statically contains a number of Rust crates under their own"
   echo " licenses (MIT, Apache-2.0 and similar). They are listed with their full license"
   echo " texts in /usr/share/doc/$NAME/THIRD_PARTY_NOTICES.md."

@@ -61,11 +61,11 @@ cp /usr/share/glib-2.0/schemas/org.gtk.* /usr/share/glib-2.0/schemas/org.gnome.d
 glib-compile-schemas "$APPDIR/usr/share/glib-2.0/schemas"
 
 # ---- 3. desktop integration
-install -Dm644 packaging/org.multipane.FileManager.desktop "$APPDIR/usr/share/applications/org.multipane.FileManager.desktop"
-install -Dm644 packaging/org.multipane.FileManager.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/org.multipane.FileManager.svg"
-cp packaging/org.multipane.FileManager.desktop "$APPDIR/org.multipane.FileManager.desktop"
-cp packaging/org.multipane.FileManager.svg "$APPDIR/org.multipane.FileManager.svg"
-ln -sf org.multipane.FileManager.svg "$APPDIR/.DirIcon"
+install -Dm644 packaging/io.github.lorenzzhao.MultipaneFileManager.desktop "$APPDIR/usr/share/applications/io.github.lorenzzhao.MultipaneFileManager.desktop"
+install -Dm644 packaging/io.github.lorenzzhao.MultipaneFileManager.svg "$APPDIR/usr/share/icons/hicolor/scalable/apps/io.github.lorenzzhao.MultipaneFileManager.svg"
+cp packaging/io.github.lorenzzhao.MultipaneFileManager.desktop "$APPDIR/io.github.lorenzzhao.MultipaneFileManager.desktop"
+cp packaging/io.github.lorenzzhao.MultipaneFileManager.svg "$APPDIR/io.github.lorenzzhao.MultipaneFileManager.svg"
+ln -sf io.github.lorenzzhao.MultipaneFileManager.svg "$APPDIR/.DirIcon"
 cat > "$APPDIR/AppRun" <<'EOF'
 #!/bin/sh
 HERE=$(dirname "$(readlink -f "$0")")

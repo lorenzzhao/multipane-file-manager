@@ -98,6 +98,9 @@ cat >> "$BUNDLED" <<'NOTE'
 
 Generated files (not owned by a single package): `share/glib-2.0/schemas/gschemas.compiled` is compiled from the
 schemas of the packages above (GLib, GTK), and `lib/gdk-pixbuf-2.0/*/loaders.cache` lists the bundled image loaders.
+Portions of this software are copyright The FreeType Project (www.freetype.org). All rights reserved.
+(FreeType is bundled when it appears in the table above.)
+
 Where a package offers alternative licenses (for example the icon themes), the texts of all alternatives are in its
 `licenses/<package>/` folder and the recipient may use any of them.
 NOTE
@@ -106,6 +109,13 @@ NOTE
 if [ ! -s "$LICENSE_LINES" ]; then
     echo "ERROR: no bundled package found; is this an MSYS2 MINGW64 shell?" >&2; exit 1
 fi
+# LGPL-3.0 is written as additional permissions on top of the GPL-3.0: its recipients need that text too.
+while IFS='|' read -r pkg lic; do
+    case "$lic" in *LGPL-3*|*GPL-3*)
+        ls "$PKG/licenses/"*/ 2>/dev/null | grep -qi 'GPL-3\|gpl-3\|GPL3\|COPYING3' || \
+            echo "$pkg (LGPL-3/GPL-3 without a GPL-3 text in licenses/)" >> "$OUT/missing-licenses.txt" ;;
+    esac
+done < "$LICENSE_LINES"
 if [ -s "$OUT/missing-licenses.txt" ]; then
     echo "ERROR: no license files installed for:" >&2; cat "$OUT/missing-licenses.txt" >&2; exit 1
 fi
@@ -116,11 +126,15 @@ python3 packaging/windows/license_gate.py --reviewed=packaging/windows/reviewed-
 cat > "$PKG/SOURCE_OFFER.txt" <<OFFER
 Written offer for source code
 
-This package bundles unmodified, separate DLL builds of free software libraries (see
+This package bundles separate DLL builds of free software libraries, as built and distributed by the MSYS2
+project (which may apply its own patches; see
 THIRD_PARTY_NOTICES.md, section "Bundled runtime components", for the list, versions and licenses).
 For the libraries licensed under the GNU LGPL, the distributor of this package offers, for at least three
 years from the date of distribution, to provide the corresponding source code of the exact versions bundled
 here on request, for no more than the cost of performing the distribution. Contact: $SOURCE_OFFER_CONTACT
+The sources and build recipes (PKGBUILD) of the MSYS2 packages are published by the MSYS2 project at
+https://packages.msys2.org/ and https://repo.msys2.org/mingw/sources/ ; each package's upstream project is named
+in THIRD_PARTY_NOTICES.md.
 
 The libraries are separate DLLs (not part of mpfm.exe): you may replace them with your own builds.
 OFFER

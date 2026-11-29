@@ -11,7 +11,7 @@ VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
 SRC=${1:-dist/multipane-file-manager-$VERSION-x86_64.AppImage}
 [ -f "$SRC" ] || { echo "$SRC not found: run packaging/build-appimage.sh first" >&2; exit 1; }
 
-ID=org.multipane.FileManager
+ID=io.github.lorenzzhao.MultipaneFileManager
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 DEST="$DATA/appimages/multipane-file-manager.AppImage"
 install -Dm755 "$SRC" "$DEST"

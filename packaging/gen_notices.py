@@ -144,6 +144,8 @@ def main():
             with open(os.path.join(root, f), "rb") as fh:
                 raw = fh.read()
             text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").strip("\n")
+            if len(text) < 100 and len(files) > 1:
+                continue  # a pointer such as "MIT OR Apache-2.0"; the real texts are the other files
             h = hashlib.sha256(text.encode()).hexdigest()
             t = texts[h]
             t["text"] = text

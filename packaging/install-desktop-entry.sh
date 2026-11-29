@@ -8,7 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
-ID=org.multipane.FileManager
+ID=io.github.lorenzzhao.MultipaneFileManager
 ICON="$DATA/icons/hicolor/scalable/apps/$ID.svg"
 ENTRY="$DATA/applications/$ID.desktop"
 

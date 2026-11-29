@@ -21,7 +21,7 @@ use pane::{ActionCtx, AppState, Layout, Pane, Tab};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-const APP_ID: &str = "org.multipane.FileManager";
+const APP_ID: &str = "io.github.lorenzzhao.MultipaneFileManager";
 
 /// Name of the window-level shortcut controller, so tests can find it.
 const SHORTCUTS_CONTROLLER: &str = "mpfm-shortcuts";
