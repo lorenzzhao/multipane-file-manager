@@ -37,7 +37,7 @@ Panes come in left/right pairs; pairs are stacked vertically (up to 8).
 | Crate | Purpose |
 |---|---|
 | `crates/core-vfs` | UI-independent `Vfs` trait and local backend (not yet used by the GUI) |
-| `crates/core-config` | TOML config, bookmarks, user-action expansion |
+| `crates/core-config` | TOML settings, bookmarks, user-action expansion |
 | `crates/core-ops` | Copy, move, delete, trash with progress, cancel, conflict policy, hashing |
 | `crates/core-tools` | Find, multi-rename, compare/sync, checksums, archives, preview |
 | `crates/app-gtk` | GTK4 front end, binary `mpfm` |
@@ -93,14 +93,20 @@ mount dialog; never put one in the address.
 | Ctrl+K | connect to server (sftp://, smb://, ftp://) |
 | F9 | user-defined actions |
 
-## Configuration
+## Settings
 
-`~/.config/multipane-file-manager/config.toml` (all keys optional):
+Three files in `~/.config/multipane-file-manager/`: `settings.toml` (settings, keybindings, custom actions),
+`bookmarks.toml` (bookmarks and recent folders) and `session.toml` (the open pairs and tabs).
+
+The yes/no settings can be changed in the **Settings** window (File menu, Ctrl+,), which saves them into
+`settings.toml` and keeps everything else in that file (comments, keybindings, actions) as it is. The file
+is optional and all keys are optional:
 
 ```toml
-show_hidden = false
-verify_after_copy = false
-restore_session = true      # reopen pairs, tabs and folders at start
+show_hidden = true           # also toggled with Ctrl+H (and saved)
+verify_after_copy = false    # read copied files again and compare
+restore_session = true       # reopen pairs, tabs and folders at start
+auto_hide_progress = false   # run copy/move/delete without a progress window
 
 [keybindings]
 parent_dir = "<Alt>Up"
@@ -108,7 +114,7 @@ parent_dir = "<Alt>Up"
 # prev_pane, new_pair, close_pair, delete, delete_permanent, rename, new_tab, close_tab, next_tab, prev_tab,
 # filter, view, find, multi_rename, compare, checksum, bookmark_add, bookmarks,
 # mounts, connect, open_with, user_actions, pack, extract, add_to_archive,
-# focus_address, quit, shortcuts
+# focus_address, settings, quit, shortcuts
 
 [[actions]]
 name = "Edit in gedit"
@@ -116,8 +122,14 @@ command = ["gedit", "{files}"]   # {file} {files} {dir} {other}
 key = "<Control>e"               # optional
 ```
 
-Bookmarks and recent folders are stored in `bookmarks.toml`, the layout in
-`session.toml`, both next to it.
+Versions before 0.1.1 read `config.toml`: it is still read when there is no `settings.toml` (and never changed).
+
+## Task queue
+
+Copy, move, delete, trash and zip/extract tasks of a pair of panes run one after another. Each running task
+has a progress window with **Hide** and a "Hide progress windows automatically" check box (the same as the
+setting); the app stays usable meanwhile. The list button on the sash of a pair opens that pair's queue:
+all tasks with progress, Cancel and Show. A pair with unfinished tasks cannot be closed.
 
 ## Notes and limits
 

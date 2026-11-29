@@ -161,12 +161,13 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>, out_dir: &Path) {
             }
         })
     }));
-    let dialogs: [(&str, Action, &str, &str); 5] = [
+    let dialogs: [(&str, Action, &str, &str); 6] = [
         ("Find in", Action::Find, "2-find.png", "find"),
         ("Multi-rename", Action::MultiRename, "3-multi-rename.png", "rename"),
         ("Favorites", Action::Bookmarks, "4-bookmarks.png", "bookmarks"),
         ("budget.csv", Action::View, "5-viewer.png", "view"),
         ("Keyboard shortcuts", Action::Shortcuts, "7-shortcuts.png", "shortcuts"),
+        ("Settings", Action::Settings, "9-settings.png", "settings"),
     ];
     for (title, action, file, _label) in dialogs {
         let make_ctx = make_ctx.clone();

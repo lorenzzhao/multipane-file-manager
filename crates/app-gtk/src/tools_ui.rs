@@ -683,6 +683,7 @@ pub fn pack(ctx: &ActionCtx) {
         format!("{}.zip", file_name_of(&src.cwd.borrow()))
     };
     let window = ctx.window.clone();
+    let queue = ctx.queue();
     ops_ui::ask_text(&ctx.window, "Create zip archive", "Archive name:", &default_name, move |name| {
         let name = if name.to_lowercase().ends_with(".zip") { name } else { format!("{name}.zip") };
         if !rename::is_valid_file_name(&name) {
@@ -692,7 +693,7 @@ pub fn pack(ctx: &ActionCtx) {
         let sources = sources.clone();
         let job: Job = Box::new(move |cancel, report| archive::create_zip(&sources, &out, cancel, report));
         let done_window = window.clone();
-        ops_ui::run_job(&window, "Creating archive", job, move |result| ops_ui::report_failure(&done_window, &result));
+        ops_ui::run_queued(&window, &queue, &format!("Creating {name}"), job, move |result| ops_ui::report_failure(&done_window, &result));
     });
 }
 
@@ -725,11 +726,12 @@ pub fn add_to_archive(ctx: &ActionCtx) {
     let target = target.clone();
     let detail = format!("{} item(s) will be added to {}.", sources.len(), file_name_of(&target));
     let window = ctx.window.clone();
+    let queue = ctx.queue();
     ops_ui::confirm(&ctx.window, "Add to archive?", &detail, "Add", move || {
         let job_target = target.clone();
         let job: Job = Box::new(move |cancel, report| archive::add_to_zip(&job_target, &sources, cancel, report));
         let done_window = window.clone();
-        ops_ui::run_job(&window, "Adding to archive", job, move |result| ops_ui::report_failure(&done_window, &result));
+        ops_ui::run_queued(&window, &queue, "Adding to archive", job, move |result| ops_ui::report_failure(&done_window, &result));
     });
 }
 
@@ -753,7 +755,7 @@ pub fn extract(ctx: &ActionCtx) {
         Ok(total)
     });
     let window = ctx.window.clone();
-    ops_ui::run_job(&ctx.window, "Extracting", job, move |result| ops_ui::report_failure(&window, &result));
+    ops_ui::run_queued(&ctx.window, &ctx.queue(), "Extracting archives", job, move |result| ops_ui::report_failure(&window, &result));
 }
 
 /// Enter on an archive: extract it to a temporary folder and browse that.

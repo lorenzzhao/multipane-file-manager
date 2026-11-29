@@ -8,7 +8,10 @@ use gtk::prelude::*;
 use gtk::{gio, glib};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::rc::Rc;
 use std::sync::{mpsc, Arc};
+
+use crate::queue::TaskQueue;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,28 +46,48 @@ pub fn set_after_job_hook(hook: impl Fn() + 'static) {
     AFTER_JOB.with(|h| *h.borrow_mut() = Some(std::rc::Rc::new(hook)));
 }
 
-fn run_after_job_hook() {
+pub(crate) fn run_after_job_hook() {
     let hook = AFTER_JOB.with(|h| h.borrow().clone());
     if let Some(hook) = hook {
         hook();
     }
 }
 
-enum Msg {
+pub(crate) enum Msg {
     Progress(Progress),
     Done(Result<Summary, OpError>),
+}
+
+/// Runs `job` on a worker thread; its (throttled) progress and its result arrive on the channel.
+pub(crate) fn spawn_worker(job: Job, cancel: Arc<AtomicBool>) -> mpsc::Receiver<Msg> {
+    let (tx, rx) = mpsc::channel::<Msg>();
+    std::thread::spawn(move || {
+        let mut last_sent = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
+        let mut report = |p: &Progress| {
+            // Throttle: at most ~20 updates per second.
+            if last_sent.elapsed() >= Duration::from_millis(50) {
+                last_sent = Instant::now();
+                let _ = tx.send(Msg::Progress(p.clone()));
+            }
+        };
+        let result = job(&cancel, &mut report);
+        let _ = tx.send(Msg::Done(result));
+    });
+    rx
 }
 
 /// Copy, move, trash or delete `sources`. `dest` is ignored for trash/delete.
 /// `verify` re-reads copied files and compares checksums.
 pub fn run(
     window: &gtk::ApplicationWindow,
+    queue: &Rc<TaskQueue>,
     kind: OpKind,
     sources: Vec<PathBuf>,
     dest: PathBuf,
     conflict: Conflict,
     verify: bool,
 ) {
+    let (sources_for_title, dest_for_title) = (sources.clone(), dest.clone());
     let job: Job = Box::new(move |cancel, report| {
         let opts = Options { conflict, verify };
         match kind {
@@ -75,7 +98,33 @@ pub fn run(
         }
     });
     let parent = window.clone();
-    run_job(window, kind.title(), job, move |result| report_failure(&parent, &result));
+    queue.submit(window, &task_title(kind, &sources_for_title, &dest_for_title), job, move |result| report_failure(&parent, &result));
+}
+
+/// "Copying 3 items to docs", "Moving report.txt to docs", "Moving to trash 2 items".
+fn task_title(kind: OpKind, sources: &[PathBuf], dest: &std::path::Path) -> String {
+    let what = match sources {
+        [one] => one.file_name().map_or_else(|| one.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()),
+        many => format!("{} items", many.len()),
+    };
+    match kind {
+        OpKind::Copy | OpKind::Move => {
+            let to = dest.file_name().map_or_else(|| dest.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
+            format!("{} {what} to {to}", kind.title())
+        }
+        _ => format!("{} {what}", kind.title()),
+    }
+}
+
+/// Runs `job` in the queue of a pair (one task after another, progress window with Hide).
+pub fn run_queued(
+    window: &gtk::ApplicationWindow,
+    queue: &Rc<TaskQueue>,
+    title: &str,
+    job: Job,
+    on_done: impl FnOnce(Result<Summary, OpError>) + 'static,
+) {
+    queue.submit(window, title, job, on_done);
 }
 
 /// Shows an error dialog unless the job succeeded or was cancelled.
@@ -95,23 +144,7 @@ pub fn run_job(
     on_done: impl FnOnce(Result<Summary, OpError>) + 'static,
 ) {
     let cancel = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel::<Msg>();
-
-    {
-        let cancel = cancel.clone();
-        std::thread::spawn(move || {
-            let mut last_sent = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
-            let mut report = |p: &Progress| {
-                // Throttle: at most ~20 updates per second.
-                if last_sent.elapsed() >= Duration::from_millis(50) {
-                    last_sent = Instant::now();
-                    let _ = tx.send(Msg::Progress(p.clone()));
-                }
-            };
-            let result = job(&cancel, &mut report);
-            let _ = tx.send(Msg::Done(result));
-        });
-    }
+    let rx = spawn_worker(job, cancel.clone());
 
     let dialog = dialog_window(window, title, 440, 0, true);
     dialog.set_resizable(false);

@@ -77,6 +77,8 @@ pub struct Config {
     pub restore_session: bool,
     /// Re-read and compare every copied file (slower, safer).
     pub verify_after_copy: bool,
+    /// Run copy/move/delete tasks without showing their progress window (they stay in the queue).
+    pub auto_hide_progress: bool,
     /// User-defined commands, `[[actions]]` tables in the config file.
     pub actions: Vec<UserAction>,
     /// Action name -> key accelerator (GTK syntax, e.g. `<Control>h`).
@@ -88,6 +90,7 @@ impl Default for Config {
         let keybindings = [
             ("toggle_hidden", "<Control>h"),
             ("parent_dir", "BackSpace"),
+            ("settings", "<Control>comma"),
             ("clip_cut", "<Control>x"),
             ("clip_copy", "<Control>c"),
             ("paste", "<Control>v"),
@@ -129,7 +132,7 @@ impl Default for Config {
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
-        Self { show_hidden: true, restore_session: true, verify_after_copy: false, actions: Vec::new(), keybindings }
+        Self { show_hidden: true, restore_session: true, verify_after_copy: false, auto_hide_progress: false, actions: Vec::new(), keybindings }
     }
 }
 
@@ -137,13 +140,16 @@ impl Default for Config {
 pub enum ConfigError {
     Io(std::io::Error),
     Parse(toml::de::Error),
+    /// The existing settings file is not valid TOML: it is never overwritten.
+    Edit(String),
 }
 
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ConfigError::Io(e) => write!(f, "cannot read config: {e}"),
-            ConfigError::Parse(e) => write!(f, "invalid config: {e}"),
+            ConfigError::Io(e) => write!(f, "cannot read settings: {e}"),
+            ConfigError::Parse(e) => write!(f, "invalid settings: {e}"),
+            ConfigError::Edit(e) => write!(f, "cannot update the settings file: {e}"),
         }
     }
 }
@@ -163,23 +169,57 @@ impl Config {
         if let Some(v) = user.verify_after_copy {
             cfg.verify_after_copy = v;
         }
+        if let Some(v) = user.auto_hide_progress {
+            cfg.auto_hide_progress = v;
+        }
         cfg.actions = user.actions.unwrap_or_default();
         // User keybindings override individual defaults instead of replacing all of them.
         cfg.keybindings.extend(user.keybindings.unwrap_or_default());
         Ok(cfg)
     }
 
-    /// Loads the config at `path`; a missing file yields the defaults.
+    /// Loads the settings at `path`; a missing file yields the defaults. For versions before 0.1.1,
+    /// which read `config.toml`: if `path` is missing, a `config.toml` next to it is read instead.
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         match fs::read_to_string(path) {
             Ok(text) => Self::parse(&text),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::read_to_string(Self::legacy_path(path)) {
+                Ok(text) => Self::parse(&text),
+                Err(_) => Ok(Config::default()),
+            },
             Err(e) => Err(ConfigError::Io(e)),
         }
     }
 
+    /// `settings.toml`: the settings, keybindings and custom actions; edited by hand and by the
+    /// Settings window.
     pub fn default_path() -> Option<PathBuf> {
-        Some(config_base()?.join(APP_DIR).join("config.toml"))
+        Some(config_base()?.join(APP_DIR).join("settings.toml"))
+    }
+
+    /// The file earlier versions read (`config.toml` next to the settings file). Never written.
+    fn legacy_path(settings: &Path) -> PathBuf {
+        settings.with_file_name("config.toml")
+    }
+
+    /// Sets one top-level yes/no setting in the file at `path` and writes it back. The file is edited
+    /// in place: comments, other keys, `[keybindings]` and `[[actions]]` stay as they are. A missing
+    /// file is created (starting from a legacy `config.toml`, if there is one, so nothing is lost);
+    /// a file that is not valid TOML is left untouched and an error is returned.
+    pub fn save_setting(path: &Path, key: &str, value: bool) -> Result<(), ConfigError> {
+        let text = match fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::read_to_string(Self::legacy_path(path)).unwrap_or_default(),
+            Err(e) => return Err(ConfigError::Io(e)),
+        };
+        let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| ConfigError::Edit(e.to_string()))?;
+        doc[key] = toml_edit::value(value);
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(ConfigError::Io)?;
+        }
+        let tmp = path.with_extension("toml.tmp");
+        fs::write(&tmp, doc.to_string()).map_err(ConfigError::Io)?;
+        fs::rename(&tmp, path).map_err(ConfigError::Io)
     }
 }
 
@@ -378,6 +418,7 @@ impl Bookmarks {
 struct PartialConfig {
     show_hidden: Option<bool>,
     verify_after_copy: Option<bool>,
+    auto_hide_progress: Option<bool>,
     restore_session: Option<bool>,
     actions: Option<Vec<UserAction>>,
     keybindings: Option<BTreeMap<String, String>>,
@@ -621,6 +662,62 @@ mod tests {
         assert_eq!(cache_base_from(&win, true), Some(PathBuf::from(abs)));
         // An empty HOME is no home.
         assert_eq!(home_dir_from(&env(&[("HOME", "")]), false), None);
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mpfm-cfg-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn saving_a_setting_creates_the_file_and_keeps_comments_and_tables() {
+        let dir = temp_dir("save");
+        let path = dir.join("sub").join("settings.toml");
+        Config::save_setting(&path, "auto_hide_progress", true).unwrap();
+        assert!(Config::load(&path).unwrap().auto_hide_progress);
+
+        let hand_written = "# my settings\nshow_hidden = false # I like it tidy\n\n[keybindings]\n# copy is on F5\ncopy = \"F5\"\n\n[[actions]]\nname = \"Edit\"\ncommand = [\"gedit\", \"{file}\"]\n";
+        fs::write(&path, hand_written).unwrap();
+        Config::save_setting(&path, "verify_after_copy", true).unwrap();
+        let after = fs::read_to_string(&path).unwrap();
+        for kept in ["# my settings", "show_hidden = false # I like it tidy", "# copy is on F5", "copy = \"F5\"", "name = \"Edit\""] {
+            assert!(after.contains(kept), "lost {kept:?} in:\n{after}");
+        }
+        let cfg = Config::load(&path).unwrap();
+        assert!(cfg.verify_after_copy && !cfg.show_hidden);
+        assert_eq!(cfg.keybindings["copy"], "F5");
+        assert_eq!(cfg.actions.len(), 1);
+        Config::save_setting(&path, "show_hidden", true).unwrap();
+        assert!(Config::load(&path).unwrap().show_hidden);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_settings_file_is_never_overwritten() {
+        let dir = temp_dir("broken");
+        let path = dir.join("settings.toml");
+        fs::write(&path, "show_hidden = [").unwrap();
+        assert!(Config::save_setting(&path, "show_hidden", true).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "show_hidden = [");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_config_toml_is_read_and_carried_over_but_never_modified() {
+        let dir = temp_dir("legacy");
+        let (settings, legacy) = (dir.join("settings.toml"), dir.join("config.toml"));
+        fs::write(&legacy, "# old\nverify_after_copy = true\n[keybindings]\ncopy = \"F4\"\n").unwrap();
+        let cfg = Config::load(&settings).unwrap();
+        assert!(cfg.verify_after_copy);
+        assert_eq!(cfg.keybindings["copy"], "F4");
+        Config::save_setting(&settings, "auto_hide_progress", true).unwrap();
+        let cfg = Config::load(&settings).unwrap();
+        assert!(cfg.auto_hide_progress && cfg.verify_after_copy, "the old values were carried over");
+        assert_eq!(cfg.keybindings["copy"], "F4");
+        assert_eq!(fs::read_to_string(&legacy).unwrap(), "# old\nverify_after_copy = true\n[keybindings]\ncopy = \"F4\"\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Panes, tabs and the shared application state.
 
+use crate::queue::TaskQueue;
 use crate::{ops_ui, tools_ui};
 use core_config::{Bookmarks, Config, PairSession, PaneSession, Session, MAX_PAIRS};
 use gtk::prelude::*;
@@ -17,6 +18,11 @@ standard::size,standard::is-hidden,standard::fast-content-type,time::modified";
 pub struct AppState {
     pub config: Config,
     pub show_hidden: Cell<bool>,
+    /// The other yes/no settings (see `settings.toml`); they can change while the program runs.
+    pub verify_after_copy: Cell<bool>,
+    pub restore_session: Cell<bool>,
+    pub auto_hide_progress: Cell<bool>,
+    settings_path: Option<PathBuf>,
     pub bookmarks: RefCell<Bookmarks>,
     bookmarks_path: Option<PathBuf>,
     archive_root: PathBuf,
@@ -35,6 +41,10 @@ impl AppState {
         remove_stale_archive_dirs(&archives);
         Rc::new(AppState {
             show_hidden: Cell::new(config.show_hidden),
+            verify_after_copy: Cell::new(config.verify_after_copy),
+            restore_session: Cell::new(config.restore_session),
+            auto_hide_progress: Cell::new(config.auto_hide_progress),
+            settings_path: Config::default_path(),
             config,
             bookmarks: RefCell::new(bookmarks),
             bookmarks_path,
@@ -43,6 +53,33 @@ impl AppState {
             session_path: Session::default_path(),
             layout: RefCell::new(Weak::new()),
         })
+    }
+
+    /// The current value of a yes/no setting from `settings.toml`.
+    pub fn setting(&self, key: &str) -> bool {
+        match key {
+            "show_hidden" => self.show_hidden.get(),
+            "restore_session" => self.restore_session.get(),
+            "verify_after_copy" => self.verify_after_copy.get(),
+            "auto_hide_progress" => self.auto_hide_progress.get(),
+            _ => false,
+        }
+    }
+
+    /// Changes a yes/no setting now and saves it into `settings.toml` (edited in place). The change
+    /// stays in effect for this run even if saving fails; the error text says why it did not stick.
+    pub fn set_setting(&self, key: &str, value: bool) -> Result<(), String> {
+        match key {
+            "show_hidden" => self.show_hidden.set(value),
+            "restore_session" => self.restore_session.set(value),
+            "verify_after_copy" => self.verify_after_copy.set(value),
+            "auto_hide_progress" => self.auto_hide_progress.set(value),
+            _ => return Err(format!("unknown setting {key}")),
+        }
+        match &self.settings_path {
+            Some(path) => Config::save_setting(path, key, value).map_err(|e| e.to_string()),
+            None => Ok(()),
+        }
     }
 
     pub fn save_bookmarks(&self) {
@@ -70,7 +107,7 @@ impl AppState {
     /// otherwise one pair in the home folder.
     pub fn initial_session(&self, home: &Path) -> Session {
         let home_str = home.to_string_lossy().into_owned();
-        let restored = if self.config.restore_session {
+        let restored = if self.restore_session.get() {
             self.session_path.as_deref().and_then(Session::load)
         } else {
             None
@@ -124,6 +161,11 @@ impl ActionCtx {
         let panes = layout.panes();
         let active = active.min(panes.len().saturating_sub(1));
         ActionCtx { window, layout: layout.clone(), panes, state: state.clone(), active }
+    }
+
+    /// The task queue of the pair of the active pane.
+    pub fn queue(&self) -> Rc<TaskQueue> {
+        self.layout.queue_for_pane(self.active)
     }
 
     pub fn src(&self) -> Rc<Tab> {
@@ -363,21 +405,6 @@ impl Tab {
             focus.connect_leave(move |_| b.set(false));
         }
         tab.address.add_controller(focus);
-        let segment_at = |tab: &Tab, x: f64, y: f64| -> Option<String> {
-            // Which character is under the pointer? The text widget knows where each cursor
-            // position is, with its scrolling taken into account.
-            let text = tab.address.delegate()?.downcast::<gtk::Text>().ok()?;
-            let origin = text.compute_bounds(&tab.address)?;
-            let (tx, _) = (x - f64::from(origin.x()), y);
-            let content = text.text();
-            let chars: Vec<(usize, char)> = content.char_indices().collect();
-            let cursor_x = |i: usize| f64::from(text.compute_cursor_extents(i).0.x());
-            if chars.is_empty() || tx < cursor_x(0) || tx >= cursor_x(chars.len()) {
-                return None;
-            }
-            let at = (0..chars.len()).rev().find(|&i| cursor_x(i) <= tx)?;
-            core_tools::address::path_prefix_at(content.as_str(), chars[at].0)
-        };
         let weak = Rc::downgrade(&tab);
         let click = gtk::GestureClick::new();
         click.set_button(gdk::BUTTON_PRIMARY);
@@ -389,7 +416,7 @@ impl Tab {
                     return;
                 }
                 let Some(tab) = weak.upgrade() else { return };
-                if let Some(target) = segment_at(&tab, x, y) {
+                if let Some(target) = tab.address_segment_at(x, y) {
                     gesture.set_state(gtk::EventSequenceState::Claimed);
                     tab.open_text(&target);
                 }
@@ -401,9 +428,21 @@ impl Tab {
         {
             let editing = editing.clone();
             motion.connect_motion(move |_, x, y| {
-                let Some(tab) = weak.upgrade() else { return };
-                let over_name = !editing.get() && segment_at(&tab, x, y).is_some();
-                tab.address.set_cursor_from_name(Some(if over_name { "pointer" } else { "text" }));
+                if let Some(tab) = weak.upgrade() {
+                    // The cursor of the text inside the entry decides what is shown, so it is
+                    // set there (not on the entry itself).
+                    let name = tab.address_cursor_name(editing.get(), x, y);
+                    match tab.address.delegate().and_downcast::<gtk::Text>() {
+                        Some(text) => text.set_cursor_from_name(Some(name)),
+                        None => tab.address.set_cursor_from_name(Some(name)),
+                    }
+                }
+            });
+            let weak = Rc::downgrade(&tab);
+            motion.connect_leave(move |_| {
+                if let Some(text) = weak.upgrade().and_then(|t| t.address.delegate()).and_downcast::<gtk::Text>() {
+                    text.set_cursor_from_name(Some("text"));
+                }
             });
         }
         tab.address.add_controller(motion);
@@ -476,6 +515,35 @@ impl Tab {
     /// Name of the item in row `position` (for tests).
     pub fn selection_item_name(&self, position: u32) -> Option<String> {
         self.selection.item(position).and_downcast::<gio::FileInfo>().map(|i| i.name().to_string_lossy().into_owned())
+    }
+
+    /// The folder of the address bar's text that a click at (x, y) would open: the part of the path
+    /// up to the name under the pointer. `None` outside the text.
+    fn address_segment_at(&self, x: f64, y: f64) -> Option<String> {
+        // Which character is under the pointer? The text widget knows where each cursor position
+        // is, with its scrolling taken into account.
+        let text = self.address.delegate()?.downcast::<gtk::Text>().ok()?;
+        let origin = text.compute_bounds(&self.address)?;
+        let tx = x - f64::from(origin.x());
+        let _ = y;
+        let content = text.text();
+        let chars: Vec<(usize, char)> = content.char_indices().collect();
+        let cursor_x = |i: usize| f64::from(text.compute_cursor_extents(i).0.x());
+        if chars.is_empty() || tx < cursor_x(0) || tx >= cursor_x(chars.len()) {
+            return None;
+        }
+        let at = (0..chars.len()).rev().find(|&i| cursor_x(i) <= tx)?;
+        core_tools::address::path_prefix_at(content.as_str(), chars[at].0)
+    }
+
+    /// The mouse cursor over the address bar at (x, y): the hand over a folder name while the bar is
+    /// not being edited, the text cursor everywhere else.
+    pub fn address_cursor_name(&self, editing: bool, x: f64, y: f64) -> &'static str {
+        if !editing && self.address_segment_at(x, y).is_some() {
+            "pointer"
+        } else {
+            "text"
+        }
     }
 
     /// Opens row `position`: a folder, an archive, a file, or a share of the listed server.
@@ -1408,6 +1476,9 @@ struct Pair {
     outer: gtk::Overlay,
     row: gtk::Paned,
     close_button: gtk::Button,
+    queue_button: gtk::Button,
+    /// Background tasks (copy, move, delete, archives) of this pair, one after another.
+    queue: Rc<TaskQueue>,
     left: Rc<Pane>,
     right: Rc<Pane>,
 }
@@ -1684,7 +1755,23 @@ impl Layout {
         row.set_vexpand(true);
         // Double click on the sash: back to 50:50.
         add_sash_reset(&row, |paned| paned.set_position(half_position(paned.width())));
-        let (strip, close_button) = self.pair_strip(&row);
+        let (strip, close_button, queue_button) = self.pair_strip(&row);
+        let queue = TaskQueue::new(self.state.clone());
+        {
+            // The button shows when tasks are active.
+            let (button, weak_queue) = (queue_button.clone(), Rc::downgrade(&queue));
+            queue.connect_changed(move || {
+                let Some(queue) = weak_queue.upgrade() else { return };
+                let active = queue.active_count();
+                if active > 0 {
+                    button.add_css_class("suggested-action");
+                    button.set_tooltip_text(Some(&format!("Task queue ({active} active)")));
+                } else {
+                    button.remove_css_class("suggested-action");
+                    button.set_tooltip_text(Some("Task queue"));
+                }
+            });
+        }
         self.add_pair_menu_gesture(&row, row.upcast_ref(), true);
         let outer = gtk::Overlay::new();
         outer.set_child(Some(&row));
@@ -1708,19 +1795,19 @@ impl Layout {
             let height = natural.min(overlay.height()).max(1);
             Some(gdk::Rectangle::new(gap_x, (overlay.height() - height) / 2, gap, height))
         });
-        Pair { outer, row, close_button, left, right }
+        Pair { outer, row, close_button, queue_button, queue, left, right }
     }
 
     /// The buttons on the sash of a pair: copy and move in both directions, a new pair above or
     /// below, and closing the pair. They never take the keyboard focus, so Tab keeps cycling panes.
-    fn pair_strip(self: &Rc<Self>, row: &gtk::Paned) -> (gtk::Box, gtk::Button) {
+    fn pair_strip(self: &Rc<Self>, row: &gtk::Paned) -> (gtk::Box, gtk::Button, gtk::Button) {
         let strip = gtk::Box::new(gtk::Orientation::Vertical, 2);
         strip.add_css_class("pair-strip");
         strip.set_valign(gtk::Align::Center);
-        let button = |icons: [&str; 2], tip: &str| {
+        let button = |icons: &[&str], tip: &str| {
             let content = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             content.set_halign(gtk::Align::Center);
-            for name in icons {
+            for name in icons.iter().copied() {
                 let image = gtk::Image::from_icon_name(name);
                 image.set_pixel_size(14);
                 content.append(&image);
@@ -1735,18 +1822,20 @@ impl Layout {
             b
         };
         let wire = |b: &gtk::Button, f: fn(&Rc<Layout>, usize)| self.connect_pair_action(row, b, f);
-        wire(&button(["edit-copy-symbolic", "go-next-symbolic"], "Copy to the right pane (F5)"), |l, i| l.pair_transfer(i, 0, "copy"));
-        wire(&button(["go-previous-symbolic", "edit-copy-symbolic"], "Copy to the left pane (F5)"), |l, i| l.pair_transfer(i, 1, "copy"));
-        wire(&button(["go-jump-symbolic", "go-next-symbolic"], "Move to the right pane (F6)"), |l, i| l.pair_transfer(i, 0, "move"));
-        wire(&button(["go-previous-symbolic", "go-jump-symbolic"], "Move to the left pane (F6)"), |l, i| l.pair_transfer(i, 1, "move"));
+        wire(&button(&["edit-copy-symbolic", "go-next-symbolic"], "Copy to the right pane (F5)"), |l, i| l.pair_transfer(i, 0, "copy"));
+        wire(&button(&["go-previous-symbolic", "edit-copy-symbolic"], "Copy to the left pane (F5)"), |l, i| l.pair_transfer(i, 1, "copy"));
+        wire(&button(&["go-jump-symbolic", "go-next-symbolic"], "Move to the right pane (F6)"), |l, i| l.pair_transfer(i, 0, "move"));
+        wire(&button(&["go-previous-symbolic", "go-jump-symbolic"], "Move to the left pane (F6)"), |l, i| l.pair_transfer(i, 1, "move"));
+        let queue_button = button(&["view-list-symbolic"], "Task queue");
+        wire(&queue_button, |l, i| l.pair_queue(i));
         strip.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        wire(&button(["list-add-symbolic", "go-up-symbolic"], PAIR_ABOVE), |l, i| l.pair_add(i, true));
-        wire(&button(["list-add-symbolic", "go-down-symbolic"], PAIR_BELOW), |l, i| l.pair_add(i, false));
-        let close = button(["window-close-symbolic", "view-dual-symbolic"], PAIR_CLOSE);
+        wire(&button(&["list-add-symbolic", "go-up-symbolic"], PAIR_ABOVE), |l, i| l.pair_add(i, true));
+        wire(&button(&["list-add-symbolic", "go-down-symbolic"], PAIR_BELOW), |l, i| l.pair_add(i, false));
+        let close = button(&["window-close-symbolic", "view-dual-symbolic"], PAIR_CLOSE);
         wire(&close, |l, i| l.pair_close(i));
         // Right click on the strip: the same pair actions as a menu.
         self.add_pair_menu_gesture(row, strip.upcast_ref(), false);
-        (strip, close)
+        (strip, close, queue_button)
     }
 
     /// Makes `button` run `f(layout, index of the pair of `row`)` when clicked, after the click
@@ -1815,6 +1904,27 @@ impl Layout {
             glib::idle_add_local_once(move || popover.unparent());
         });
         popover.popup();
+    }
+
+    /// Strip button: the task queue of pair `index`.
+    fn pair_queue(self: &Rc<Self>, index: usize) {
+        let (queue, button) = {
+            let rows = self.rows.borrow();
+            let Some(pair) = rows.get(index) else { return };
+            (pair.queue.clone(), pair.queue_button.clone())
+        };
+        queue.show_popover(self.root.upcast_ref(), button.upcast_ref());
+    }
+
+    /// The task queue of the pair that pane `pane_index` belongs to.
+    pub fn queue_for_pane(&self, pane_index: usize) -> Rc<TaskQueue> {
+        let rows = self.rows.borrow();
+        rows[(pane_index / 2).min(rows.len() - 1)].queue.clone()
+    }
+
+    /// Waiting and running tasks of all pairs.
+    pub fn active_task_count(&self) -> usize {
+        self.rows.borrow().iter().map(|p| p.queue.active_count()).sum()
     }
 
     /// Strip button: copy or move from the pane on `side` (0 = left) to the other one.
@@ -1992,6 +2102,12 @@ impl Layout {
     /// Removes pair `index`. The last pair cannot be removed.
     pub fn close_pair(self: &Rc<Self>, index: usize) -> bool {
         if self.rows.borrow().len() <= 1 || index >= self.rows.borrow().len() {
+            return false;
+        }
+        if self.rows.borrow()[index].queue.active_count() > 0 {
+            if let Some(window) = self.root.root().and_then(|r| r.downcast::<gtk::ApplicationWindow>().ok()) {
+                ops_ui::show_info(&window, "Tasks are still running", "Wait for the tasks of this pair or cancel them (button on the sash), then close it.");
+            }
             return false;
         }
         // Tear the closed pair down while it is still part of the window: take the

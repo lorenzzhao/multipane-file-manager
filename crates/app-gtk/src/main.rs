@@ -8,6 +8,8 @@ mod clipboard;
 mod ops_ui;
 mod pane;
 mod places_ui;
+mod queue;
+mod settings_ui;
 mod screenshot;
 mod selftest;
 mod stress;
@@ -31,6 +33,7 @@ const SHORTCUTS_CONTROLLER: &str = "mpfm-shortcuts";
 enum Action {
     ToggleHidden,
     ParentDir,
+    Settings,
     ClipCopy,
     ClipCut,
     Paste,
@@ -116,7 +119,7 @@ const fn info(action: Action, name: &'static str, label: &'static str, menu: Men
     ActionInfo { action, name, label, menu, group }
 }
 
-const ACTIONS: [ActionInfo; 42] = [
+const ACTIONS: [ActionInfo; 43] = [
     // File
     info(Action::MakeDir, "make_dir", "New folder", Menu::File, 0),
     info(Action::Rename, "rename", "Rename", Menu::File, 0),
@@ -135,6 +138,7 @@ const ACTIONS: [ActionInfo; 42] = [
     info(Action::Pack, "pack", "Create zip archive...", Menu::File, 2),
     info(Action::Extract, "extract", "Extract archive", Menu::File, 2),
     info(Action::AddToArchive, "add_to_archive", "Add to zip archive...", Menu::File, 2),
+    info(Action::Settings, "settings", "Settings...", Menu::File, 3),
     info(Action::Quit, "quit", "Quit", Menu::File, 3),
     // View
     info(Action::ToggleHidden, "toggle_hidden", "Show hidden files", Menu::View, 0),
@@ -328,9 +332,13 @@ fn perform(action: Action, ctx: &ActionCtx) {
 
     match action {
         Action::ToggleHidden => {
-            ctx.state.show_hidden.set(!ctx.state.show_hidden.get());
+            let on = !ctx.state.show_hidden.get();
+            if let Err(message) = ctx.state.set_setting("show_hidden", on) {
+                ops_ui::show_error(window, &message);
+            }
             ctx.panes.iter().for_each(|p| p.refilter());
         }
+        Action::Settings => settings_ui::show(ctx),
         Action::ParentDir => src.go_parent(),
         Action::Back => src.go_history(-1),
         Action::Forward => src.go_history(1),
@@ -399,7 +407,15 @@ fn perform(action: Action, ctx: &ActionCtx) {
                 tools_ui::extract(ctx)
             }
         }
-        Action::Quit => window.close(),
+        Action::Quit => {
+            let running = ctx.layout.active_task_count();
+            if running == 0 {
+                window.close();
+            } else {
+                let win = window.clone();
+                ops_ui::confirm(window, "Tasks are still running", &format!("{running} copy/move/delete task(s) are not finished. Quit anyway?"), "Quit", move || win.close());
+            }
+        }
         Action::Shortcuts => show_shortcuts(ctx),
         Action::About => show_about(window),
         Action::AddToArchive => {
@@ -448,7 +464,7 @@ fn perform(action: Action, ctx: &ActionCtx) {
                 return;
             }
             let cwd = src.cwd.borrow().clone();
-            ops_ui::run(window, OpKind::Trash, sources, cwd, Conflict::Skip, false);
+            ops_ui::run(window, &ctx.queue(), OpKind::Trash, sources, cwd, Conflict::Skip, false);
         }
         Action::Delete => {
             let sources = src.selected_paths();
@@ -466,12 +482,13 @@ fn perform(action: Action, ctx: &ActionCtx) {
             }
             let detail = format!("{}\n\nThis cannot be undone.", detail.join("\n"));
             let win = window.clone();
+            let queue = ctx.queue();
             ops_ui::confirm(
                 window,
                 &format!("Permanently delete {} item(s)?", sources.len()),
                 &detail,
                 "Delete",
-                move || ops_ui::run(&win, OpKind::Delete, sources, cwd, Conflict::Skip, false),
+                move || ops_ui::run(&win, &queue, OpKind::Delete, sources, cwd, Conflict::Skip, false),
             );
         }
     }
@@ -572,8 +589,9 @@ fn transfer_paths(ctx: &ActionCtx, kind: OpKind, sources: Vec<PathBuf>, dest: Pa
         .map(|name| name.to_string_lossy().into_owned())
         .collect();
     let win = ctx.window.clone();
-    let verify = ctx.state.config.verify_after_copy;
-    let start = move |conflict: Conflict| ops_ui::run(&win, kind, sources, dest, conflict, verify);
+    let verify = ctx.state.verify_after_copy.get();
+    let queue = ctx.queue();
+    let start = move |conflict: Conflict| ops_ui::run(&win, &queue, kind, sources, dest, conflict, verify);
     if conflicts.is_empty() {
         start(Conflict::Skip);
     } else {

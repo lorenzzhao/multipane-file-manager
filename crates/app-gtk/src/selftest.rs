@@ -213,13 +213,13 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         }));
     }
     {
-        let (window, dir) = (ctx.window.clone(), dir.clone());
+        let (window, dir, queue) = (ctx.window.clone(), dir.clone(), ctx.layout.queue_for_pane(0));
         let mut started = false;
         steps.push_back(step("copy with verify", 80, move |r| {
             let target = dir.join("dest/A.txt");
             if !started {
                 started = true;
-                ops_ui::run(&window, OpKind::Copy, vec![dir.join("A.txt")], dir.join("dest"), Conflict::Skip, true);
+                ops_ui::run(&window, &queue, OpKind::Copy, vec![dir.join("A.txt")], dir.join("dest"), Conflict::Skip, true);
                 return false;
             }
             match fs::read_to_string(&target) {
@@ -418,6 +418,136 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             tab.activate_row(0);
             r.check("activating .. goes one level up", *tab.cwd.borrow() == dir, || format!("{:?}", tab.cwd.borrow()));
             true
+        }));
+    }
+    {
+        // The mouse cursor over the address bar: a hand over a folder name, the text cursor elsewhere.
+        let (layout, window) = (layout.clone(), window.clone());
+        steps.push_back(step("address cursor", 1, move |r| {
+            let content = window.child().expect("content");
+            let (w, h) = window.default_size();
+            for _ in 0..2 {
+                content.allocate(w, h, -1, None);
+            }
+            let tab = layout.panes()[0].current();
+            let Some(text) = tab.address.delegate().and_downcast::<gtk::Text>() else { return true };
+            let origin = text.compute_bounds(&tab.address).map_or(0.0, |b| f64::from(b.x()));
+            let over_name = origin + f64::from(text.compute_cursor_extents(3).0.x()) + 1.0;
+            let past_end = origin + f64::from(text.width()) + 50.0;
+            r.check("the address bar shows a hand over a folder name", tab.address_cursor_name(false, over_name, 5.0) == "pointer", || "no hand".into());
+            r.check("... but the text cursor while editing", tab.address_cursor_name(true, over_name, 5.0) == "text", || "hand while editing".into());
+            r.check("... and the text cursor beside the text", tab.address_cursor_name(false, past_end, 5.0) == "text", || "hand beside the text".into());
+            true
+        }));
+    }
+    {
+        // The Settings window and the settings file.
+        let (state, make_ctx) = (state.clone(), make_ctx.clone());
+        steps.push_back(step("settings", 1, move |r| {
+            perform(Action::Settings, &make_ctx(0));
+            let open = gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok()).any(|w| w.title().is_some_and(|t| t == "Settings"));
+            r.check("Ctrl+, opens the Settings window", open, || "no window".into());
+            let saved = state.set_setting("verify_after_copy", true).is_ok() && state.set_setting("auto_hide_progress", true).is_ok();
+            let path = core_config::Config::default_path().expect("settings path");
+            let loaded = core_config::Config::load(&path).expect("settings file");
+            r.check("a changed setting is saved in settings.toml", saved && loaded.verify_after_copy && loaded.auto_hide_progress, || format!("{loaded:?}"));
+            r.check("... and applies at once", state.verify_after_copy.get() && state.setting("auto_hide_progress"), || "not applied".into());
+            let _ = state.set_setting("verify_after_copy", false);
+            let _ = state.set_setting("auto_hide_progress", false);
+            for w in gtk::Window::list_toplevels() {
+                if let Ok(w) = w.downcast::<gtk::Window>() {
+                    if w.title().is_some_and(|t| t == "Settings") {
+                        w.destroy();
+                    }
+                }
+            }
+            true
+        }));
+    }
+    {
+        // The task queue of a pair: one task after another, cancel while waiting, auto-hide.
+        let (layout, window, state, dir) = (layout.clone(), window.clone(), state.clone(), dir.clone());
+        let done_count: Rc<std::cell::Cell<u32>> = Rc::default();
+        let mut phase = 0;
+        let mut ticks = 0;
+        let slow = |ms: u64| -> ops_ui::Job {
+            Box::new(move |cancel: &AtomicBool, _report: &mut dyn FnMut(&core_ops::Progress)| {
+                let start = std::time::Instant::now();
+                while start.elapsed() < Duration::from_millis(ms) && !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    Err(core_ops::OpError::Cancelled)
+                } else {
+                    Ok(core_ops::Summary::default())
+                }
+            })
+        };
+        let titled = |title: &str| gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok()).any(|w| w.title().is_some_and(|t| t == title));
+        steps.push_back(step("task queue", 120, move |r| {
+            let queue = layout.queue_for_pane(0);
+            let states = |q: &crate::queue::TaskQueue| q.views().iter().map(|v| v.state).collect::<Vec<_>>();
+            use crate::queue::TaskState::{Cancelled, Done, Running, Waiting};
+            match phase {
+                0 => {
+                    queue.clear_finished(); // the earlier copy test left a finished task
+                    state.auto_hide_progress.set(true);
+                    for (title, ms) in [("queue task A", 300), ("queue task B", 100), ("queue task C", 100)] {
+                        let done_count = done_count.clone();
+                        queue.submit(&window, title, slow(ms), move |_| done_count.set(done_count.get() + 1));
+                    }
+                    r.check("the first task runs, the next ones wait", states(&queue) == [Running, Waiting, Waiting], || format!("{:?}", states(&queue)));
+                    r.check("with auto-hide on no progress window opens", !titled("queue task A"), || "window open".into());
+                    let id_c = queue.views()[2].id;
+                    queue.cancel(id_c);
+                    r.check("a waiting task can be cancelled", states(&queue)[2] == Cancelled, || format!("{:?}", states(&queue)));
+                    phase = 1;
+                    false
+                }
+                1 => {
+                    if states(&queue).first() != Some(&Done) {
+                        return false;
+                    }
+                    r.check("when a task ends the next one starts", states(&queue)[1] == Running, || format!("{:?}", states(&queue)));
+                    phase = 2;
+                    false
+                }
+                2 => {
+                    if states(&queue)[1] != Done {
+                        return false;
+                    }
+                    r.check("finished tasks call their completion code, cancelled waiting ones do not", done_count.get() == 2, || format!("{} completions", done_count.get()));
+                    state.auto_hide_progress.set(false);
+                    queue.submit(&window, "queue task D", slow(2000), |_| {});
+                    r.check("with auto-hide off the progress window opens", titled("queue task D"), || "no window".into());
+                    // A pair with tasks cannot be closed.
+                    layout.add_pair_below(0, dir.clone(), dir.clone());
+                    let q1 = layout.queue_for_pane(2);
+                    q1.submit(&window, "queue task E", slow(2000), |_| {});
+                    let pairs = layout.pair_count();
+                    r.check("a pair with a running task is not closed", !layout.close_pair(1) && layout.pair_count() == pairs, || format!("{} pairs before, {} after", pairs, layout.pair_count()));
+                    for v in q1.views() {
+                        q1.cancel(v.id);
+                    }
+                    for v in queue.views() {
+                        queue.cancel(v.id);
+                    }
+                    phase = 3;
+                    ticks = 0;
+                    false
+                }
+                _ => {
+                    ticks += 1;
+                    let busy = layout.active_task_count();
+                    if busy > 0 && ticks < 100 {
+                        return false;
+                    }
+                    r.check("cancelled running tasks end", busy == 0, || format!("{busy} still active"));
+                    r.check("the progress window closes when the task ends", !titled("queue task D"), || "window left".into());
+                    layout.close_pair(1);
+                    true
+                }
+            }
         }));
     }
     {
