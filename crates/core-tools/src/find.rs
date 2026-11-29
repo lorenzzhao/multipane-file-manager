@@ -169,7 +169,7 @@ mod tests {
     fn run(root: &Path, q: &Query) -> Vec<String> {
         let mut found = Vec::new();
         find(root, q, &AtomicBool::new(false), &mut |p| {
-            found.push(p.strip_prefix(root).unwrap().to_string_lossy().into_owned())
+            found.push(p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/")) // same text on every platform
         })
         .unwrap();
         found.sort();

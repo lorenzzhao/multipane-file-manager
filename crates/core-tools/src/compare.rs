@@ -222,7 +222,7 @@ mod tests {
         compare_dirs(l, r, by_content, &AtomicBool::new(false))
             .unwrap()
             .into_iter()
-            .map(|d| (d.rel.to_string_lossy().into_owned(), d.kind))
+            .map(|d| (d.rel.to_string_lossy().replace('\\', "/"), d.kind)) // same text on every platform
             .collect()
     }
 
