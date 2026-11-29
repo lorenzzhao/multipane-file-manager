@@ -92,7 +92,8 @@ sort "$OWNERS" | uniq -c | sort -rn | while read -r count pkg; do
         rel=${f#*share/licenses/}
         mkdir -p "$PKG/licenses/$(dirname "$rel")" && cp "$f" "$PKG/licenses/$rel" && found=1
     done < <(pacman -Ql "$pkg" | awk '{print $2}' | grep '/share/licenses/' || true)
-    [ "$found" = 1 ] || echo "$pkg" >> "$OUT/missing-licenses.txt"
+    # No license file installed: fall back to the standard text of the declared license.
+    [ "$found" = 1 ] || python3 packaging/windows/fallback_licenses.py "$lic" "$PKG/licenses/$pkg" || echo "$pkg" >> "$OUT/missing-licenses.txt"
 done
 cat >> "$BUNDLED" <<'NOTE'
 
