@@ -4,6 +4,7 @@
 //! Folder listing uses GTK's `DirectoryList`; long-running work goes
 //! through `core-ops` / `core-tools` on a worker thread.
 
+mod clipboard;
 mod ops_ui;
 mod pane;
 mod places_ui;
@@ -30,6 +31,11 @@ const SHORTCUTS_CONTROLLER: &str = "mpfm-shortcuts";
 enum Action {
     ToggleHidden,
     ParentDir,
+    ClipCopy,
+    ClipCut,
+    Paste,
+    CopyPath,
+    SelectAll,
     Back,
     Forward,
     FocusAddress,
@@ -107,13 +113,18 @@ const fn info(action: Action, name: &'static str, label: &'static str, menu: Men
     ActionInfo { action, name, label, menu, group }
 }
 
-const ACTIONS: [ActionInfo; 37] = [
+const ACTIONS: [ActionInfo; 42] = [
     // File
     info(Action::MakeDir, "make_dir", "New folder", Menu::File, 0),
     info(Action::Rename, "rename", "Rename", Menu::File, 0),
     info(Action::MultiRename, "multi_rename", "Multi-rename...", Menu::File, 0),
     info(Action::View, "view", "View file", Menu::File, 0),
     info(Action::OpenWith, "open_with", "Open with...", Menu::File, 0),
+    info(Action::ClipCut, "clip_cut", "Cut", Menu::File, 5),
+    info(Action::ClipCopy, "clip_copy", "Copy", Menu::File, 5),
+    info(Action::Paste, "paste", "Paste", Menu::File, 5),
+    info(Action::CopyPath, "copy_path", "Copy path", Menu::File, 5),
+    info(Action::SelectAll, "select_all", "Select all", Menu::File, 5),
     info(Action::Copy, "copy", "Copy to other pane", Menu::File, 1),
     info(Action::Move, "move", "Move to other pane", Menu::File, 1),
     info(Action::Trash, "delete", "Move to trash", Menu::File, 1),
@@ -208,6 +219,12 @@ fn active_pane(window: &gtk::ApplicationWindow, panes: &[Rc<Pane>]) -> Option<us
 /// and Shift+key belong to the text field.
 fn binding_allowed_while_typing(key: gdk::Key, modifiers: gdk::ModifierType) -> bool {
     let command = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK;
+    // Ctrl+C/X/V/A in a text field belong to the field (copy, cut, paste, select all of the text).
+    if modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+        && matches!(key.to_lower(), gdk::Key::c | gdk::Key::x | gdk::Key::v | gdk::Key::a)
+    {
+        return false;
+    }
     if modifiers.intersects(command) {
         return true;
     }
@@ -299,6 +316,8 @@ fn perform(action: Action, ctx: &ActionCtx) {
             | Action::Checksum
             | Action::Find
             | Action::Compare
+            | Action::ClipCut
+            | Action::Paste
     );
     if needs_folder && (src.is_virtual() || dst.is_virtual()) {
         return ops_ui::show_info(window, "Open a share first", "A pane lists the shares of a server. Open one of them (Enter) to work with its files.");
@@ -335,6 +354,20 @@ fn perform(action: Action, ctx: &ActionCtx) {
                 panes[target].current().view.grab_focus();
             }
         }
+        Action::ClipCopy => clipboard::copy_files(&src.selected_paths(), false),
+        Action::ClipCut => {
+            if !refuse_in_archive_view(ctx, &src, "Cutting") {
+                clipboard::copy_files(&src.selected_paths(), true);
+            }
+        }
+        Action::CopyPath => {
+            let text = src.selected_paths().iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n");
+            if !text.is_empty() {
+                clipboard::copy_text(&text);
+            }
+        }
+        Action::SelectAll => src.select_all(),
+        Action::Paste => paste(ctx, &src),
         Action::Copy => transfer(ctx, OpKind::Copy, &src, &dst),
         Action::Move => transfer(ctx, OpKind::Move, &src, &dst),
         Action::NewTab => ctx.panes[ctx.active].add_tab(src.cwd.borrow().clone()),
@@ -483,6 +516,26 @@ fn show_shortcuts(ctx: &ActionCtx) {
     win.present();
 }
 
+/// Ctrl+V: copy or move (after Ctrl+X) the files on the clipboard into the folder of `dst`.
+fn paste(ctx: &ActionCtx, dst: &Rc<Tab>) {
+    let dest = dst.cwd.borrow().clone();
+    if refuse_in_archive_view(ctx, dst, "Pasting into it") {
+        return;
+    }
+    let (window, layout, state, active) = (ctx.window.clone(), ctx.layout.clone(), ctx.state.clone(), ctx.active);
+    clipboard::read_files(move |files, cut| {
+        let ctx = ActionCtx::new(window.clone(), &layout, &state, active);
+        if files.iter().all(|f| f.parent() == Some(dest.as_path())) {
+            return ops_ui::show_info(&window, "Already in this folder", "The files on the clipboard are already here.");
+        }
+        let kind = if cut { OpKind::Move } else { OpKind::Copy };
+        transfer_paths(&ctx, kind, files, dest.clone());
+        if cut {
+            clipboard::clear();
+        }
+    });
+}
+
 /// Copy or move the selection of `src` into the folder shown in `dst`.
 fn transfer(ctx: &ActionCtx, kind: OpKind, src: &Tab, dst: &Tab) {
     let sources = src.selected_paths();
@@ -504,6 +557,11 @@ fn transfer(ctx: &ActionCtx, kind: OpKind, src: &Tab, dst: &Tab) {
             "Open a different folder in the other pane, then try again.",
         );
     }
+    transfer_paths(ctx, kind, sources, dest);
+}
+
+/// Copies or moves `sources` into `dest`, asking what to do about files that exist there.
+fn transfer_paths(ctx: &ActionCtx, kind: OpKind, sources: Vec<PathBuf>, dest: PathBuf) {
     let conflicts: Vec<String> = sources
         .iter()
         .filter_map(|s| s.file_name())
@@ -729,6 +787,11 @@ mod tests {
         assert!(binding_allowed_while_typing(gdk::Key::l, ctrl));
         assert!(binding_allowed_while_typing(gdk::Key::t, ctrl));
         assert!(binding_allowed_while_typing(gdk::Key::F5, none));
+        // Ctrl+C/X/V/A are the text field's own copy, cut, paste and select-all.
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+        assert!(!binding_allowed_while_typing(gdk::Key::c, ctrl));
+        assert!(!binding_allowed_while_typing(gdk::Key::V, ctrl | gdk::ModifierType::SHIFT_MASK));
+        assert!(binding_allowed_while_typing(gdk::Key::n, ctrl));
         assert!(binding_allowed_while_typing(gdk::Key::F8, gdk::ModifierType::SHIFT_MASK));
     }
 

@@ -21,7 +21,8 @@ Panes come in left/right pairs; pairs are stacked vertically (up to 8).
   with background progress, cancel, skip / keep both / overwrite, and optional
   verify-after-copy (SHA-256)
 - Quick filter (Ctrl+F) and type-ahead (just type a name)
-- Bookmarks, recent folders, mounted devices
+- Favorites (star menu and Ctrl+B manager, reorderable), recent folders, mounted devices
+- File and folder icons; right-click menu on files; Ctrl+C / Ctrl+X / Ctrl+V with the desktop clipboard (works with other file managers)
 - SFTP / SMB / FTP via GVfs (see Requirements)
 - Zip, 7z and tar archives: Enter browses them (read-only copy), extract; create a zip or add files to an existing zip
 - Find files by name pattern, content and size
@@ -68,6 +69,7 @@ mount dialog; never put one in the address.
 | Ctrl+Q | quit |
 | Ctrl+L | edit the address bar of the current pane (Tab completes: one match is completed, several first extend to the common prefix, then Tab / Shift+Tab step through them; typing starts over) |
 | Double click on a sash | left/right: back to 50:50; between rows: the two neighbouring panes get equal height |
+| Ctrl+C / Ctrl+X / Ctrl+V | copy / cut / paste files (desktop clipboard) |
 | Ctrl+H | toggle hidden files |
 | Ctrl+F | quick filter (Esc closes) |
 | F5 / F6 | copy / move selection to the other pane of the same pair |

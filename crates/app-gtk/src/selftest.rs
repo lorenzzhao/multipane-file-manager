@@ -83,8 +83,9 @@ fn double_click_sash(paned: &gtk::Paned) -> bool {
 
 /// The first button below `root` whose tooltip starts with `tip`.
 fn find_button(root: &gtk::Widget, tip: &str) -> Option<gtk::Button> {
-    let mut stack = vec![root.clone()];
-    while let Some(w) = stack.pop() {
+    // Breadth first, in tree order: the first match is the first button on screen.
+    let mut queue = VecDeque::from([root.clone()]);
+    while let Some(w) = queue.pop_front() {
         if let Ok(b) = w.clone().downcast::<gtk::Button>() {
             if b.tooltip_text().is_some_and(|t| t.starts_with(tip)) {
                 return Some(b);
@@ -93,7 +94,7 @@ fn find_button(root: &gtk::Widget, tip: &str) -> Option<gtk::Button> {
         let mut child = w.first_child();
         while let Some(c) = child {
             child = c.next_sibling();
-            stack.push(c);
+            queue.push_back(c);
         }
     }
     None
@@ -319,6 +320,97 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             }
             r.check("two rows get equal height (divider in the middle)", (dividers[0] - height / 2).abs() <= 2, || format!("{} of {height}", dividers[0]));
             r.check("the new pair's divider starts in the middle", (splits[1] - (width - crate::pane::PAIR_SASH) / 2).abs() <= 2, || format!("{} of {width}", splits[1]));
+            true
+        }));
+    }
+    {
+        // Ctrl+C / Ctrl+X put the selected files on the clipboard (copy or cut); reading it gives them back.
+        let (layout, make_ctx) = (layout.clone(), make_ctx.clone());
+        let result: Rc<std::cell::RefCell<Vec<(Vec<PathBuf>, bool)>>> = Rc::default();
+        let mut phase = 0;
+        let mut ticks = 0;
+        steps.push_back(step("clipboard", 60, move |r| {
+            let tab = layout.panes()[0].current();
+            match phase {
+                0 | 2 => {
+                    tab.select_all();
+                    let cut = phase == 2;
+                    perform(if cut { Action::ClipCut } else { Action::ClipCopy }, &make_ctx(0));
+                    let result = result.clone();
+                    crate::clipboard::read_files(move |files, cut| result.borrow_mut().push((files, cut)));
+                    phase += 1;
+                    ticks = 0;
+                    false
+                }
+                _ => {
+                    ticks += 1;
+                    let got = result.borrow().len();
+                    if got < (phase as usize + 1) / 2 && ticks < 40 {
+                        return false;
+                    }
+                    let selected = tab.selected_paths();
+                    let (files, cut) = result.borrow().last().cloned().unwrap_or_default();
+                    let mut a = files.clone();
+                    let mut b = selected.clone();
+                    a.sort();
+                    b.sort();
+                    let expect_cut = phase == 3;
+                    r.check(
+                        if expect_cut { "Ctrl+X puts the selected files on the clipboard as cut" } else { "Ctrl+C puts the selected files on the clipboard as copy" },
+                        !a.is_empty() && a == b && cut == expect_cut,
+                        || format!("{} files read, {} selected, cut={cut}", files.len(), selected.len()),
+                    );
+                    if phase == 1 {
+                        phase = 2;
+                        false
+                    } else {
+                        true
+                    }
+                }
+            }
+        }));
+    }
+    {
+        // Favorites can be reordered in the star menu; the file menu has the clipboard entries.
+        let (layout, state, dir) = (layout.clone(), state.clone(), dir.clone());
+        steps.push_back(step("favorites order and file menu", 1, move |r| {
+            let pane = layout.panes()[0].clone();
+            {
+                let mut b = state.bookmarks.borrow_mut();
+                b.bookmarks.clear();
+                b.add("/tmp/mpfm-fav-a");
+                b.add("/tmp/mpfm-fav-b");
+            }
+            let popover = pane.favorites_popover();
+            let first_down = popover.child().and_then(|c| find_button(&c, "Move down"));
+            if let Some(button) = first_down {
+                button.emit_clicked();
+            }
+            let order = state.bookmarks.borrow().bookmarks.clone();
+            r.check("'Move down' in the star menu reorders the favorites", order == ["/tmp/mpfm-fav-b", "/tmp/mpfm-fav-a"], || format!("{order:?}"));
+            state.bookmarks.borrow_mut().bookmarks.clear();
+
+            let tab = pane.current();
+            tab.navigate(dir.clone());
+            tab.row_menu(Some(0), tab.view.upcast_ref(), 5.0, 5.0);
+            let mut labels = Vec::new();
+            let mut child = tab.root.first_child();
+            while let Some(c) = child {
+                child = c.next_sibling();
+                if let Ok(p) = c.downcast::<gtk::Popover>() {
+                    let mut item = p.child().and_then(|b| b.first_child());
+                    while let Some(i) = item {
+                        item = i.next_sibling();
+                        if let Ok(b) = i.downcast::<gtk::Button>() {
+                            labels.extend(b.label().map(|l| l.to_string()));
+                        }
+                        // popdown below: nothing else to do with the popover
+                    }
+                    p.popdown();
+                }
+            }
+            let has = |t: &str| labels.iter().any(|l| l == t);
+            r.check("the file menu offers Cut, Copy, Paste and Rename", has("Cut") && has("Copy") && has("Paste") && has("Rename"), || format!("{labels:?}"));
             true
         }));
     }

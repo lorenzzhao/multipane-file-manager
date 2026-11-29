@@ -47,43 +47,107 @@ pub fn add_bookmark(ctx: &ActionCtx) {
     }
 }
 
-/// Ctrl+B: bookmarks and recent folders. Enter opens, Delete removes a bookmark.
+/// Ctrl+B: the favorites manager. Bookmarks can be opened (Enter or double click), moved up and
+/// down (the buttons, or Alt+Up / Alt+Down) and removed (the button, or Delete); below them the
+/// recent folders.
 pub fn bookmarks_dialog(ctx: &ActionCtx) {
     let tab = ctx.src();
     let state = ctx.state.clone();
-    let win = ops_ui::dialog_window(&ctx.window, "Bookmarks", 480, 520, false);
+    let win = ops_ui::dialog_window(&ctx.window, "Favorites", 560, 560, false);
     let list = gtk::ListBox::new();
-    // Row index -> (is_bookmark, folder); headers are None.
+    // Row index -> (is_bookmark, folder); headers and placeholders are None.
     let entries: Rc<RefCell<Vec<Option<(bool, String)>>>> = Rc::default();
+    // The rebuild function is needed by the buttons it creates: held weakly to avoid a cycle.
+    let holder: Rc<RefCell<Option<std::rc::Weak<dyn Fn()>>>> = Rc::default();
 
     let rebuild: Rc<dyn Fn()> = {
-        let (list, entries, state) = (list.clone(), entries.clone(), state.clone());
+        let (list, entries, state, holder) = (list.clone(), entries.clone(), state.clone(), holder.clone());
         Rc::new(move || {
+            let selected = list.selected_row().map(|r| r.index());
             while let Some(child) = list.first_child() {
                 list.remove(&child);
             }
             let mut entries = entries.borrow_mut();
             entries.clear();
             let data = state.bookmarks.borrow();
-            let sections = [("Bookmarks", true, &data.bookmarks), ("Recent folders", false, &data.recent)];
-            for (title, is_bookmark, folders) in sections {
-                list.append(&header_row(title));
+            let again = {
+                let holder = holder.clone();
+                move || {
+                    let rebuild = holder.borrow().as_ref().and_then(|w| w.upgrade());
+                    if let Some(rebuild) = rebuild {
+                        glib::idle_add_local_once(move || rebuild());
+                    }
+                }
+            };
+            list.append(&header_row("Favorites"));
+            entries.push(None);
+            if data.bookmarks.is_empty() {
+                let row = gtk::ListBoxRow::new();
+                row.set_child(Some(&row_label("(none: Ctrl+D adds the current folder)", false)));
+                row.set_activatable(false);
+                row.set_selectable(false);
+                list.append(&row);
                 entries.push(None);
-                if folders.is_empty() {
-                    let row = gtk::ListBoxRow::new();
-                    row.set_child(Some(&row_label("(none)", false)));
-                    row.set_activatable(false);
-                    row.set_selectable(false);
-                    list.append(&row);
-                    entries.push(None);
+            }
+            let count = data.bookmarks.len();
+            for (index, folder) in data.bookmarks.iter().enumerate() {
+                let line = gtk::Box::new(gtk::Orientation::Horizontal, 2);
+                let label = row_label(&core_tools::address::display_address(std::path::Path::new(folder)), false);
+                label.set_hexpand(true);
+                label.set_tooltip_text(Some(folder));
+                line.append(&label);
+                for (icon, tip, enabled, action) in [
+                    ("go-up-symbolic", "Move up (Alt+Up)", index > 0, Some(-1isize)),
+                    ("go-down-symbolic", "Move down (Alt+Down)", index + 1 < count, Some(1)),
+                    ("edit-delete-symbolic", "Remove from the favorites (Delete)", true, None),
+                ] {
+                    let button = gtk::Button::from_icon_name(icon);
+                    button.add_css_class("flat");
+                    button.set_tooltip_text(Some(tip));
+                    button.set_sensitive(enabled);
+                    button.set_focusable(false);
+                    let (state, again) = (state.clone(), again.clone());
+                    button.connect_clicked(move |_| {
+                        match action {
+                            Some(delta) => {
+                                let to = (index as isize + delta).max(0) as usize;
+                                state.bookmarks.borrow_mut().move_bookmark(index, to);
+                            }
+                            None => {
+                                let folder = state.bookmarks.borrow().bookmarks.get(index).cloned();
+                                if let Some(folder) = folder {
+                                    state.bookmarks.borrow_mut().remove(&folder);
+                                }
+                            }
+                        }
+                        state.save_bookmarks();
+                        again();
+                    });
+                    line.append(&button);
                 }
-                for folder in folders {
-                    list.append(&row_label(folder, false));
-                    entries.push(Some((is_bookmark, folder.clone())));
-                }
+                list.append(&line);
+                entries.push(Some((true, folder.clone())));
+            }
+            list.append(&header_row("Recent folders"));
+            entries.push(None);
+            if data.recent.is_empty() {
+                let row = gtk::ListBoxRow::new();
+                row.set_child(Some(&row_label("(none)", false)));
+                row.set_activatable(false);
+                row.set_selectable(false);
+                list.append(&row);
+                entries.push(None);
+            }
+            for folder in &data.recent {
+                list.append(&row_label(&core_tools::address::display_address(std::path::Path::new(folder)), false));
+                entries.push(Some((false, folder.clone())));
+            }
+            if let Some(row) = selected.and_then(|i| list.row_at_index(i)) {
+                list.select_row(Some(&row));
             }
         })
     };
+    *holder.borrow_mut() = Some(Rc::downgrade(&rebuild));
     rebuild();
 
     {
@@ -91,7 +155,8 @@ pub fn bookmarks_dialog(ctx: &ActionCtx) {
         list.connect_row_activated(move |_, row| {
             let entry = entries.borrow().get(row.index() as usize).cloned().flatten();
             if let Some((_, folder)) = entry {
-                tab.navigate(PathBuf::from(folder));
+                let tab = tab.clone();
+                glib::idle_add_local_once(move || tab.open_text(&folder));
                 if let Some(win) = weak.upgrade() {
                     win.destroy();
                 }
@@ -101,23 +166,38 @@ pub fn bookmarks_dialog(ctx: &ActionCtx) {
     {
         let (list_in, entries, rebuild, state) = (list.clone(), entries.clone(), rebuild.clone(), state.clone());
         let keys = gtk::EventControllerKey::new();
-        keys.connect_key_pressed(move |_, key, _, _| {
-            if key != gtk::gdk::Key::Delete {
-                return glib::Propagation::Proceed;
-            }
+        keys.connect_key_pressed(move |_, key, _, modifiers| {
             let selected = list_in.selected_row().map(|r| r.index() as usize);
             let entry = selected.and_then(|i| entries.borrow().get(i).cloned().flatten());
-            if let Some((true, folder)) = entry {
-                state.bookmarks.borrow_mut().remove(&folder);
-                state.save_bookmarks();
-                rebuild();
+            let Some((true, folder)) = entry else { return glib::Propagation::Proceed };
+            let index = state.bookmarks.borrow().bookmarks.iter().position(|b| *b == folder);
+            let alt = modifiers.contains(gtk::gdk::ModifierType::ALT_MASK);
+            match (key, index) {
+                (gtk::gdk::Key::Delete, _) => {
+                    state.bookmarks.borrow_mut().remove(&folder);
+                }
+                (gtk::gdk::Key::Up, Some(i)) if alt && i > 0 => {
+                    state.bookmarks.borrow_mut().move_bookmark(i, i - 1);
+                }
+                (gtk::gdk::Key::Down, Some(i)) if alt => {
+                    state.bookmarks.borrow_mut().move_bookmark(i, i + 1);
+                }
+                _ => return glib::Propagation::Proceed,
+            }
+            state.save_bookmarks();
+            rebuild();
+            // Keep the moved favorite selected.
+            let moved = state.bookmarks.borrow().bookmarks.iter().position(|b| *b == folder);
+            if let Some(row) = moved.and_then(|i| list_in.row_at_index(i as i32 + 1)) {
+                list_in.select_row(Some(&row));
+                row.grab_focus();
             }
             glib::Propagation::Stop
         });
         list.add_controller(keys);
     }
 
-    let hint = gtk::Label::new(Some("Enter: open    Delete: remove bookmark    Ctrl+D: bookmark current folder"));
+    let hint = gtk::Label::new(Some("Enter: open    Alt+Up/Down: reorder    Delete: remove    Ctrl+D: add the current folder"));
     hint.add_css_class("dim-label");
     hint.set_margin_top(6);
     hint.set_margin_bottom(6);
@@ -128,6 +208,8 @@ pub fn bookmarks_dialog(ctx: &ActionCtx) {
     ops_ui::close_on_escape(&win);
     win.present();
     list.grab_focus();
+    // The window keeps the rebuild function alive as long as it is open.
+    win.connect_destroy(move |_| drop(rebuild.clone()));
 }
 
 enum Place {

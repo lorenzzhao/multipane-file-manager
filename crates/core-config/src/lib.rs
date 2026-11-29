@@ -88,6 +88,9 @@ impl Default for Config {
         let keybindings = [
             ("toggle_hidden", "<Control>h"),
             ("parent_dir", "BackSpace"),
+            ("clip_cut", "<Control>x"),
+            ("clip_copy", "<Control>c"),
+            ("paste", "<Control>v"),
             ("back", "<Alt>Left"),
             ("forward", "<Alt>Right"),
             ("switch_pane", "Tab"),
@@ -352,6 +355,17 @@ impl Bookmarks {
         self.bookmarks.retain(|b| b != folder);
     }
 
+    /// Moves the bookmark at `from` to position `to` (counted before the move; clamped to the
+    /// list). Returns false if `from` is not a bookmark.
+    pub fn move_bookmark(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.bookmarks.len() {
+            return false;
+        }
+        let item = self.bookmarks.remove(from);
+        self.bookmarks.insert(to.min(self.bookmarks.len()), item);
+        true
+    }
+
     /// Most recent first, no duplicates, capped.
     pub fn push_recent(&mut self, folder: &str) {
         self.recent.retain(|r| r != folder);
@@ -607,6 +621,22 @@ mod tests {
         assert_eq!(cache_base_from(&win, true), Some(PathBuf::from(abs)));
         // An empty HOME is no home.
         assert_eq!(home_dir_from(&env(&[("HOME", "")]), false), None);
+    }
+
+    #[test]
+    fn bookmarks_can_be_reordered() {
+        let mut b = Bookmarks::default();
+        for f in ["/a", "/b", "/c", "/d"] {
+            b.add(f);
+        }
+        assert!(b.move_bookmark(0, 2));
+        assert_eq!(b.bookmarks, ["/b", "/c", "/a", "/d"]);
+        assert!(b.move_bookmark(3, 0));
+        assert_eq!(b.bookmarks, ["/d", "/b", "/c", "/a"]);
+        assert!(b.move_bookmark(1, 99), "a target past the end goes last");
+        assert_eq!(b.bookmarks, ["/d", "/c", "/a", "/b"]);
+        assert!(!b.move_bookmark(4, 0));
+        assert_eq!(b.bookmarks.len(), 4);
     }
 
     #[test]

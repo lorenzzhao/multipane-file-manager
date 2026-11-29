@@ -164,7 +164,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>, out_dir: &Path) {
     let dialogs: [(&str, Action, &str, &str); 5] = [
         ("Find in", Action::Find, "2-find.png", "find"),
         ("Multi-rename", Action::MultiRename, "3-multi-rename.png", "rename"),
-        ("Bookmarks", Action::Bookmarks, "4-bookmarks.png", "bookmarks"),
+        ("Favorites", Action::Bookmarks, "4-bookmarks.png", "bookmarks"),
         ("budget.csv", Action::View, "5-viewer.png", "view"),
         ("Keyboard shortcuts", Action::Shortcuts, "7-shortcuts.png", "shortcuts"),
     ];

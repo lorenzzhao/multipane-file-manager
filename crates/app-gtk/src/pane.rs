@@ -11,7 +11,7 @@ use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 const ATTRIBUTES: &str = "standard::name,standard::display-name,standard::type,\
-standard::size,standard::is-hidden,time::modified";
+standard::size,standard::is-hidden,standard::fast-content-type,time::modified";
 
 /// State shared by all panes and dialogs.
 pub struct AppState {
@@ -243,9 +243,32 @@ impl Tab {
         view.set_hexpand(true);
         view.set_vexpand(true);
         view.set_show_row_separators(false);
-        view.append_column(&text_column("Name", true, |i| i.display_name().to_string()));
-        view.append_column(&text_column("Size", false, size_text));
-        view.append_column(&text_column("Modified", false, modified_text));
+        // Right click on a row (or on the empty area, position `None`) opens the file menu.
+        let tab_cell: Rc<RefCell<Weak<Tab>>> = Rc::default();
+        let on_context: Rc<dyn Fn(Option<u32>, &gtk::Widget, f64, f64)> = {
+            let tab_cell = tab_cell.clone();
+            Rc::new(move |position, anchor, x, y| {
+                if let Some(tab) = tab_cell.borrow().upgrade() {
+                    tab.row_menu(position, anchor, x, y);
+                }
+            })
+        };
+        view.append_column(&text_column("Name", true, true, |i| i.display_name().to_string(), on_context.clone()));
+        view.append_column(&text_column("Size", false, false, size_text, on_context.clone()));
+        view.append_column(&text_column("Modified", false, false, modified_text, on_context.clone()));
+        {
+            // The empty area below the rows (rows claim their own clicks).
+            let click = gtk::GestureClick::new();
+            click.set_button(gdk::BUTTON_SECONDARY);
+            let on_context = on_context.clone();
+            click.connect_pressed(move |gesture, _, x, y| {
+                if let Some(widget) = gesture.widget() {
+                    gesture.set_state(gtk::EventSequenceState::Claimed);
+                    on_context(None, &widget, x, y);
+                }
+            });
+            view.add_controller(click);
+        }
         add_type_ahead(&view, &selection);
 
         let address = gtk::Entry::new();
@@ -299,22 +322,13 @@ impl Tab {
             completing: Cell::new(false),
         });
         tab.address.set_text(&core_tools::address::display_address(&start));
+        *tab_cell.borrow_mut() = Rc::downgrade(&tab);
 
         // Enter / double click opens a folder, an archive or a file.
         let weak = Rc::downgrade(&tab);
-        tab.view.connect_activate(move |view, position| {
-            let Some(tab) = weak.upgrade() else { return };
-            let info = view.model().and_then(|m| m.item(position)).and_downcast::<gio::FileInfo>();
-            if let Some(info) = info {
-                let server = tab.virtual_uri.borrow().clone();
-                if let (Some(server), Some(window)) = (server, tab.window()) {
-                    // A share of the server: mount it and show it like a folder.
-                    let share = gio::File::for_uri(&server).child(info.name()).uri();
-                    crate::places_ui::connect_to(&window, tab.clone(), share.as_str());
-                    return;
-                }
-                let path = tab.cwd.borrow().join(info.name());
-                tab.activate_path(&path, info.file_type() == gio::FileType::Directory);
+        tab.view.connect_activate(move |_, position| {
+            if let Some(tab) = weak.upgrade() {
+                tab.activate_row(position);
             }
         });
 
@@ -449,6 +463,105 @@ impl Tab {
         });
 
         tab
+    }
+
+    /// Opens row `position`: a folder, an archive, a file, or a share of the listed server.
+    pub fn activate_row(self: &Rc<Self>, position: u32) {
+        let info = self.selection.item(position).and_downcast::<gio::FileInfo>();
+        let Some(info) = info else { return };
+        let server = self.virtual_uri.borrow().clone();
+        if let (Some(server), Some(window)) = (server, self.window()) {
+            // A share of the server: mount it and show it like a folder.
+            let share = gio::File::for_uri(&server).child(info.name()).uri();
+            crate::places_ui::connect_to(&window, self.clone(), share.as_str());
+            return;
+        }
+        let path = self.cwd.borrow().join(info.name());
+        self.activate_path(&path, info.file_type() == gio::FileType::Directory);
+    }
+
+    /// Right-click menu: for the row `position` (which is selected first, unless it already is
+    /// part of the selection) or, with `None`, for the empty area.
+    pub fn row_menu(self: &Rc<Self>, position: Option<u32>, anchor: &gtk::Widget, x: f64, y: f64) {
+        if self.is_virtual() {
+            return;
+        }
+        if let Some(position) = position {
+            if !self.selection.is_selected(position) {
+                self.selection.unselect_all();
+                self.selection.select_item(position, true);
+            }
+        }
+        self.view.grab_focus();
+        let single = self.selected_paths().len() == 1;
+        let has_selection = position.is_some();
+        // (label, action name or None for "Open"/"Select all", enabled)
+        let entries: Vec<Option<(&str, &str, bool)>> = if has_selection {
+            vec![
+                Some(("Open", "open", true)),
+                Some(("Open with...", "open-with", single)),
+                None,
+                Some(("Cut", "clip-cut", true)),
+                Some(("Copy", "clip-copy", true)),
+                Some(("Paste", "paste", true)),
+                None,
+                Some(("Rename", "rename", single)),
+                Some(("New folder", "make-dir", true)),
+                Some(("Copy path", "copy-path", true)),
+                None,
+                Some(("Move to trash", "delete", true)),
+                Some(("Delete permanently...", "delete-permanent", true)),
+            ]
+        } else {
+            vec![Some(("Paste", "paste", true)), Some(("New folder", "make-dir", true)), Some(("Select all", "select-all", true))]
+        };
+        let popover = gtk::Popover::new();
+        popover.set_parent(&self.root);
+        popover.set_has_arrow(false);
+        let at = anchor.compute_point(&self.root, &gtk::graphene::Point::new(x as f32, y as f32));
+        let at = at.map_or((x as i32, y as i32), |p| (p.x() as i32, p.y() as i32));
+        popover.set_pointing_to(Some(&gdk::Rectangle::new(at.0, at.1, 1, 1)));
+        let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        for entry in entries {
+            let Some((title, action, enabled)) = entry else {
+                menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                continue;
+            };
+            let item = gtk::Button::with_label(title);
+            item.add_css_class("flat");
+            item.set_sensitive(enabled);
+            if let Some(label) = item.child().and_downcast::<gtk::Label>() {
+                label.set_xalign(0.0);
+            }
+            let (weak, popover) = (Rc::downgrade(self), popover.clone());
+            item.connect_clicked(move |_| {
+                popover.popdown();
+                let weak = weak.clone();
+                glib::idle_add_local_once(move || {
+                    let Some(tab) = weak.upgrade() else { return };
+                    match action {
+                        "open" => {
+                            if let Some(position) = position {
+                                tab.activate_row(position);
+                            }
+                        }
+                        "select-all" => tab.select_all(),
+                        name => {
+                            if let Some(window) = tab.window() {
+                                gio::prelude::ActionGroupExt::activate_action(&window, name, None);
+                            }
+                        }
+                    }
+                });
+            });
+            menu.append(&item);
+        }
+        popover.set_child(Some(&menu));
+        popover.connect_closed(|popover| {
+            let popover = popover.clone();
+            glib::idle_add_local_once(move || popover.unparent());
+        });
+        popover.popup();
     }
 
     /// Ctrl+L: put the cursor into the address bar with the path selected.
@@ -1068,8 +1181,15 @@ impl Pane {
 
     /// The menu of the favorites button: the bookmarks, and a way to add the current folder.
     pub fn favorites_popover(self: &Rc<Self>) -> gtk::Popover {
-        let pane = self.clone();
         let popover = gtk::Popover::new();
+        self.fill_favorites(&popover);
+        popover
+    }
+
+    /// (Re)builds the content of the favorites menu: each favorite with buttons to move it up or
+    /// down, and an entry that opens the favorites manager window.
+    fn fill_favorites(self: &Rc<Self>, popover: &gtk::Popover) {
+        let pane = self.clone();
         let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let add_item = |title: &str, tooltip: Option<&str>, action: Box<dyn Fn()>| {
             let item = gtk::Button::with_label(title);
@@ -1088,19 +1208,49 @@ impl Pane {
             list.append(&item);
         };
         let bookmarks = pane.state.bookmarks.borrow().bookmarks.clone();
-        for folder in bookmarks {
-            let target = folder.clone();
-            let weak = Rc::downgrade(&pane);
-            let shown = core_tools::address::display_address(Path::new(&folder));
-            add_item(&shown, Some(&folder), Box::new(move || {
-                let weak = weak.clone();
-                let target = target.clone();
-                glib::idle_add_local_once(move || {
-                    if let Some(pane) = weak.upgrade() {
-                        pane.current().open_text(&target);
-                    }
+        let count = bookmarks.len();
+        for (index, folder) in bookmarks.into_iter().enumerate() {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            let item = gtk::Button::with_label(&core_tools::address::display_address(Path::new(&folder)));
+            item.add_css_class("flat");
+            item.set_hexpand(true);
+            item.set_tooltip_text(Some(&folder));
+            if let Some(child) = item.child().and_downcast::<gtk::Label>() {
+                child.set_xalign(0.0);
+                child.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+                child.set_max_width_chars(44);
+            }
+            {
+                let (weak, popover, target) = (Rc::downgrade(&pane), popover.clone(), folder.clone());
+                item.connect_clicked(move |_| {
+                    popover.popdown();
+                    let (weak, target) = (weak.clone(), target.clone());
+                    glib::idle_add_local_once(move || {
+                        if let Some(pane) = weak.upgrade() {
+                            pane.current().open_text(&target);
+                        }
+                    });
                 });
-            }));
+            }
+            row.append(&item);
+            for (icon, tip, enabled, delta) in [("go-up-symbolic", "Move up", index > 0, -1isize), ("go-down-symbolic", "Move down", index + 1 < count, 1)] {
+                let button = gtk::Button::from_icon_name(icon);
+                button.add_css_class("flat");
+                button.set_tooltip_text(Some(tip));
+                button.set_sensitive(enabled);
+                button.set_focusable(false);
+                let (weak, popover) = (Rc::downgrade(&pane), popover.clone());
+                button.connect_clicked(move |_| {
+                    let Some(pane) = weak.upgrade() else { return };
+                    let to = (index as isize + delta).max(0) as usize;
+                    if pane.state.bookmarks.borrow_mut().move_bookmark(index, to) {
+                        pane.state.save_bookmarks();
+                    }
+                    pane.fill_favorites(&popover);
+                });
+                row.append(&button);
+            }
+            list.append(&row);
         }
         if list.first_child().is_none() {
             let none = gtk::Label::new(Some("No favorites yet"));
@@ -1121,6 +1271,15 @@ impl Pane {
                 }
             }
         }));
+        let weak = Rc::downgrade(&pane);
+        add_item("Manage favorites...", None, Box::new(move || {
+            let weak = weak.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(window) = weak.upgrade().and_then(|p| p.current().window()) {
+                    gio::prelude::ActionGroupExt::activate_action(&window, "bookmarks", None);
+                }
+            });
+        }));
         let scroll = gtk::ScrolledWindow::builder()
             .child(&list)
             .propagate_natural_height(true)
@@ -1130,7 +1289,6 @@ impl Pane {
             .hscrollbar_policy(gtk::PolicyType::Never)
             .build();
         popover.set_child(Some(&scroll));
-        popover
     }
 
     /// The star at the right end of the tab row: a menu of the favorites (bookmarks).
@@ -2030,25 +2188,72 @@ fn modified_text(info: &gio::FileInfo) -> String {
         .unwrap_or_default()
 }
 
+/// The icon of a file: a folder, or the icon of its type (by file name; cached per type).
+fn icon_for(info: &gio::FileInfo) -> gio::Icon {
+    thread_local! {
+        static ICONS: RefCell<std::collections::HashMap<String, gio::Icon>> = RefCell::default();
+    }
+    if info.file_type() == gio::FileType::Directory {
+        return gio::ThemedIcon::new("folder").upcast();
+    }
+    let Some(content_type) = info.attribute_string("standard::fast-content-type") else {
+        return gio::ThemedIcon::new("text-x-generic").upcast();
+    };
+    ICONS.with(|cache| {
+        cache.borrow_mut().entry(content_type.to_string()).or_insert_with(|| gio::content_type_get_icon(&content_type)).clone()
+    })
+}
+
 fn text_column(
     title: &str,
     expand: bool,
+    with_icon: bool,
     text: impl Fn(&gio::FileInfo) -> String + 'static,
+    on_context: Rc<dyn Fn(Option<u32>, &gtk::Widget, f64, f64)>,
 ) -> gtk::ColumnViewColumn {
     let factory = gtk::SignalListItemFactory::new();
-    factory.connect_setup(|_, item| {
+    factory.connect_setup(move |_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().expect("ListItem");
         let label = gtk::Label::new(None);
         label.set_xalign(0.0);
         label.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        item.set_child(Some(&label));
+        label.set_hexpand(true);
+        let cell: gtk::Widget = if with_icon {
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let image = gtk::Image::new();
+            image.set_pixel_size(16);
+            row.append(&image);
+            row.append(&label);
+            row.upcast()
+        } else {
+            label.upcast()
+        };
+        // Right click: the list item is only referenced weakly (the cell belongs to it).
+        let weak_item = item.downgrade();
+        let on_context = on_context.clone();
+        let click = gtk::GestureClick::new();
+        click.set_button(gdk::BUTTON_SECONDARY);
+        click.connect_pressed(move |gesture, _, x, y| {
+            if let (Some(item), Some(widget)) = (weak_item.upgrade(), gesture.widget()) {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                on_context(Some(item.position()), &widget, x, y);
+            }
+        });
+        cell.add_controller(click);
+        item.set_child(Some(&cell));
     });
     factory.connect_bind(move |_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().expect("ListItem");
-        if let (Some(info), Some(label)) = (
-            item.item().and_downcast::<gio::FileInfo>(),
-            item.child().and_downcast::<gtk::Label>(),
-        ) {
+        let (Some(info), Some(cell)) = (item.item().and_downcast::<gio::FileInfo>(), item.child()) else { return };
+        let label = if with_icon {
+            if let Some(image) = cell.first_child().and_downcast::<gtk::Image>() {
+                image.set_from_gicon(&icon_for(&info));
+            }
+            cell.last_child().and_downcast::<gtk::Label>()
+        } else {
+            cell.downcast::<gtk::Label>().ok()
+        };
+        if let Some(label) = label {
             label.set_text(&text(&info));
         }
     });
