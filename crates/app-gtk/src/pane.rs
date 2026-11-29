@@ -183,6 +183,8 @@ pub struct Tab {
     filter: gtk::CustomFilter,
     filter_entry: gtk::SearchEntry,
     selection: gtk::MultiSelection,
+    /// Holds the ".." row (one level up) while the folder has a parent; it comes before the sorted files.
+    parent_row: gio::ListStore,
     pub cwd: RefCell<PathBuf>,
     /// Set while the pane lists the shares of an SMB server (`smb://server/`) instead of a folder;
     /// `cwd` then still holds the folder shown before and file operations are refused.
@@ -237,7 +239,11 @@ impl Tab {
         };
         let filtered = gtk::FilterListModel::new(Some(list.clone()), Some(filter.clone()));
         let sorted = gtk::SortListModel::new(Some(filtered), Some(gtk::CustomSorter::new(compare)));
-        let selection = gtk::MultiSelection::new(Some(sorted));
+        let parent_row = gio::ListStore::new::<gio::FileInfo>();
+        let parts = gio::ListStore::new::<gio::ListModel>();
+        parts.append(&parent_row);
+        parts.append(&sorted);
+        let selection = gtk::MultiSelection::new(Some(gtk::FlattenListModel::new(Some(parts))));
 
         let view = gtk::ColumnView::new(Some(selection.clone()));
         view.set_hexpand(true);
@@ -309,6 +315,7 @@ impl Tab {
             filter,
             filter_entry,
             selection,
+            parent_row,
             cwd: RefCell::new(start.clone()),
             virtual_uri: RefCell::new(None),
             history: RefCell::new(vec![Location::Path(start.clone())]),
@@ -323,6 +330,7 @@ impl Tab {
         });
         tab.address.set_text(&core_tools::address::display_address(&start));
         *tab_cell.borrow_mut() = Rc::downgrade(&tab);
+        tab.update_parent_row();
 
         // Enter / double click opens a folder, an archive or a file.
         let weak = Rc::downgrade(&tab);
@@ -465,10 +473,18 @@ impl Tab {
         tab
     }
 
+    /// Name of the item in row `position` (for tests).
+    pub fn selection_item_name(&self, position: u32) -> Option<String> {
+        self.selection.item(position).and_downcast::<gio::FileInfo>().map(|i| i.name().to_string_lossy().into_owned())
+    }
+
     /// Opens row `position`: a folder, an archive, a file, or a share of the listed server.
     pub fn activate_row(self: &Rc<Self>, position: u32) {
         let info = self.selection.item(position).and_downcast::<gio::FileInfo>();
         let Some(info) = info else { return };
+        if is_parent_row(&info) {
+            return self.go_parent();
+        }
         let server = self.virtual_uri.borrow().clone();
         if let (Some(server), Some(window)) = (server, self.window()) {
             // A share of the server: mount it and show it like a folder.
@@ -486,7 +502,8 @@ impl Tab {
         if self.is_virtual() {
             return;
         }
-        if let Some(position) = position {
+        let on_parent_row = position.and_then(|p| self.selection.item(p)).and_downcast::<gio::FileInfo>().is_some_and(|i| is_parent_row(&i));
+        if let (Some(position), false) = (position, on_parent_row) {
             if !self.selection.is_selected(position) {
                 self.selection.unselect_all();
                 self.selection.select_item(position, true);
@@ -496,7 +513,9 @@ impl Tab {
         let single = self.selected_paths().len() == 1;
         let has_selection = position.is_some();
         // (label, action name or None for "Open"/"Select all", enabled)
-        let entries: Vec<Option<(&str, &str, bool)>> = if has_selection {
+        let entries: Vec<Option<(&str, &str, bool)>> = if on_parent_row {
+            vec![Some(("Open", "open", true))]
+        } else if has_selection {
             vec![
                 Some(("Open", "open", true)),
                 Some(("Open with...", "open-with", single)),
@@ -779,6 +798,21 @@ impl Tab {
         });
     }
 
+    /// Shows the ".." row (one level up) unless this is a share list or the root folder.
+    fn update_parent_row(&self) {
+        let wanted = !self.is_virtual() && self.cwd.borrow().parent().is_some();
+        let present = self.parent_row.n_items() > 0;
+        if wanted && !present {
+            let info = gio::FileInfo::new();
+            info.set_name(PARENT_ROW);
+            info.set_display_name(PARENT_ROW);
+            info.set_file_type(gio::FileType::Directory);
+            self.parent_row.append(&info);
+        } else if !wanted && present {
+            self.parent_row.remove_all();
+        }
+    }
+
     pub fn is_virtual(&self) -> bool {
         self.virtual_uri.borrow().is_some()
     }
@@ -795,6 +829,7 @@ impl Tab {
             self.filter_entry.set_text("");
         }
         *self.virtual_uri.borrow_mut() = Some(uri.clone());
+        self.update_parent_row();
         self.record(Location::Server(uri));
         self.keep_focus_for_new_listing(had_focus);
     }
@@ -862,6 +897,7 @@ impl Tab {
             self.filter_entry.set_text("");
         }
         *self.cwd.borrow_mut() = target.clone();
+        self.update_parent_row();
         self.record(Location::Path(target));
     }
 
@@ -919,6 +955,7 @@ impl Tab {
         (0..self.selection.n_items())
             .filter(|&i| self.selection.is_selected(i))
             .filter_map(|i| self.selection.item(i).and_downcast::<gio::FileInfo>())
+            .filter(|info| !is_parent_row(info))
             .map(|info| cwd.join(info.name()))
             .collect()
     }
@@ -1186,8 +1223,8 @@ impl Pane {
         popover
     }
 
-    /// (Re)builds the content of the favorites menu: each favorite with buttons to move it up or
-    /// down, and an entry that opens the favorites manager window.
+    /// (Re)builds the content of the favorites menu: the favorites, and entries to add the current
+    /// folder and to open the favorites manager window (where they can be reordered).
     fn fill_favorites(self: &Rc<Self>, popover: &gtk::Popover) {
         let pane = self.clone();
         let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -1208,8 +1245,7 @@ impl Pane {
             list.append(&item);
         };
         let bookmarks = pane.state.bookmarks.borrow().bookmarks.clone();
-        let count = bookmarks.len();
-        for (index, folder) in bookmarks.into_iter().enumerate() {
+        for folder in bookmarks {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 0);
             let item = gtk::Button::with_label(&core_tools::address::display_address(Path::new(&folder)));
             item.add_css_class("flat");
@@ -1233,23 +1269,6 @@ impl Pane {
                 });
             }
             row.append(&item);
-            for (icon, tip, enabled, delta) in [("go-up-symbolic", "Move up", index > 0, -1isize), ("go-down-symbolic", "Move down", index + 1 < count, 1)] {
-                let button = gtk::Button::from_icon_name(icon);
-                button.add_css_class("flat");
-                button.set_tooltip_text(Some(tip));
-                button.set_sensitive(enabled);
-                button.set_focusable(false);
-                let (weak, popover) = (Rc::downgrade(&pane), popover.clone());
-                button.connect_clicked(move |_| {
-                    let Some(pane) = weak.upgrade() else { return };
-                    let to = (index as isize + delta).max(0) as usize;
-                    if pane.state.bookmarks.borrow_mut().move_bookmark(index, to) {
-                        pane.state.save_bookmarks();
-                    }
-                    pane.fill_favorites(&popover);
-                });
-                row.append(&button);
-            }
             list.append(&row);
         }
         if list.first_child().is_none() {
@@ -2188,10 +2207,20 @@ fn modified_text(info: &gio::FileInfo) -> String {
         .unwrap_or_default()
 }
 
+/// Name of the row that goes one level up.
+const PARENT_ROW: &str = "..";
+
+fn is_parent_row(info: &gio::FileInfo) -> bool {
+    info.name().as_os_str() == PARENT_ROW
+}
+
 /// The icon of a file: a folder, or the icon of its type (by file name; cached per type).
 fn icon_for(info: &gio::FileInfo) -> gio::Icon {
     thread_local! {
         static ICONS: RefCell<std::collections::HashMap<String, gio::Icon>> = RefCell::default();
+    }
+    if is_parent_row(info) {
+        return gio::ThemedIcon::new("go-up-symbolic").upcast();
     }
     if info.file_type() == gio::FileType::Directory {
         return gio::ThemedIcon::new("folder").upcast();

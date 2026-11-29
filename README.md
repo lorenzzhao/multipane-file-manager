@@ -20,7 +20,7 @@ Panes come in left/right pairs; pairs are stacked vertically (up to 8).
 - Copy, move, rename, new folder, trash (F8) or permanent delete (Shift+F8),
   with background progress, cancel, skip / keep both / overwrite, and optional
   verify-after-copy (SHA-256)
-- Quick filter (Ctrl+F) and type-ahead (just type a name)
+- Quick filter (Ctrl+F) and type-ahead (just type a name); a ".." row at the top of every folder goes one level up
 - Favorites (star menu and Ctrl+B manager, reorderable), recent folders, mounted devices
 - File and folder icons; right-click menu on files; Ctrl+C / Ctrl+X / Ctrl+V with the desktop clipboard (works with other file managers)
 - SFTP / SMB / FTP via GVfs (see Requirements)
@@ -77,7 +77,7 @@ mount dialog; never put one in the address.
 | F8 | move to trash |
 | Shift+F8 | delete permanently (asks first) |
 | F2 | rename (single selection) |
-| Ctrl+M | multi-rename |
+| Ctrl+M | multi-rename (no menu entry) |
 | F3 | view file |
 | Ctrl+O | open with... |
 | Alt+F7 | find files |

@@ -82,6 +82,8 @@ enum Menu {
     Go,
     Tools,
     Help,
+    /// Actions with a key binding but no entry in the menu bar.
+    Hidden,
 }
 
 impl Menu {
@@ -94,6 +96,7 @@ impl Menu {
             Menu::Go => "_Go",
             Menu::Tools => "_Tools",
             Menu::Help => "_Help",
+            Menu::Hidden => "",
         }
     }
 }
@@ -117,7 +120,7 @@ const ACTIONS: [ActionInfo; 42] = [
     // File
     info(Action::MakeDir, "make_dir", "New folder", Menu::File, 0),
     info(Action::Rename, "rename", "Rename", Menu::File, 0),
-    info(Action::MultiRename, "multi_rename", "Multi-rename...", Menu::File, 0),
+    info(Action::MultiRename, "multi_rename", "Multi-rename...", Menu::Hidden, 0),
     info(Action::View, "view", "View file", Menu::File, 0),
     info(Action::OpenWith, "open_with", "Open with...", Menu::File, 0),
     info(Action::ClipCut, "clip_cut", "Cut", Menu::File, 5),

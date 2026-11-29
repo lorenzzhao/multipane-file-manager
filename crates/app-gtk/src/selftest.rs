@@ -371,9 +371,9 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         }));
     }
     {
-        // Favorites can be reordered in the star menu; the file menu has the clipboard entries.
+        // The star menu has no reorder buttons; the file menu has the clipboard entries.
         let (layout, state, dir) = (layout.clone(), state.clone(), dir.clone());
-        steps.push_back(step("favorites order and file menu", 1, move |r| {
+        steps.push_back(step("star menu and file menu", 1, move |r| {
             let pane = layout.panes()[0].clone();
             {
                 let mut b = state.bookmarks.borrow_mut();
@@ -382,17 +382,13 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                 b.add("/tmp/mpfm-fav-b");
             }
             let popover = pane.favorites_popover();
-            let first_down = popover.child().and_then(|c| find_button(&c, "Move down"));
-            if let Some(button) = first_down {
-                button.emit_clicked();
-            }
-            let order = state.bookmarks.borrow().bookmarks.clone();
-            r.check("'Move down' in the star menu reorders the favorites", order == ["/tmp/mpfm-fav-b", "/tmp/mpfm-fav-a"], || format!("{order:?}"));
+            r.check("the star menu has no reorder buttons", popover.child().and_then(|c| find_button(&c, "Move")).is_none(), || "found one".into());
             state.bookmarks.borrow_mut().bookmarks.clear();
 
             let tab = pane.current();
             tab.navigate(dir.clone());
-            tab.row_menu(Some(0), tab.view.upcast_ref(), 5.0, 5.0);
+            // Row 0 is "..", the first file is row 1.
+            tab.row_menu(Some(1), tab.view.upcast_ref(), 5.0, 5.0);
             let mut labels = Vec::new();
             let mut child = tab.root.first_child();
             while let Some(c) = child {
@@ -411,6 +407,16 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             }
             let has = |t: &str| labels.iter().any(|l| l == t);
             r.check("the file menu offers Cut, Copy, Paste and Rename", has("Cut") && has("Copy") && has("Paste") && has("Rename"), || format!("{labels:?}"));
+
+            // The ".." row: first in the list, never part of the selection, opens the parent folder.
+            let first = tab.selection_item_name(0);
+            r.check("the first row of a folder is ..", first.as_deref() == Some(".."), || format!("{first:?}"));
+            tab.select_all();
+            let names: Vec<String> = tab.selected_paths().iter().filter_map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).collect();
+            r.check("select all never selects ..", !names.is_empty() && !names.iter().any(|n| n == ".."), || format!("{names:?}"));
+            tab.navigate(dir.join("sub"));
+            tab.activate_row(0);
+            r.check("activating .. goes one level up", *tab.cwd.borrow() == dir, || format!("{:?}", tab.cwd.borrow()));
             true
         }));
     }
