@@ -277,7 +277,7 @@ mod tests {
     fn smb_server_without_share_is_recognised() {
         assert!(is_smb_server_root("smb://server.example"));
         assert!(is_smb_server_root("smb://server.example/"));
-        assert!(!is_smb_server_root("smb://server.example/docs"));
+        assert!(!is_smb_server_root("smb://server.example/share"));
         assert!(!is_smb_server_root("smb://"));
         assert!(!is_smb_server_root("sftp://host"));
     }
