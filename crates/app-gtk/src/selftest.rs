@@ -528,6 +528,37 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         }));
     }
     {
+        // Clicking a column header sorts; folders stay first; the header shows the direction.
+        let layout = layout.clone();
+        steps.push_back(step("column sorting", 60, move |r| {
+            let tab = layout.panes()[0].current();
+            // The pane was just rebuilt by loading a session: wait for its listing.
+            tab.select_all();
+            if tab.selected_paths().len() < 5 {
+                return false;
+            }
+            let column = |i: u32| tab.view.columns().item(i).and_downcast::<gtk::ColumnViewColumn>().expect("column");
+            let order = |tab: &Rc<crate::pane::Tab>| {
+                tab.select_all();
+                names(tab.selected_paths())
+            };
+            tab.view.sort_by_column(Some(&column(0)), gtk::SortType::Descending);
+            let got = order(&tab);
+            r.check("name descending keeps folders first", got == ["sub", "dest", "b.txt", "archive.zip", "A.txt"], || format!("{got:?}"));
+            tab.view.sort_by_column(Some(&column(0)), gtk::SortType::Ascending);
+            let got = order(&tab);
+            r.check("name ascending", got == ["dest", "sub", "A.txt", "archive.zip", "b.txt"], || format!("{got:?}"));
+            tab.view.sort_by_column(Some(&column(1)), gtk::SortType::Descending);
+            let got = order(&tab);
+            // A.txt = 5 bytes, b.txt = 5, archive.zip is the largest.
+            r.check("size descending puts the largest file first after the folders", got.get(2).map(String::as_str) == Some("archive.zip"), || format!("{got:?}"));
+            let sorter = tab.view.sorter().and_downcast::<gtk::ColumnViewSorter>();
+            r.check("the column view reports the sorted column (shown as an arrow in the header)", sorter.is_some_and(|s| s.primary_sort_column().is_some_and(|c| c == column(1)) && s.primary_sort_order() == gtk::SortType::Descending), || "no sort column".into());
+            tab.view.sort_by_column(Some(&column(0)), gtk::SortType::Ascending);
+            true
+        }));
+    }
+    {
         // The mouse cursor over the address bar: a hand over a folder name, the text cursor elsewhere.
         let (layout, window) = (layout.clone(), window.clone());
         steps.push_back(step("address cursor", 1, move |r| {

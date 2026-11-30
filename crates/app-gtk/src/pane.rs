@@ -361,7 +361,16 @@ impl Tab {
             })
         };
         let filtered = gtk::FilterListModel::new(Some(list.clone()), Some(filter.clone()));
-        let sorted = gtk::SortListModel::new(Some(filtered), Some(gtk::CustomSorter::new(compare)));
+        // Sort column (0 name, 1 size, 2 modified) and direction, set by clicking a column header.
+        let sort_by: Rc<Cell<(usize, bool)>> = Rc::new(Cell::new((0, false)));
+        let sorter = {
+            let sort_by = sort_by.clone();
+            gtk::CustomSorter::new(move |a, b| {
+                let (column, descending) = sort_by.get();
+                compare_by(a, b, column, descending)
+            })
+        };
+        let sorted = gtk::SortListModel::new(Some(filtered), Some(sorter.clone()));
         let parent_row = gio::ListStore::new::<gio::FileInfo>();
         let parts = gio::ListStore::new::<gio::ListModel>();
         parts.append(&parent_row);
@@ -382,9 +391,27 @@ impl Tab {
                 }
             })
         };
-        view.append_column(&text_column("Name", true, true, |i| i.display_name().to_string(), on_context.clone()));
-        view.append_column(&text_column("Size", false, false, size_text, on_context.clone()));
-        view.append_column(&text_column("Modified", false, false, modified_text, on_context.clone()));
+        let columns = [
+            text_column("Name", true, true, |i| i.display_name().to_string(), on_context.clone()),
+            text_column("Size", false, false, size_text, on_context.clone()),
+            text_column("Modified", false, false, modified_text, on_context.clone()),
+        ];
+        for column in &columns {
+            // The header click and its arrow are the column view's; the real ordering (folders
+            // always first) is done by `sorter` above, told about the choice below.
+            column.set_sorter(Some(&gtk::CustomSorter::new(|_, _| gtk::Ordering::Equal)));
+            view.append_column(column);
+        }
+        if let Some(header_sorter) = view.sorter().and_downcast::<gtk::ColumnViewSorter>() {
+            let (sort_by, sorter, columns) = (sort_by.clone(), sorter.clone(), columns.clone());
+            header_sorter.connect_changed(move |header_sorter, _| {
+                let column = header_sorter.primary_sort_column().and_then(|c| columns.iter().position(|x| *x == c)).unwrap_or(0);
+                let descending = header_sorter.primary_sort_order() == gtk::SortType::Descending;
+                sort_by.set((column, descending));
+                sorter.changed(gtk::SorterChange::Different);
+            });
+        }
+        view.sort_by_column(Some(&columns[0]), gtk::SortType::Ascending);
         {
             // The empty area below the rows (rows claim their own clicks).
             let click = gtk::GestureClick::new();
@@ -1407,7 +1434,7 @@ impl Pane {
             let item = gtk::Button::with_label(&core_tools::address::display_address(Path::new(&folder)));
             item.add_css_class("flat");
             item.set_hexpand(true);
-            item.set_tooltip_text(Some(&folder));
+            item.set_tooltip_text(Some(&format!("{folder}\nClick: open here. Ctrl+click: open in a new tab.")));
             if let Some(child) = item.child().and_downcast::<gtk::Label>() {
                 child.set_xalign(0.0);
                 child.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
@@ -1415,12 +1442,22 @@ impl Pane {
             }
             {
                 let (weak, popover, target) = (Rc::downgrade(&pane), popover.clone(), folder.clone());
-                item.connect_clicked(move |_| {
+                item.connect_clicked(move |button| {
                     popover.popdown();
+                    // Ctrl+click: in a new tab.
+                    let ctrl = button
+                        .display()
+                        .default_seat()
+                        .and_then(|seat| seat.keyboard())
+                        .is_some_and(|k| k.modifier_state().contains(gdk::ModifierType::CONTROL_MASK));
                     let (weak, target) = (weak.clone(), target.clone());
                     glib::idle_add_local_once(move || {
                         if let Some(pane) = weak.upgrade() {
-                            pane.current().open_text(&target);
+                            if ctrl {
+                                pane.add_tab(PathBuf::from(&target));
+                            } else {
+                                pane.current().open_text(&target);
+                            }
                         }
                     });
                 });
@@ -2662,18 +2699,31 @@ fn add_type_ahead(view: &gtk::ColumnView, selection: &gtk::MultiSelection) {
 }
 
 /// Directories first, then case-insensitive by display name.
-fn compare(a: &glib::Object, b: &glib::Object) -> gtk::Ordering {
+/// Orders two rows by column 0 (name), 1 (size) or 2 (modified). Folders stay before files in
+/// both directions; ties fall back to the name, ascending.
+fn compare_by(a: &glib::Object, b: &glib::Object, column: usize, descending: bool) -> gtk::Ordering {
     let (Some(a), Some(b)) = (a.downcast_ref::<gio::FileInfo>(), b.downcast_ref::<gio::FileInfo>())
     else {
         return gtk::Ordering::Equal;
     };
     let a_dir = a.file_type() == gio::FileType::Directory;
     let b_dir = b.file_type() == gio::FileType::Directory;
-    b_dir
-        .cmp(&a_dir)
-        .then_with(|| a.display_name().to_lowercase().cmp(&b.display_name().to_lowercase()))
-        .into()
+    let by_name = |a: &gio::FileInfo, b: &gio::FileInfo| a.display_name().to_lowercase().cmp(&b.display_name().to_lowercase());
+    let key = match column {
+        // Folders have no size: they keep the name order.
+        1 if !a_dir && !b_dir => Some(a.size().cmp(&b.size())),
+        2 => Some(a.modification_date_time().map(|t| t.to_unix()).cmp(&b.modification_date_time().map(|t| t.to_unix()))),
+        _ => None,
+    };
+    let key = match key {
+        Some(order) if descending => order.reverse(),
+        Some(order) => order,
+        None if column == 0 && descending => by_name(a, b).reverse(),
+        None => std::cmp::Ordering::Equal,
+    };
+    b_dir.cmp(&a_dir).then(key).then_with(|| by_name(a, b)).into()
 }
+
 
 fn size_text(info: &gio::FileInfo) -> String {
     if info.file_type() == gio::FileType::Directory {

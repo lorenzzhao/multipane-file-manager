@@ -21,7 +21,7 @@ Panes come in left/right pairs; pairs are stacked vertically (up to 8).
   with background progress, cancel, skip / keep both / overwrite, and optional
   verify-after-copy (SHA-256)
 - Quick filter (Ctrl+F) and type-ahead (just type a name); a ".." row at the top of every folder goes one level up
-- Two kinds of bookmarks: folder favorites (star menu in the tab row) and pane pair bookmarks (star on the sash: one folder per pane, opened in the current tabs, in new tabs, as a new pair above/below or in a new program instance; Ctrl/Shift+click on an entry); File > Bookmarks manager (Ctrl+B) adds, modifies, deletes and reorders them
+- Click a column header to sort by name, size or modified (click again to reverse; an arrow shows the order; folders stay first). Two kinds of bookmarks: folder favorites (star menu in the tab row; Ctrl+click opens in a new tab) and pane pair bookmarks (star on the sash: one folder per pane, opened in the current tabs, in new tabs, as a new pair above/below or in a new program instance; Ctrl/Shift+click on an entry); File > Bookmarks manager (Ctrl+B) adds, modifies, deletes and reorders them
 - Named sessions: File > Session (submenu) and File > Session manager save, load, rename and delete layouts; "Copy parent path" in the file menu and the right-click menu; eye icon at the right of the menu bar toggles hidden files; recent folders, mounted devices
 - File and folder icons; right-click menu on files; Ctrl+C / Ctrl+X / Ctrl+V with the desktop clipboard (works with other file managers)
 - SFTP / SMB / FTP via GVfs (see Requirements)
