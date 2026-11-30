@@ -6,11 +6,12 @@ use crate::pane::ActionCtx;
 use gtk::prelude::*;
 
 /// One row per setting: (key in the file, title, explanation).
-pub const SETTINGS: [(&str, &str, &str); 4] = [
+pub const SETTINGS: [(&str, &str, &str); 5] = [
     ("show_hidden", "Show hidden files", "Files and folders whose name starts with a dot. Ctrl+H toggles this too."),
     ("restore_session", "Restore the session at start", "Reopen the pairs, tabs and folders of the previous run."),
     ("verify_after_copy", "Verify copies", "Read every copied file again and compare it with the original (slower, safer)."),
     ("auto_hide_progress", "Hide progress windows automatically", "Copy, move and delete tasks run without a window; the task queue (button on the sash) still lists them."),
+    ("auto_clear_finished", "Clear finished tasks automatically", "A task that finished successfully leaves the task queue at once. Failed and cancelled tasks stay listed."),
 ];
 
 /// Opens the Settings window (one at a time).

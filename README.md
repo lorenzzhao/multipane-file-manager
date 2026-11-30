@@ -17,10 +17,11 @@ Panes come in left/right pairs; pairs are stacked vertically (up to 8).
   Tab completes folder names like a shell
 - Double click on a sash: left/right back to 50:50; between rows, the two
   neighbouring panes get equal height and the other rows stay as they are
-- Copy, move, rename, new folder, trash (F8) or permanent delete (Shift+F8),
+- Copy, move, rename, new folder, trash (Delete) or permanent delete (Shift+Delete),
   with background progress, cancel, skip / keep both / overwrite, and optional
   verify-after-copy (SHA-256)
 - Quick filter (Ctrl+F) and type-ahead (just type a name); a ".." row at the top of every folder goes one level up
+- Drag and drop between panes and from or to other programs: a plain drop moves on the same drive and copies across drives, Shift moves, Alt copies, Ctrl on release opens a Copy/Move menu; drops go into the folder under the pointer
 - Click a column header to sort by name, size or modified (click again to reverse; an arrow shows the order; folders stay first). Two kinds of bookmarks: folder favorites (star menu in the tab row; Ctrl+click opens in a new tab) and pane pair bookmarks (star on the sash: one folder per pane, opened in the current tabs, in new tabs, as a new pair above/below or in a new program instance; Ctrl/Shift+click on an entry); File > Bookmarks manager (Ctrl+B) adds, modifies, deletes and reorders them
 - Named sessions: File > Session (submenu) and File > Session manager save, load, rename and delete layouts; "Copy parent path" in the file menu and the right-click menu; eye icon at the right of the menu bar toggles hidden files; recent folders, mounted devices
 - File and folder icons; right-click menu on files; Ctrl+C / Ctrl+X / Ctrl+V with the desktop clipboard (works with other file managers)
@@ -75,8 +76,8 @@ mount dialog; never put one in the address.
 | Ctrl+F | quick filter (Esc closes) |
 | F5 / F6 | copy / move selection to the other pane of the same pair |
 | F7 | new folder |
-| F8 | move to trash |
-| Shift+F8 | delete permanently (asks first) |
+| Delete | move to trash |
+| Shift+Delete | delete permanently (asks first) |
 | F2 | rename (single selection) |
 | Ctrl+M | multi-rename (no menu entry) |
 | F3 | view file |
@@ -108,6 +109,7 @@ show_hidden = true           # also toggled with Ctrl+H (and saved)
 verify_after_copy = false    # read copied files again and compare
 restore_session = true       # reopen pairs, tabs and folders at start
 auto_hide_progress = false   # run copy/move/delete without a progress window
+auto_clear_finished = false  # successful tasks leave the task queue at once
 
 [keybindings]
 parent_dir = "<Alt>Up"

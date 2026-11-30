@@ -79,6 +79,8 @@ pub struct Config {
     pub verify_after_copy: bool,
     /// Run copy/move/delete tasks without showing their progress window (they stay in the queue).
     pub auto_hide_progress: bool,
+    /// Remove a task from the queue list when it finished successfully.
+    pub auto_clear_finished: bool,
     /// User-defined commands, `[[actions]]` tables in the config file.
     pub actions: Vec<UserAction>,
     /// Action name -> key accelerator (GTK syntax, e.g. `<Control>h`).
@@ -100,8 +102,8 @@ impl Default for Config {
             ("copy", "F5"),
             ("move", "F6"),
             ("make_dir", "F7"),
-            ("delete", "F8"),
-            ("delete_permanent", "<Shift>F8"),
+            ("delete", "Delete"),
+            ("delete_permanent", "<Shift>Delete"),
             ("rename", "F2"),
             ("new_tab", "<Control>t"),
             ("close_tab", "<Control>w"),
@@ -132,7 +134,7 @@ impl Default for Config {
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
-        Self { show_hidden: true, restore_session: true, verify_after_copy: false, auto_hide_progress: false, actions: Vec::new(), keybindings }
+        Self { show_hidden: true, restore_session: true, verify_after_copy: false, auto_hide_progress: false, auto_clear_finished: false, actions: Vec::new(), keybindings }
     }
 }
 
@@ -168,6 +170,9 @@ impl Config {
         }
         if let Some(v) = user.verify_after_copy {
             cfg.verify_after_copy = v;
+        }
+        if let Some(v) = user.auto_clear_finished {
+            cfg.auto_clear_finished = v;
         }
         if let Some(v) = user.auto_hide_progress {
             cfg.auto_hide_progress = v;
@@ -541,6 +546,7 @@ struct PartialConfig {
     show_hidden: Option<bool>,
     verify_after_copy: Option<bool>,
     auto_hide_progress: Option<bool>,
+    auto_clear_finished: Option<bool>,
     restore_session: Option<bool>,
     actions: Option<Vec<UserAction>>,
     keybindings: Option<BTreeMap<String, String>>,
@@ -827,6 +833,12 @@ mod tests {
         let path = dir.join("sub").join("settings.toml");
         Config::save_setting(&path, "auto_hide_progress", true).unwrap();
         assert!(Config::load(&path).unwrap().auto_hide_progress);
+        Config::save_setting(&path, "auto_clear_finished", true).unwrap();
+        assert!(Config::load(&path).unwrap().auto_clear_finished);
+        let defaults = Config::default();
+        assert!(!defaults.auto_clear_finished);
+        assert_eq!(defaults.keybindings["delete"], "Delete");
+        assert_eq!(defaults.keybindings["delete_permanent"], "<Shift>Delete");
 
         let hand_written = "# my settings\nshow_hidden = false # I like it tidy\n\n[keybindings]\n# copy is on F5\ncopy = \"F5\"\n\n[[actions]]\nname = \"Edit\"\ncommand = [\"gedit\", \"{file}\"]\n";
         fs::write(&path, hand_written).unwrap();

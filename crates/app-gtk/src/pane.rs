@@ -22,6 +22,7 @@ pub struct AppState {
     pub verify_after_copy: Cell<bool>,
     pub restore_session: Cell<bool>,
     pub auto_hide_progress: Cell<bool>,
+    pub auto_clear_finished: Cell<bool>,
     settings_path: Option<PathBuf>,
     pub bookmarks: RefCell<Bookmarks>,
     bookmarks_path: Option<PathBuf>,
@@ -35,6 +36,9 @@ pub struct AppState {
     /// Called with the new value whenever "Show hidden files" changes (keeps the toolbar toggle in step).
     hidden_listeners: RefCell<Vec<Box<dyn Fn(bool)>>>,
     archive_root: PathBuf,
+    /// Runs a drop of files onto a pane (copy or move into a folder, with conflict handling and the
+    /// task queue); set by the window.
+    pub drop_handler: RefCell<Option<Rc<dyn Fn(&Rc<Tab>, crate::ops_ui::OpKind, Vec<PathBuf>, PathBuf)>>>,
     archive_counter: Cell<u32>,
     session_path: Option<PathBuf>,
     /// The window layout, so that shutdown can save it.
@@ -63,6 +67,7 @@ impl AppState {
             verify_after_copy: Cell::new(config.verify_after_copy),
             restore_session: Cell::new(config.restore_session),
             auto_hide_progress: Cell::new(config.auto_hide_progress),
+            auto_clear_finished: Cell::new(config.auto_clear_finished),
             settings_path: Config::default_path(),
             config,
             bookmarks: RefCell::new(bookmarks),
@@ -73,6 +78,7 @@ impl AppState {
             startup_pair,
             hidden_listeners: RefCell::new(Vec::new()),
             archive_root: archives.join(std::process::id().to_string()),
+            drop_handler: RefCell::new(None),
             archive_counter: Cell::new(0),
             session_path: Session::default_path(),
             layout: RefCell::new(Weak::new()),
@@ -86,6 +92,7 @@ impl AppState {
             "restore_session" => self.restore_session.get(),
             "verify_after_copy" => self.verify_after_copy.get(),
             "auto_hide_progress" => self.auto_hide_progress.get(),
+            "auto_clear_finished" => self.auto_clear_finished.get(),
             _ => false,
         }
     }
@@ -98,6 +105,7 @@ impl AppState {
             "restore_session" => self.restore_session.set(value),
             "verify_after_copy" => self.verify_after_copy.set(value),
             "auto_hide_progress" => self.auto_hide_progress.set(value),
+            "auto_clear_finished" => self.auto_clear_finished.set(value),
             _ => return Err(format!("unknown setting {key}")),
         }
         if key == "show_hidden" {
@@ -163,6 +171,11 @@ impl AppState {
 
     pub fn record_recent(&self, folder: &Path) {
         self.bookmarks.borrow_mut().push_recent(&folder.to_string_lossy());
+    }
+
+    /// True for a path inside the temporary copy of an archive being browsed (read-only view).
+    pub fn is_archive_path(&self, path: &Path) -> bool {
+        path.starts_with(&self.archive_root)
     }
 
     /// Fresh folder (named like the archive) to extract an archive into for browsing.
@@ -392,9 +405,9 @@ impl Tab {
             })
         };
         let columns = [
-            text_column("Name", true, true, |i| i.display_name().to_string(), on_context.clone()),
-            text_column("Size", false, false, size_text, on_context.clone()),
-            text_column("Modified", false, false, modified_text, on_context.clone()),
+            text_column("Name", true, true, |i| i.display_name().to_string(), on_context.clone(), tab_cell.clone()),
+            text_column("Size", false, false, size_text, on_context.clone(), tab_cell.clone()),
+            text_column("Modified", false, false, modified_text, on_context.clone(), tab_cell.clone()),
         ];
         for column in &columns {
             // The header click and its arrow are the column view's; the real ordering (folders
@@ -426,6 +439,7 @@ impl Tab {
             view.add_controller(click);
         }
         add_type_ahead(&view, &selection);
+        crate::dnd::install_view(&view, tab_cell.clone());
 
         let address = gtk::Entry::new();
         address.set_has_frame(false);
@@ -1125,6 +1139,40 @@ impl Tab {
     }
 
     /// Full paths of the selected rows, in display order.
+    /// The files a drag that starts on row `position` carries: the selection, or just that row
+    /// (which then becomes the selection) if it was not selected. Empty for the ".." row and in a
+    /// pane that lists server shares.
+    pub fn drag_paths(&self, position: u32) -> Vec<PathBuf> {
+        let Some(info) = self.selection.item(position).and_downcast::<gio::FileInfo>() else { return Vec::new() };
+        if is_parent_row(&info) || self.is_virtual() {
+            return Vec::new();
+        }
+        if !self.selection.is_selected(position) {
+            self.selection.unselect_all();
+            self.selection.select_item(position, true);
+        }
+        self.selected_paths()
+    }
+
+    /// The folder files dropped on row `position` (None: the empty area) go into: a folder row
+    /// itself, the parent folder for "..", else the folder shown. `None` in a pane that lists shares.
+    pub fn drop_destination(&self, position: Option<u32>) -> Option<PathBuf> {
+        if self.is_virtual() {
+            return None;
+        }
+        let cwd = self.cwd.borrow().clone();
+        let info = position.and_then(|p| self.selection.item(p)).and_downcast::<gio::FileInfo>();
+        Some(match info {
+            Some(info) if is_parent_row(&info) => cwd.parent().map(Path::to_path_buf).unwrap_or(cwd),
+            Some(info) if info.file_type() == gio::FileType::Directory => cwd.join(info.name()),
+            _ => cwd,
+        })
+    }
+
+    pub fn state(&self) -> &Rc<AppState> {
+        &self.state
+    }
+
     pub fn selected_paths(&self) -> Vec<PathBuf> {
         if self.is_virtual() {
             return Vec::new();
@@ -1696,6 +1744,8 @@ fn pane_css(p: &Palette) -> String {
         "
         /* The pane with the keyboard focus: thick accent frame and a filled path bar. */
         .pane-frame {{ border: 3px solid transparent; }}
+        /* The folder (row) or pane that files being dragged would go into. */
+        .drop-target {{ background-color: alpha({accent_bg}, 0.3); }}
         .pane-frame.pane-active {{ border-color: {accent_bg}; }}
         .pane-path {{ padding: 4px 6px; color: alpha(currentColor, 0.75); }}
         .pane-path.pane-active {{ background-color: {accent_bg}; color: {accent_fg}; font-weight: bold; }}
@@ -2772,6 +2822,7 @@ fn text_column(
     with_icon: bool,
     text: impl Fn(&gio::FileInfo) -> String + 'static,
     on_context: Rc<dyn Fn(Option<u32>, &gtk::Widget, f64, f64)>,
+    tab: Rc<RefCell<Weak<Tab>>>,
 ) -> gtk::ColumnViewColumn {
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(move |_, item| {
@@ -2802,6 +2853,7 @@ fn text_column(
             }
         });
         cell.add_controller(click);
+        crate::dnd::install_row(&cell, item.downgrade(), tab.clone());
         item.set_child(Some(&cell));
     });
     factory.connect_bind(move |_, item| {
@@ -2832,6 +2884,7 @@ mod tests {
     #[test]
     fn pair_bookmark_modifiers_pick_the_way_to_open() {
         use super::PairOpen;
+        use gtk::gdk;
         let none = gdk::ModifierType::empty();
         assert_eq!(PairOpen::from_modifiers(none), PairOpen::CurrentTabs);
         assert_eq!(PairOpen::from_modifiers(gdk::ModifierType::CONTROL_MASK), PairOpen::NewTabs);

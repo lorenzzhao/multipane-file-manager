@@ -167,6 +167,12 @@ impl TaskQueue {
         }
     }
 
+    /// Removes the tasks that finished successfully (failed and cancelled ones stay).
+    fn clear_done(&self) {
+        self.tasks.borrow_mut().retain(|t| t.state.get() != TaskState::Done);
+        self.notify();
+    }
+
     /// Removes finished tasks from the list.
     pub fn clear_finished(&self) {
         self.tasks.borrow_mut().retain(|t| t.state.get().is_active());
@@ -248,6 +254,9 @@ impl TaskQueue {
                     }
                 });
             }
+        }
+        if self.state.auto_clear_finished.get() && task.state.get() == TaskState::Done {
+            self.tasks.borrow_mut().retain(|t| !Rc::ptr_eq(t, task));
         }
         self.notify();
         self.start_next();
@@ -384,8 +393,25 @@ impl TaskQueue {
             let queue = self.clone();
             clear.connect_clicked(move |_| queue.clear_finished());
         }
+        let auto_clear = gtk::CheckButton::with_label("Clear finished tasks automatically");
+        auto_clear.set_active(self.state.auto_clear_finished.get());
+        {
+            let queue = self.clone();
+            auto_clear.connect_toggled(move |check| {
+                if let Err(message) = queue.state.set_setting("auto_clear_finished", check.is_active()) {
+                    eprintln!("mpfm: {message}");
+                }
+                if check.is_active() {
+                    queue.clear_done();
+                }
+            });
+        }
+        let footer = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        auto_clear.set_hexpand(true);
+        footer.append(&auto_clear);
+        footer.append(&clear);
         content.append(&scroll);
-        content.append(&clear);
+        content.append(&footer);
         popover.set_child(Some(&content));
 
         // Rows are rebuilt when the set of tasks or a state changes, and only updated in place while

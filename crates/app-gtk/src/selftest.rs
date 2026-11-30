@@ -559,6 +559,94 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         }));
     }
     {
+        // Drag and drop: the drop handler with the keys that pick copy, move or the menu, and the
+        // queue's auto-clear of successful tasks.
+        let (layout, state, dir) = (layout.clone(), state.clone(), dir.clone());
+        let mut phase = 0;
+        let mut ticks = 0;
+        steps.push_back(step("drag and drop", 200, move |r| {
+            use gtk::gdk::ModifierType as M;
+            let tab = layout.panes()[0].current();
+            let dest = dir.join("dest");
+            let queue = layout.queue_for_pane(0);
+            ticks += 1;
+            match phase {
+                0 => {
+                    tab.navigate(dir.clone());
+                    r.check("the list is a drop target", tab.view.observe_controllers().into_iter().flatten().any(|c| c.downcast::<gtk::DropTarget>().is_ok()), || "no DropTarget".into());
+                    fs::write(dir.join("dropme.txt"), "x").unwrap();
+                    fs::write(dir.join("dropme2.txt"), "y").unwrap();
+                    fs::write(dir.join("dropme3.txt"), "z").unwrap();
+                    queue.clear_finished();
+                    state.auto_clear_finished.set(true);
+                    crate::dnd::handle_drop(&tab, tab.view.upcast_ref(), 5.0, 5.0, vec![dir.join("dropme.txt")], dest.clone(), M::ALT_MASK);
+                    phase = 1;
+                    ticks = 0;
+                    false
+                }
+                1 => {
+                    if !dest.join("dropme.txt").exists() || ticks < 3 {
+                        return ticks > 100;
+                    }
+                    r.check("Alt+drop copies", dir.join("dropme.txt").exists(), || "source gone".into());
+                    r.check("a successful task leaves the queue when auto-clear is on", queue.views().is_empty(), || format!("{} tasks listed", queue.views().len()));
+                    crate::dnd::handle_drop(&tab, tab.view.upcast_ref(), 5.0, 5.0, vec![dir.join("dropme2.txt")], dest.clone(), M::SHIFT_MASK);
+                    phase = 2;
+                    ticks = 0;
+                    false
+                }
+                2 => {
+                    if !dest.join("dropme2.txt").exists() || ticks < 3 {
+                        return ticks > 100;
+                    }
+                    r.check("Shift+drop moves", !dir.join("dropme2.txt").exists(), || "source still there".into());
+                    crate::dnd::handle_drop(&tab, tab.view.upcast_ref(), 5.0, 5.0, vec![dir.join("dropme3.txt")], dest.clone(), M::CONTROL_MASK);
+                    phase = 3;
+                    ticks = 0;
+                    false
+                }
+                3 => {
+                    // Ctrl on release: nothing happens until the menu entry is chosen.
+                    let mut found = None;
+                    let mut child = tab.root.first_child();
+                    while let Some(c) = child {
+                        child = c.next_sibling();
+                        if let Ok(p) = c.downcast::<gtk::Popover>() {
+                            let mut item = p.child().and_then(|b| b.first_child());
+                            while let Some(i) = item {
+                                item = i.next_sibling();
+                                if let Ok(b) = i.downcast::<gtk::Button>() {
+                                    if b.label().is_some_and(|l| l.starts_with("Copy 1 item here")) {
+                                        found = Some(b);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let Some(button) = found else { return ticks > 20 };
+                    r.check("Ctrl+drop asks first", !dest.join("dropme3.txt").exists(), || "copied without asking".into());
+                    button.emit_clicked();
+                    phase = 4;
+                    ticks = 0;
+                    false
+                }
+                _ => {
+                    if !dest.join("dropme3.txt").exists() && ticks < 100 {
+                        return false;
+                    }
+                    r.check("'Copy here' in the Ctrl menu copies", dest.join("dropme3.txt").exists() && dir.join("dropme3.txt").exists(), || "not copied".into());
+                    state.auto_clear_finished.set(false);
+                    for name in ["dropme.txt", "dropme2.txt", "dropme3.txt"] {
+                        let _ = fs::remove_file(dest.join(name));
+                        let _ = fs::remove_file(dir.join(name));
+                    }
+                    queue.clear_finished();
+                    true
+                }
+            }
+        }));
+    }
+    {
         // The mouse cursor over the address bar: a hand over a folder name, the text cursor elsewhere.
         let (layout, window) = (layout.clone(), window.clone());
         steps.push_back(step("address cursor", 1, move |r| {

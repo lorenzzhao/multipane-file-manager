@@ -6,6 +6,7 @@
 
 mod clipboard;
 mod bookmarks_ui;
+mod dnd;
 mod ops_ui;
 mod pane;
 mod places_ui;
@@ -686,6 +687,21 @@ fn install_keys(window: &gtk::ApplicationWindow, layout: &Rc<Layout>, state: &Rc
 
 fn make_window(app: &gtk::Application, layout: &Rc<Layout>, state: &Rc<AppState>) -> gtk::ApplicationWindow {
     state.refresh_sessions_menu();
+    // Files dropped on a pane run like a copy/move between panes (queue, conflicts, verify).
+    {
+        let (weak_state, weak_layout) = (Rc::downgrade(state), Rc::downgrade(layout));
+        *state.drop_handler.borrow_mut() = Some(Rc::new(move |tab, kind, sources, dest| {
+            let (Some(state), Some(layout), Some(window)) = (weak_state.upgrade(), weak_layout.upgrade(), tab.window()) else { return };
+            let ctx = ctx_for(&window, &layout, &state);
+            if refuse_in_archive_view(&ctx, tab, "Dropping files into it") {
+                return;
+            }
+            if kind == OpKind::Move && sources.iter().any(|s| state.is_archive_path(s)) {
+                return ops_ui::show_info(&window, "This is a read-only view of an archive", "Moving out of it would only change a temporary copy. Copy the files instead.");
+            }
+            transfer_paths(&ctx, kind, sources, dest);
+        }));
+    }
     let menubar = gtk::PopoverMenuBar::from_model(Some(&build_menu_model(&state.config, &state.sessions_menu)));
     menubar.set_hexpand(true);
     // Menu bar on the left, quick toggles for settings on the right.
@@ -874,6 +890,8 @@ mod tests {
         assert!(!binding_allowed_while_typing(gdk::Key::Tab, none));
         assert!(!binding_allowed_while_typing(gdk::Key::Tab, gdk::ModifierType::SHIFT_MASK));
         assert!(!binding_allowed_while_typing(gdk::Key::Delete, none));
+        // Delete and Shift+Delete (trash, delete permanently) stay with a focused text field.
+        assert!(!binding_allowed_while_typing(gdk::Key::Delete, gdk::ModifierType::SHIFT_MASK));
         // Commands still work while typing.
         assert!(binding_allowed_while_typing(gdk::Key::l, ctrl));
         assert!(binding_allowed_while_typing(gdk::Key::t, ctrl));
