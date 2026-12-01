@@ -4,6 +4,10 @@
 //! Folder listing uses GTK's `DirectoryList`; long-running work goes
 //! through `core-ops` / `core-tools` on a worker thread.
 
+// On Windows a program of the console subsystem always opens a command window; this is a window
+// program, so it must not (messages that would go to a console are dropped instead).
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod clipboard;
 mod bookmarks_ui;
 mod dnd;
@@ -865,7 +869,9 @@ fn build_ui(app: &gtk::Application, state: &Rc<AppState>) {
 fn main() -> glib::ExitCode {
     // GTK's Vulkan renderer prints "VK_SUBOPTIMAL_KHR" warnings whenever the window is resized;
     // the OpenGL renderer is just as fast for this program. A GSK_RENDERER set by the user wins.
-    if std::env::var_os("GSK_RENDERER").is_none() {
+    // Not on Windows: there GTK picks the renderer itself (forcing OpenGL fails for popup surfaces
+    // that lack Direct Composition: "Failed to realize renderer 'GskGLRenderer'").
+    if cfg!(not(windows)) && std::env::var_os("GSK_RENDERER").is_none() {
         std::env::set_var("GSK_RENDERER", "gl");
     }
     let selftest = std::env::var_os("MPFM_SELFTEST").is_some();

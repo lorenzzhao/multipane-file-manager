@@ -21,6 +21,7 @@ Panes come in left/right pairs; pairs are stacked vertically (up to 8).
   with background progress, cancel, skip / keep both / overwrite, and optional
   verify-after-copy (SHA-256)
 - Quick filter (Ctrl+F) and type-ahead (just type a name); a ".." row at the top of every folder goes one level up
+- A click anywhere in a pane (also on its empty area) focuses it
 - Status line under every pane (items, selection size, free space); empty folders explain themselves; compact or comfortable rows (Settings); tab captions show the folder name or, with the folder icon in the menu bar or the setting `tab_full_path`, the whole path shortened in the middle; tabs can be dragged to reorder and close with a button on hover
 - Drag and drop between panes and from or to other programs: a plain drop moves on the same drive and copies across drives, Shift moves, Alt copies, Ctrl on release opens a Copy/Move menu; drops go into the folder under the pointer
 - Click a column header to sort by name, size or modified (click again to reverse; an arrow shows the order; folders stay first). Two kinds of bookmarks: folder favorites (star menu in the tab row; Ctrl+click opens in a new tab) and pane pair bookmarks (star on the sash: one folder per pane, opened in the current tabs, in new tabs, as a new pair above/below or in a new program instance; Ctrl/Shift+click on an entry); File > Bookmarks manager (Ctrl+B) adds, modifies, deletes and reorders them

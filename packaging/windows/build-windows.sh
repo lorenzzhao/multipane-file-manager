@@ -169,7 +169,9 @@ EOF
 cat > "$PKG/INSTALL.txt" <<EOF
 multipane-file-manager $VERSION (Windows, x86_64)
 
-Unzip anywhere and start "Multipane File Manager.cmd" (or bin\\mpfm.exe). Nothing is installed.
+Unzip anywhere and start bin\\mpfm.exe (it opens no command window). "Multipane File Manager.cmd" starts it too.
+For a shortcut: right-click bin\\mpfm.exe, then "Show more options", "Send to", "Desktop (create shortcut)", or
+pin it to the taskbar or Start menu. Nothing is installed.
 SOURCE_OFFER.txt: how to obtain the source code of the bundled libraries.
 Settings are stored in %APPDATA%\\multipane-file-manager.
 Long paths: file names beyond 260 characters need the Windows setting "Enable Win32 long paths"

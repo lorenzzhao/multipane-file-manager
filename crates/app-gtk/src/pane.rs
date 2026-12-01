@@ -1394,6 +1394,23 @@ fn tab_title_of(shown: &str) -> String {
     folder_name_of(shown, cfg!(windows))
 }
 
+/// Name of the click controller of a pane that moves the focus into it (tests look for it).
+pub const PANE_FOCUS_CONTROLLER: &str = "mpfm-pane-focus";
+
+fn find_column_view(widget: &gtk::Widget) -> Option<gtk::ColumnView> {
+    if let Some(view) = widget.downcast_ref::<gtk::ColumnView>() {
+        return Some(view.clone());
+    }
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        child = c.next_sibling();
+        if let Some(view) = find_column_view(&c) {
+            return Some(view);
+        }
+    }
+    None
+}
+
 /// Right-aligns the header label `title` (the numbers below it are right-aligned).
 fn align_header_right(widget: &gtk::Widget, title: &str) {
     if let Some(label) = widget.downcast_ref::<gtk::Label>() {
@@ -1447,6 +1464,32 @@ impl Pane {
         // Always shown, also for a single tab: the two panes of a pair then line up.
         root.set_show_tabs(true);
         root.add_css_class("pane-frame");
+        // A click anywhere in the pane (the empty part of the list, the status line, the tab row)
+        // moves the keyboard focus here, if it is in another pane. The click itself goes on.
+        {
+            let click = gtk::GestureClick::new();
+            click.set_button(0);
+            click.set_propagation_phase(gtk::PropagationPhase::Capture);
+            click.set_name(Some(PANE_FOCUS_CONTROLLER));
+            let weak_root = root.downgrade();
+            click.connect_pressed(move |gesture, _, _, _| {
+                // Never claim the sequence: rows, buttons and the address bar still get their click.
+                gesture.set_state(gtk::EventSequenceState::None);
+                let Some(root) = weak_root.upgrade() else { return };
+                let Some(window) = root.root().and_then(|r| r.downcast::<gtk::Window>().ok()) else { return };
+                let inside = gtk::prelude::GtkWindowExt::focus(&window)
+                    .is_some_and(|f| f == *root.upcast_ref::<gtk::Widget>() || f.is_ancestor(&root));
+                if !inside {
+                    if let Some(page) = root.current_page().and_then(|p| root.nth_page(Some(p))) {
+                        // The tab's list (the first focusable child there is the list view).
+                        if let Some(view) = find_column_view(&page) {
+                            view.grab_focus();
+                        }
+                    }
+                }
+            });
+            root.add_controller(click);
+        }
         let flat_button = |icon: &str, tip: &str| {
             let b = gtk::Button::from_icon_name(icon);
             b.set_tooltip_text(Some(tip));

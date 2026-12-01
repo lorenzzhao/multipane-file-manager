@@ -740,6 +740,34 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         }));
     }
     {
+        // A click into an unfocused pane (also on its empty area) moves the focus there.
+        let (layout, window) = (layout.clone(), window.clone());
+        steps.push_back(step("click focuses a pane", 1, move |r| {
+            let panes = layout.panes();
+            panes[1].current().view.grab_focus();
+            let click = panes[0]
+                .root
+                .observe_controllers()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c.downcast::<gtk::EventController>().ok())
+                .find(|c| c.name().is_some_and(|n| n == crate::pane::PANE_FOCUS_CONTROLLER));
+            let Some(click) = click else {
+                r.check("a pane has the click controller that takes the focus", false, || "missing".into());
+                return true;
+            };
+            click.emit_by_name::<()>("pressed", &[&1i32, &5.0f64, &5.0f64]);
+            let focus = gtk::prelude::GtkWindowExt::focus(&window);
+            let inside = focus.as_ref().is_some_and(|f| f.is_ancestor(&panes[0].root));
+            r.check("a click in an unfocused pane moves the focus into it", inside, || format!("focus on {focus:?}"));
+            // Clicking the pane that has the focus changes nothing.
+            click.emit_by_name::<()>("pressed", &[&1i32, &5.0f64, &5.0f64]);
+            let again = gtk::prelude::GtkWindowExt::focus(&window);
+            r.check("... and a click in the focused pane leaves it where it is", again == focus, || "focus moved".into());
+            true
+        }));
+    }
+    {
         // The mouse cursor over the address bar: a hand over a folder name, the text cursor elsewhere.
         let (layout, window) = (layout.clone(), window.clone());
         steps.push_back(step("address cursor", 1, move |r| {
