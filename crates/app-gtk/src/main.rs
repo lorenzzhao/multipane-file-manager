@@ -21,6 +21,9 @@ mod screenshot;
 mod selftest;
 mod stress;
 mod tools_ui;
+mod vdrop;
+#[cfg(windows)]
+mod winole;
 
 use core_config::Config;
 use core_ops::Conflict;
@@ -859,6 +862,7 @@ fn build_ui(app: &gtk::Application, state: &Rc<AppState>) {
     let window = make_window(app, &layout, state);
 
     window.present();
+    dnd::install_virtual_drop(&window, Rc::downgrade(&layout));
     // After the window is mapped; also shows the active-pane highlight.
     let first = layout.panes()[0].current();
     glib::idle_add_local_once(move || {

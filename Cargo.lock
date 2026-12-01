@@ -10,12 +10,14 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "app-gtk"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "core-config",
  "core-ops",
  "core-tools",
  "gtk4",
+ "windows",
+ "windows-core",
 ]
 
 [[package]]
@@ -125,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "core-config"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "serde",
  "toml 0.8.23",
@@ -134,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "core-ops"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "libc",
  "sha2",
@@ -143,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "core-tools"
-version = "0.9.3"
+version = "0.9.4"
 dependencies = [
  "core-ops",
  "flate2",
@@ -154,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "core-vfs"
-version = "0.9.3"
+version = "0.9.4"
 
 [[package]]
 name = "cpufeatures"

@@ -88,6 +88,40 @@ thread_local! {
     static SCROLL_TIMER: Cell<bool> = const { Cell::new(false) };
 }
 
+#[cfg(windows)]
+thread_local! {
+    /// A native drag (see `winole::start_file_drag`) is running.
+    static NATIVE_DRAG: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Windows: starts the drag of `paths` through the shell instead of GTK. True if that is done
+/// (GTK must then not start its own drag); false: use GTK's drag (also if `MPFM_GTK_DRAG` is set).
+#[cfg(windows)]
+fn native_drag(source: &gtk::DragSource, paths: &[PathBuf]) -> bool {
+    if std::env::var_os("MPFM_GTK_DRAG").is_some() {
+        return false;
+    }
+    // GTK asks again on every motion until it gets a drag: one is enough.
+    if NATIVE_DRAG.with(Cell::get) {
+        return true;
+    }
+    RIGHT_DRAG.with(|c| c.set(source.current_button() != gdk::BUTTON_PRIMARY));
+    let done = || {
+        glib::MainContext::default().invoke(|| {
+            NATIVE_DRAG.with(|c| c.set(false));
+            RIGHT_DRAG.with(|c| c.set(false));
+        })
+    };
+    if !crate::winole::start_file_drag(paths.to_vec(), done) {
+        RIGHT_DRAG.with(|c| c.set(false));
+        return false;
+    }
+    NATIVE_DRAG.with(|c| c.set(true));
+    // The button release now goes to the shell: GTK's gesture must not wait for it.
+    source.set_state(gtk::EventSequenceState::Denied);
+    true
+}
+
 /// The files a drop offers an action for: prefer move, as the keys decide later.
 fn preferred_action(target: &gtk::DropTarget) -> gdk::DragAction {
     let offered = target.current_drop().map(|d| d.actions()).unwrap_or_else(gdk::DragAction::all);
@@ -168,12 +202,19 @@ pub fn install_row(cell: &gtk::Widget, item: glib::WeakRef<gtk::ListItem>, tab: 
     source.set_actions(gdk::DragAction::COPY | gdk::DragAction::MOVE | gdk::DragAction::LINK);
     {
         let (item, tab) = (item.clone(), tab.clone());
-        source.connect_prepare(move |_, _, _| {
+        source.connect_prepare(move |source, _, _| {
             let (item, tab) = (item.upgrade()?, tab.borrow().upgrade()?);
             let paths = tab.drag_paths(item.position());
             if paths.is_empty() {
                 return None;
             }
+            // Windows: the shell starts the drag, so that browsers and Explorer can take the files.
+            #[cfg(windows)]
+            if native_drag(source, &paths) {
+                return None;
+            }
+            #[cfg(not(windows))]
+            let _ = source;
             let files: Vec<gio::File> = paths.iter().map(gio::File::for_path).collect();
             Some(gdk::ContentProvider::for_value(&gdk::FileList::from_array(&files).to_value()))
         });
@@ -425,5 +466,125 @@ mod tests {
         assert!(is_inside(Path::new("/a/b/c"), Path::new("/a/b")));
         assert!(!is_inside(Path::new("/a/bc"), Path::new("/a/b")));
         assert!(!is_inside(Path::new("/a"), Path::new("/a/b")));
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Windows: files that Explorer shows inside a ZIP archive (virtual files)
+// ---------------------------------------------------------------------------------------------
+
+/// Makes the window take "virtual files" (Explorer's ZIP view, mail attachments): they are
+/// extracted to a temporary folder and moved into the pane under the pointer. Does nothing on
+/// other systems.
+pub fn install_virtual_drop(window: &gtk::ApplicationWindow, layout: Weak<crate::pane::Layout>) {
+    #[cfg(windows)]
+    windows_only::install(window, layout);
+    #[cfg(not(windows))]
+    let _ = (window, layout);
+}
+
+#[cfg(windows)]
+mod windows_only {
+    use super::*;
+    use crate::pane::Layout;
+
+    extern "C" {
+        fn gdk_win32_surface_get_handle(surface: *mut gdk::ffi::GdkSurface) -> *mut std::ffi::c_void;
+    }
+
+    fn hwnd_of(window: &gtk::ApplicationWindow) -> Option<isize> {
+        use glib::translate::ToGlibPtr;
+        use gtk::prelude::NativeExt;
+        let surface = window.surface()?;
+        let handle = unsafe { gdk_win32_surface_get_handle(surface.to_glib_none().0) };
+        (!handle.is_null()).then_some(handle as isize)
+    }
+
+    struct Host {
+        window: glib::WeakRef<gtk::ApplicationWindow>,
+        layout: Weak<Layout>,
+        marked: RefCell<Option<glib::WeakRef<gtk::Widget>>>,
+    }
+
+    impl Host {
+        /// The tab of the pane under the window point (device pixels).
+        fn tab_at(&self, x: i32, y: i32) -> Option<Rc<Tab>> {
+            let window = self.window.upgrade()?;
+            let scale = gtk::prelude::NativeExt::surface(&window)?.scale().max(0.1);
+            let widget = window.pick(f64::from(x) / scale, f64::from(y) / scale, gtk::PickFlags::DEFAULT)?;
+            let layout = self.layout.upgrade()?;
+            let pane = layout.panes().into_iter().find(|p| widget == *p.root.upcast_ref::<gtk::Widget>() || widget.is_ancestor(&p.root))?;
+            let tab = pane.current();
+            tab.drop_destination(None).map(|_| tab)
+        }
+    }
+
+    impl crate::winole::DropHost for Host {
+        fn accepts(&self, x: i32, y: i32) -> bool {
+            let tab = self.tab_at(x, y);
+            let view: Option<gtk::Widget> = tab.as_ref().map(|t| t.view.clone().upcast());
+            let previous = self.marked.borrow_mut().take().and_then(|w| w.upgrade());
+            if let Some(previous) = previous {
+                if Some(&previous) != view.as_ref() {
+                    clear_marks(&previous);
+                }
+            }
+            if let Some(view) = &view {
+                view.add_css_class("drop-target");
+                *self.marked.borrow_mut() = Some(view.downgrade());
+            }
+            tab.is_some()
+        }
+
+        fn left(&self) {
+            if let Some(widget) = self.marked.borrow_mut().take().and_then(|w| w.upgrade()) {
+                clear_marks(&widget);
+            }
+        }
+
+        fn busy(&self, on: bool) {
+            if let Some(window) = self.window.upgrade() {
+                window.set_sensitive(!on);
+            }
+        }
+
+        fn pump(&self) {
+            let context = glib::MainContext::default();
+            for _ in 0..50 {
+                if !context.iteration(false) {
+                    break;
+                }
+            }
+        }
+
+        fn dropped(&self, x: i32, y: i32, files: Vec<PathBuf>) {
+            let Some(tab) = self.tab_at(x, y) else { return };
+            let Some(dest) = tab.drop_destination(None) else { return };
+            let Some(handler) = tab.state().drop_handler.borrow().clone() else { return };
+            // The extracted files are ours: move them. After the drop has finished (dialogs).
+            glib::idle_add_local_once(move || handler(&tab, OpKind::Move, files, dest));
+        }
+
+        fn failed(&self, message: String) {
+            if let Some(window) = self.window.upgrade() {
+                glib::idle_add_local_once(move || ops_ui::show_info(&window, "Dropped files", &message));
+            }
+        }
+    }
+
+    pub fn install(window: &gtk::ApplicationWindow, layout: Weak<Layout>) {
+        let host = Rc::new(Host { window: window.downgrade(), layout, marked: RefCell::new(None) });
+        let window = window.downgrade();
+        let mut tries = 0;
+        // GDK registers its drop target when the window is shown: wait for it a little.
+        glib::timeout_add_local(Duration::from_millis(300), move || {
+            tries += 1;
+            let Some(window) = window.upgrade() else { return glib::ControlFlow::Break };
+            let installed = hwnd_of(&window).is_some_and(|hwnd| crate::winole::install_hook(hwnd, host.clone()));
+            if installed || tries >= 20 {
+                return glib::ControlFlow::Break;
+            }
+            glib::ControlFlow::Continue
+        });
     }
 }
