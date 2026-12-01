@@ -155,8 +155,49 @@ fn gvfs_location(path: &Path) -> Option<(String, String, bool)> {
 pub fn display_address(path: &Path) -> String {
     match gvfs_location(path) {
         Some((base, rest, _)) => format!("{base}{rest}"),
-        None => path.to_string_lossy().into_owned(),
+        None => strip_verbatim(&path.to_string_lossy()),
     }
+}
+
+/// `\\?\C:\dir` (the Windows form for paths beyond 260 characters) as `C:\dir`, and
+/// `\\?\UNC\srv\share` as `\\srv\share`; anything else unchanged.
+pub fn strip_verbatim(text: &str) -> String {
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+/// The path a folder listing should use. On Windows, paths of `threshold` characters or more get the
+/// `\\?\` prefix: without it the system refuses every file whose full name passes 260 characters,
+/// and GLib then silently leaves such files out of the list. Elsewhere, and for short paths, the
+/// path itself.
+pub fn listing_path(path: &Path) -> PathBuf {
+    listing_path_for(path, cfg!(windows), 120)
+}
+
+fn listing_path_for(path: &Path, windows: bool, threshold: usize) -> PathBuf {
+    let Some(text) = path.to_str() else { return path.to_path_buf() };
+    if !windows || text.len() < threshold || text.starts_with(r"\\?\") {
+        return path.to_path_buf();
+    }
+    let backslashes = text.replace('/', "\\");
+    if let Some(unc) = backslashes.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{unc}"))
+    } else if is_drive_path(text) {
+        PathBuf::from(format!(r"\\?\{backslashes}"))
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// `C:\...` or `C:/...` (or just `C:`).
+fn is_drive_path(text: &str) -> bool {
+    let b = text.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/') && !text[1..].starts_with("://")
 }
 
 /// For the root folder of an SMB share: the URI of its server (`smb://server/`), which lists the
@@ -176,6 +217,9 @@ pub fn smb_server_of_share_root(path: &Path) -> Option<String> {
 /// text is not an absolute path or URI.
 pub fn path_prefix_at(text: &str, index: usize) -> Option<String> {
     let index = index.min(text.len());
+    if is_drive_path(text) || (text.starts_with(r"\\") && !text.starts_with(r"\\?\")) {
+        return Some(windows_prefix_at(text, index));
+    }
     let start = match text.find("://") {
         Some(p) => p + 3,
         None if text.starts_with('/') => 0,
@@ -192,10 +236,79 @@ pub fn path_prefix_at(text: &str, index: usize) -> Option<String> {
     Some(if end == 0 { "/".to_owned() } else { text[..end].to_owned() })
 }
 
+/// `path_prefix_at` for Windows addresses: `C:\Users\me\docs` (also with `/`) and
+/// `\\server\share\dir`. The drive (or server and share) is the root folder.
+fn windows_prefix_at(text: &str, index: usize) -> String {
+    let sep = |c: char| c == '\\' || c == '/';
+    let find_sep = |from: usize| text[from..].find(sep).map(|i| from + i);
+    let root_end = if let Some(unc) = text.strip_prefix(r"\\") {
+        // `\\server\share`: root ends at the separator after the share (or the text's end).
+        let server_end = unc.find(sep).map(|i| i + 2);
+        match server_end {
+            Some(s) => find_sep(s + 1).unwrap_or(text.len()),
+            None => text.len(),
+        }
+    } else {
+        // `C:` plus its separator.
+        let after = text[2..].chars().next().map_or(2, |c| 2 + c.len_utf8());
+        after.min(text.len())
+    };
+    if index < root_end || (index == root_end && text.starts_with(r"\\")) {
+        let root = &text[..root_end];
+        return if is_drive_path(text) && root.len() == 2 { format!("{root}\\") } else { root.to_owned() };
+    }
+    let end = find_sep(index).unwrap_or(text.len());
+    if end <= root_end {
+        return text[..root_end].to_owned();
+    }
+    text[..end].to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testutil::scratch;
+
+    #[test]
+    fn windows_addresses_are_clickable_too() {
+        let t = r"C:\Users\me\docs\old";
+        assert_eq!(path_prefix_at(t, 0).as_deref(), Some(r"C:\"));
+        assert_eq!(path_prefix_at(t, 1).as_deref(), Some(r"C:\"));
+        assert_eq!(path_prefix_at(t, 2).as_deref(), Some(r"C:\"));
+        assert_eq!(path_prefix_at(t, 5).as_deref(), Some(r"C:\Users"));
+        assert_eq!(path_prefix_at(t, 9).as_deref(), Some(r"C:\Users\me"));
+        assert_eq!(path_prefix_at(t, 14).as_deref(), Some(r"C:\Users\me\docs"));
+        assert_eq!(path_prefix_at(t, 20).as_deref(), Some(r"C:\Users\me\docs\old"));
+        assert_eq!(path_prefix_at("D:/data/x", 6).as_deref(), Some("D:/data"));
+        assert_eq!(path_prefix_at("D:/data/x", 1).as_deref(), Some("D:/"));
+        let unc = r"\\srv\share\dir\sub";
+        assert_eq!(path_prefix_at(unc, 3).as_deref(), Some(r"\\srv\share"));
+        assert_eq!(path_prefix_at(unc, 9).as_deref(), Some(r"\\srv\share"));
+        assert_eq!(path_prefix_at(unc, 14).as_deref(), Some(r"\\srv\share\dir"));
+        assert_eq!(path_prefix_at(unc, 19).as_deref(), Some(r"\\srv\share\dir\sub"));
+        assert_eq!(path_prefix_at(r"\\srv", 3).as_deref(), Some(r"\\srv"));
+        assert_eq!(path_prefix_at("relative\\path", 3), None);
+        // A scheme is not a drive letter.
+        assert_eq!(path_prefix_at("s://srv/x", 5).as_deref(), Some("s://srv"));
+    }
+
+    #[test]
+    fn long_windows_paths_get_the_verbatim_prefix_for_listing() {
+        let long = format!(r"C:\{}", "a\\".repeat(70));
+        let p = listing_path_for(Path::new(&long), true, 120);
+        assert_eq!(p, PathBuf::from(format!(r"\\?\{long}")));
+        assert_eq!(display_address(&p), long);
+        // Short paths, other systems and already prefixed paths stay as they are.
+        assert_eq!(listing_path_for(Path::new(r"C:\short"), true, 120), PathBuf::from(r"C:\short"));
+        assert_eq!(listing_path_for(Path::new(&long), false, 120), PathBuf::from(&long));
+        assert_eq!(listing_path_for(&p, true, 120), p);
+        let unc = format!(r"\\srv\share\{}", "b\\".repeat(70));
+        assert_eq!(listing_path_for(Path::new(&unc), true, 120), PathBuf::from(format!(r"\\?\UNC\srv\share\{}", "b\\".repeat(70))));
+        assert_eq!(strip_verbatim(r"\\?\UNC\srv\share\x"), r"\\srv\share\x");
+        assert_eq!(strip_verbatim("/home/me"), "/home/me");
+        // Forward slashes are not understood behind the prefix: they become backslashes.
+        assert_eq!(listing_path_for(Path::new(&format!("C:/{}", "a/".repeat(70))), true, 120), PathBuf::from(format!(r"\\?\C:\{}", "a\\".repeat(70))));
+    }
 
     #[test]
     fn address_resolution() {

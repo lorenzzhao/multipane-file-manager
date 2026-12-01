@@ -23,6 +23,8 @@ pub struct AppState {
     pub restore_session: Cell<bool>,
     pub auto_hide_progress: Cell<bool>,
     pub auto_clear_finished: Cell<bool>,
+    pub tab_full_path: Cell<bool>,
+    pub compact_rows: Cell<bool>,
     settings_path: Option<PathBuf>,
     pub bookmarks: RefCell<Bookmarks>,
     bookmarks_path: Option<PathBuf>,
@@ -33,8 +35,8 @@ pub struct AppState {
     /// Started by "open in new program instance": the two folders to show, and it must not
     /// overwrite the files the first instance owns.
     pub startup_pair: Option<(String, String)>,
-    /// Called with the new value whenever "Show hidden files" changes (keeps the toolbar toggle in step).
-    hidden_listeners: RefCell<Vec<Box<dyn Fn(bool)>>>,
+    /// Called with the new value whenever the named yes/no setting changes (keeps toggles and views in step).
+    setting_listeners: RefCell<Vec<(&'static str, Box<dyn Fn(bool)>)>>,
     archive_root: PathBuf,
     /// Runs a drop of files onto a pane (copy or move into a folder, with conflict handling and the
     /// task queue); set by the window.
@@ -68,6 +70,8 @@ impl AppState {
             restore_session: Cell::new(config.restore_session),
             auto_hide_progress: Cell::new(config.auto_hide_progress),
             auto_clear_finished: Cell::new(config.auto_clear_finished),
+            tab_full_path: Cell::new(config.tab_full_path),
+            compact_rows: Cell::new(config.compact_rows),
             settings_path: Config::default_path(),
             config,
             bookmarks: RefCell::new(bookmarks),
@@ -76,7 +80,7 @@ impl AppState {
             sessions_path,
             sessions_menu: gio::Menu::new(),
             startup_pair,
-            hidden_listeners: RefCell::new(Vec::new()),
+            setting_listeners: RefCell::new(Vec::new()),
             archive_root: archives.join(std::process::id().to_string()),
             drop_handler: RefCell::new(None),
             archive_counter: Cell::new(0),
@@ -93,6 +97,8 @@ impl AppState {
             "verify_after_copy" => self.verify_after_copy.get(),
             "auto_hide_progress" => self.auto_hide_progress.get(),
             "auto_clear_finished" => self.auto_clear_finished.get(),
+            "tab_full_path" => self.tab_full_path.get(),
+            "compact_rows" => self.compact_rows.get(),
             _ => false,
         }
     }
@@ -106,10 +112,12 @@ impl AppState {
             "verify_after_copy" => self.verify_after_copy.set(value),
             "auto_hide_progress" => self.auto_hide_progress.set(value),
             "auto_clear_finished" => self.auto_clear_finished.set(value),
+            "tab_full_path" => self.tab_full_path.set(value),
+            "compact_rows" => self.compact_rows.set(value),
             _ => return Err(format!("unknown setting {key}")),
         }
-        if key == "show_hidden" {
-            for listener in self.hidden_listeners.borrow().iter() {
+        for (name, listener) in self.setting_listeners.borrow().iter() {
+            if *name == key {
                 listener(value);
             }
         }
@@ -119,8 +127,9 @@ impl AppState {
         }
     }
 
-    pub fn on_hidden_changed(&self, listener: impl Fn(bool) + 'static) {
-        self.hidden_listeners.borrow_mut().push(Box::new(listener));
+    /// Calls `listener` with the new value whenever the setting `key` changes.
+    pub fn on_setting_changed(&self, key: &'static str, listener: impl Fn(bool) + 'static) {
+        self.setting_listeners.borrow_mut().push((key, Box::new(listener)));
     }
 
     /// Saves the named sessions and refreshes the "Session" submenu.
@@ -341,6 +350,12 @@ pub struct Tab {
     completion: RefCell<Option<CompletionCycle>>,
     /// True while the program itself changes the address text.
     completing: Cell<bool>,
+    /// "42 items, 86 GB free" under the list.
+    status: gtk::Label,
+    /// Shown over an empty list ("This folder is empty ...").
+    empty_label: gtk::Label,
+    /// Free space of the drive of the shown folder, once known.
+    free_space: Cell<Option<u64>>,
 }
 
 impl Drop for Tab {
@@ -355,7 +370,7 @@ impl Drop for Tab {
 
 impl Tab {
     fn new(start: PathBuf, state: Rc<AppState>) -> Rc<Self> {
-        let list = gtk::DirectoryList::new(Some(ATTRIBUTES), Some(&gio::File::for_path(&start)));
+        let list = gtk::DirectoryList::new(Some(ATTRIBUTES), Some(&gio::File::for_path(core_tools::address::listing_path(&start))));
         // Pick up changes made by file operations and other programs.
         list.set_monitored(true);
 
@@ -405,9 +420,9 @@ impl Tab {
             })
         };
         let columns = [
-            text_column("Name", true, true, |i| i.display_name().to_string(), on_context.clone(), tab_cell.clone()),
-            text_column("Size", false, false, size_text, on_context.clone(), tab_cell.clone()),
-            text_column("Modified", false, false, modified_text, on_context.clone(), tab_cell.clone()),
+            text_column("Name", true, true, None, false, |i| i.display_name().to_string(), on_context.clone(), tab_cell.clone()),
+            text_column("Size", false, false, Some("size-cell"), true, size_text, on_context.clone(), tab_cell.clone()),
+            text_column("Modified", false, false, Some("modified-cell"), false, modified_text, on_context.clone(), tab_cell.clone()),
         ];
         for column in &columns {
             // The header click and its arrow are the column view's; the real ordering (folders
@@ -440,6 +455,17 @@ impl Tab {
         }
         add_type_ahead(&view, &selection);
         crate::dnd::install_view(&view, tab_cell.clone());
+        align_header_right(view.upcast_ref(), "Size");
+        // The header buttons of some views only exist once the view is shown.
+        view.connect_map(|view| {
+            align_header_right(view.upcast_ref(), "Size");
+            let weak = view.downgrade();
+            glib::timeout_add_local_once(Duration::from_millis(50), move || {
+                if let Some(view) = weak.upgrade() {
+                    align_header_right(view.upcast_ref(), "Size");
+                }
+            });
+        });
 
         let address = gtk::Entry::new();
         address.set_has_frame(false);
@@ -460,12 +486,34 @@ impl Tab {
         }
 
         let scrolled = gtk::ScrolledWindow::builder().child(&view).vexpand(true).build();
+        let empty_label = gtk::Label::new(None);
+        empty_label.add_css_class("dim-label");
+        empty_label.add_css_class("empty-state");
+        empty_label.set_wrap(true);
+        empty_label.set_justify(gtk::Justification::Center);
+        empty_label.set_halign(gtk::Align::Center);
+        empty_label.set_valign(gtk::Align::Center);
+        empty_label.set_margin_start(16);
+        empty_label.set_margin_end(16);
+        empty_label.set_can_target(false);
+        empty_label.set_visible(false);
+        let list_area = gtk::Overlay::new();
+        list_area.set_child(Some(&scrolled));
+        list_area.add_overlay(&empty_label);
+        list_area.set_vexpand(true);
+        let status = gtk::Label::new(None);
+        status.add_css_class("pane-status");
+        status.set_xalign(0.0);
+        status.set_ellipsize(gtk::pango::EllipsizeMode::End);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&address);
         root.append(&filter_entry);
-        root.append(&scrolled);
+        root.append(&list_area);
+        root.append(&status);
+        view.add_css_class(if state.compact_rows.get() { "compact" } else { "comfortable" });
 
-        let title = gtk::Label::new(Some(&tab_title(&start)));
+        let title = gtk::Label::new(Some(&tab_caption(&core_tools::address::display_address(&start), state.tab_full_path.get(), cfg!(windows))));
+        title.set_tooltip_text(Some(&core_tools::address::display_address(&start)));
         title.set_width_chars(8);
         title.set_max_width_chars(40);
         title.set_hexpand(true);
@@ -492,7 +540,28 @@ impl Tab {
             archive_origin: RefCell::new(None),
             completion: RefCell::new(None),
             completing: Cell::new(false),
+            status,
+            empty_label,
+            free_space: Cell::new(None),
         });
+        {
+            // The status line and the empty-folder text follow the list.
+            let weak = Rc::downgrade(&tab);
+            let update = move || {
+                if let Some(tab) = weak.upgrade() {
+                    tab.update_status();
+                }
+            };
+            let again = update.clone();
+            tab.selection.connect_selection_changed(move |_, _, _| again());
+            let again = update.clone();
+            tab.selection.connect_items_changed(move |_, _, _, _| again());
+            let again = update.clone();
+            tab.list.connect_notify_local(Some("loading"), move |_, _| again());
+            tab.list.connect_notify_local(Some("error"), move |_, _| update());
+        }
+        tab.update_status();
+        tab.refresh_free_space();
         tab.address.set_text(&core_tools::address::display_address(&start));
         *tab_cell.borrow_mut() = Rc::downgrade(&tab);
         tab.update_parent_row();
@@ -1009,6 +1078,88 @@ impl Tab {
         self.virtual_uri.borrow().is_some()
     }
 
+    /// The address of the shown folder or server, as the address bar shows it.
+    fn shown_location(&self) -> String {
+        match &*self.virtual_uri.borrow() {
+            Some(uri) => uri.clone(),
+            None => core_tools::address::display_address(&self.cwd.borrow()),
+        }
+    }
+
+    /// Sets the tab caption: the folder name, or the whole path (shortened in the middle by the
+    /// label) if the setting asks for it. The tooltip always has the full address.
+    pub fn update_title(&self) {
+        let shown = self.shown_location();
+        self.title.set_text(&tab_caption(&shown, self.state.tab_full_path.get(), cfg!(windows)));
+        self.title.set_tooltip_text(Some(&shown));
+    }
+
+    /// Compact or comfortable rows.
+    pub fn set_compact(&self, compact: bool) {
+        self.view.remove_css_class(if compact { "comfortable" } else { "compact" });
+        self.view.add_css_class(if compact { "compact" } else { "comfortable" });
+    }
+
+    /// The status line and the empty-state text (for tests).
+    pub fn status_and_empty_text(&self) -> (String, Option<String>) {
+        let empty = self.empty_label.is_visible().then(|| self.empty_label.text().to_string());
+        (self.status.text().to_string(), empty)
+    }
+
+    /// Items, selection and free space under the list, and the text shown over an empty list.
+    fn update_status(&self) {
+        let total = self.selection.n_items();
+        let skip = u32::from(self.parent_row.n_items() > 0 && !self.is_virtual());
+        let items = total.saturating_sub(skip);
+        let (mut selected, mut bytes) = (0u32, 0u64);
+        for i in skip..total {
+            if self.selection.is_selected(i) {
+                selected += 1;
+                if let Some(info) = self.selection.item(i).and_downcast::<gio::FileInfo>() {
+                    if info.file_type() != gio::FileType::Directory {
+                        bytes += info.size().max(0) as u64;
+                    }
+                }
+            }
+        }
+        let free = self.free_space.get();
+        self.status.set_text(&status_text(items, selected, bytes, free));
+        let loading = self.list.is_loading();
+        let error = self.list.error();
+        let text = if items == 0 && !loading {
+            if error.is_some() {
+                Some("This folder cannot be read. Check that it still exists and that you may open it.")
+            } else if self.filter_entry.is_visible() && !self.filter_entry.text().is_empty() {
+                Some("No names match the filter.")
+            } else if self.is_virtual() {
+                Some("This server shows no shares.")
+            } else {
+                Some("This folder is empty. Drop files here to copy or move them.")
+            }
+        } else {
+            None
+        };
+        self.empty_label.set_visible(text.is_some());
+        if let Some(text) = text {
+            self.empty_label.set_text(text);
+        }
+    }
+
+    /// Asks (without blocking) how much space is free on the drive of the shown folder.
+    fn refresh_free_space(self: &Rc<Self>) {
+        if self.is_virtual() {
+            self.free_space.set(None);
+            return self.update_status();
+        }
+        let file = gio::File::for_path(core_tools::address::listing_path(&self.cwd.borrow()));
+        let weak = Rc::downgrade(self);
+        file.query_filesystem_info_async("filesystem::free", glib::Priority::DEFAULT, gio::Cancellable::NONE, move |result| {
+            let Some(tab) = weak.upgrade() else { return };
+            tab.free_space.set(result.ok().map(|info| info.attribute_uint64("filesystem::free")));
+            tab.update_status();
+        });
+    }
+
     /// Lists the shares of an SMB server (`smb://server/`) in this pane, like a folder.
     pub fn show_uri(self: &Rc<Self>, uri: String) {
         let had_focus = self.list_has_focus();
@@ -1016,11 +1167,13 @@ impl Tab {
         self.list.set_file(Some(&gio::File::for_uri(&uri)));
         self.address.set_text(&uri);
         self.address.set_position(-1);
-        self.title.set_text(&tab_title_of(&uri));
         if self.filter_entry.is_visible() {
             self.filter_entry.set_text("");
         }
         *self.virtual_uri.borrow_mut() = Some(uri.clone());
+        self.update_title();
+        self.free_space.set(None);
+        self.update_status();
         self.update_parent_row();
         self.record(Location::Server(uri));
         self.keep_focus_for_new_listing(had_focus);
@@ -1079,17 +1232,18 @@ impl Tab {
         let had_focus = self.list_has_focus();
         *self.virtual_uri.borrow_mut() = None;
         self.list.set_monitored(true);
-        self.list.set_file(Some(&gio::File::for_path(&target)));
+        self.list.set_file(Some(&gio::File::for_path(core_tools::address::listing_path(&target))));
         self.address.set_text(&core_tools::address::display_address(&target));
         self.address.set_position(-1);
-        self.title.set_text(&tab_title(&target));
         self.keep_focus_for_new_listing(had_focus);
         self.state.record_recent(&target);
         if self.filter_entry.is_visible() {
             self.filter_entry.set_text("");
         }
         *self.cwd.borrow_mut() = target.clone();
+        self.update_title();
         self.update_parent_row();
+        self.refresh_free_space();
         self.record(Location::Path(target));
     }
 
@@ -1219,15 +1373,60 @@ impl Tab {
     }
 }
 
-fn tab_title(path: &Path) -> String {
-    tab_title_of(&core_tools::address::display_address(path))
+/// The text of a tab: the whole address if `full`, else the folder name.
+fn tab_caption(shown: &str, full: bool, windows: bool) -> String {
+    if full { shown.to_owned() } else { folder_name_of(shown, windows) }
 }
 
-/// The last folder name of a shown address (`/a/b` gives `b`, `smb://srv/share` gives `share`).
-fn tab_title_of(shown: &str) -> String {
-    let trimmed = shown.trim_end_matches('/');
-    let name = trimmed.rsplit('/').next().unwrap_or("");
+/// The last folder name of a shown address (`/a/b` gives `b`, `smb://srv/share` gives `share`;
+/// on Windows also `C:\a\b` gives `b`, `C:\` stays `C:\`).
+fn folder_name_of(shown: &str, windows: bool) -> String {
+    let sep = |c: char| c == '/' || (windows && c == '\\');
+    let trimmed = shown.trim_end_matches(sep);
+    let name = trimmed.rsplit(sep).next().unwrap_or("");
+    if windows && trimmed.len() == 2 && trimmed.ends_with(':') {
+        return format!("{trimmed}\\");
+    }
     if name.is_empty() || trimmed.ends_with(':') { "/".to_owned() } else { name.to_owned() }
+}
+
+fn tab_title_of(shown: &str) -> String {
+    folder_name_of(shown, cfg!(windows))
+}
+
+/// Right-aligns the header label `title` (the numbers below it are right-aligned).
+fn align_header_right(widget: &gtk::Widget, title: &str) {
+    if let Some(label) = widget.downcast_ref::<gtk::Label>() {
+        if label.text() == title {
+            label.set_xalign(1.0);
+            label.set_halign(gtk::Align::End);
+            label.set_hexpand(true);
+        }
+        return;
+    }
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        child = c.next_sibling();
+        align_header_right(&c, title);
+    }
+}
+
+/// "42 items, 86 GB free" or "3 of 42 selected, 12.4 MB, 86 GB free".
+fn status_text(items: u32, selected: u32, bytes: u64, free: Option<u64>) -> String {
+    let mut parts = Vec::new();
+    if selected > 0 {
+        let mut text = format!("{selected} of {items} selected");
+        if bytes > 0 {
+            text.push_str(&format!(", {}", glib::format_size(bytes)));
+        }
+        parts.push(text);
+    } else {
+        parts.push(format!("{items} item{}", if items == 1 { "" } else { "s" }));
+    }
+    if let Some(free) = free {
+        parts.push(format!("{} free", glib::format_size(free)));
+    }
+    parts.join(", ")
 }
 
 /// A pane: a notebook of tabs. Notebook page index == index in `tabs`.
@@ -1261,6 +1460,19 @@ impl Pane {
         let end_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         let pane = Rc::new(Pane { root, back_button, forward_button, end_box, tabs: RefCell::new(Vec::new()), state });
         pane.add_tab_with_focus(start, false);
+        {
+            // Dragging a tab to another place keeps `tabs` in the order of the notebook pages.
+            let weak = Rc::downgrade(&pane);
+            pane.root.connect_page_reordered(move |_, child, index| {
+                let Some(pane) = weak.upgrade() else { return };
+                let mut tabs = pane.tabs.borrow_mut();
+                if let Some(from) = tabs.iter().position(|t| t.root.upcast_ref::<gtk::Widget>() == child) {
+                    let tab = tabs.remove(from);
+                    let at = (index as usize).min(tabs.len());
+                    tabs.insert(at, tab);
+                }
+            });
+        }
         pane.install_history_buttons();
         pane.install_favorites_button();
         pane
@@ -1308,6 +1520,7 @@ impl Pane {
         if let Some(page) = Some(self.root.page(&tab.root)) {
             page.set_tab_expand(true);
             page.set_tab_fill(true);
+            page.set_reorderable(true);
         }
         self.tabs.borrow_mut().push(tab.clone());
         self.root.set_current_page(Some(index));
@@ -1330,6 +1543,27 @@ impl Pane {
         label.add_css_class("tab-label");
         label.set_hexpand(true);
         label.append(&tab.title);
+        let close = gtk::Button::from_icon_name("window-close-symbolic");
+        close.add_css_class("flat");
+        close.add_css_class("tab-close");
+        close.set_focusable(false);
+        close.set_focus_on_click(false);
+        close.set_tooltip_text(Some("Close tab (Ctrl+W)"));
+        {
+            let (weak_pane, weak_tab) = (Rc::downgrade(self), Rc::downgrade(tab));
+            close.connect_clicked(move |_| {
+                let (weak_pane, weak_tab) = (weak_pane.clone(), weak_tab.clone());
+                // Not inside the handler: closing destroys the button that is handling the click.
+                glib::idle_add_local_once(move || {
+                    if let (Some(pane), Some(tab)) = (weak_pane.upgrade(), weak_tab.upgrade()) {
+                        if let Some(index) = pane.index_of(&tab) {
+                            pane.close_tab_at(index);
+                        }
+                    }
+                });
+            });
+        }
+        label.append(&close);
         let (weak_pane, weak_tab) = (Rc::downgrade(self), Rc::downgrade(tab));
         let click = gtk::GestureClick::new();
         click.set_button(0);
@@ -1451,6 +1685,21 @@ impl Pane {
     /// The menu of the favorites button: the bookmarks, and a way to add the current folder.
     pub fn favorites_popover(self: &Rc<Self>) -> gtk::Popover {
         let popover = gtk::Popover::new();
+        {
+            let weak = Rc::downgrade(self);
+            popover.connect_closed(move |_| {
+                let weak = weak.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(pane) = weak.upgrade() {
+                        let in_pane = pane.root.root().and_then(|r| r.downcast::<gtk::Window>().ok()).and_then(|w| gtk::prelude::GtkWindowExt::focus(&w));
+                        // Only if the focus is not in a dialog the menu opened.
+                        if in_pane.is_none_or(|f| f.root().is_some_and(|r| pane.root.root().is_some_and(|mine| mine == r))) {
+                            pane.current().view.grab_focus();
+                        }
+                    }
+                });
+            });
+        }
         self.fill_favorites(&popover);
         popover
     }
@@ -1569,6 +1818,16 @@ impl Pane {
         self.end_box.append(&button);
     }
 
+    /// After the setting for tab captions changed.
+    pub fn refresh_titles(&self) {
+        self.tabs.borrow().iter().for_each(|t| t.update_title());
+    }
+
+    /// After the setting for compact rows changed.
+    pub fn set_compact(&self, compact: bool) {
+        self.tabs.borrow().iter().for_each(|t| t.set_compact(compact));
+    }
+
     pub fn debug_state(&self) -> String {
         let tabs: Vec<String> = self.tabs.borrow().iter().map(|t| t.debug_state()).collect();
         format!("tabs={} current={} {}", tabs.len(), self.current_index(), tabs.join(" "))
@@ -1649,8 +1908,9 @@ struct Pair {
     /// What goes into the layout: `row` with the button strip over its sash.
     outer: gtk::Overlay,
     row: gtk::Paned,
-    close_button: gtk::Button,
     queue_button: gtk::Button,
+    /// The star that opens the pane pair bookmarks.
+    bookmarks_button: gtk::MenuButton,
     /// Background tasks (copy, move, delete, archives) of this pair, one after another.
     queue: Rc<TaskQueue>,
     left: Rc<Pane>,
@@ -1727,10 +1987,26 @@ struct Palette {
     accent_fg: String,
     view_bg: String,
     view_fg: String,
+    /// Colours that mean "copy" and "move" (drop highlight, menu entries, task rows).
+    copy: &'static str,
+    mv: &'static str,
+}
+
+/// True if the theme's list background is dark.
+#[allow(deprecated)]
+fn is_dark(widget: &gtk::Widget) -> bool {
+    let context = widget.style_context();
+    context
+        .lookup_color("view_bg_color")
+        .or_else(|| context.lookup_color("theme_base_color"))
+        .is_some_and(|c| 0.2126 * c.red() + 0.7152 * c.green() + 0.0722 * c.blue() < 0.5)
 }
 
 fn palette(widget: &gtk::Widget) -> Palette {
+    let dark = is_dark(widget);
     Palette {
+        copy: if dark { "#78aeed" } else { "#1c71d8" },
+        mv: if dark { "#dc8add" } else { "#813d9c" },
         accent_bg: named_color(widget, &["accent_bg_color", "theme_selected_bg_color"], "#3584e4"),
         accent_fg: named_color(widget, &["accent_fg_color", "theme_selected_fg_color"], "#ffffff"),
         view_bg: named_color(widget, &["view_bg_color", "theme_base_color"], "#ffffff"),
@@ -1740,13 +2016,45 @@ fn palette(widget: &gtk::Widget) -> Palette {
 
 fn pane_css(p: &Palette) -> String {
     let (accent_bg, accent_fg, view_bg, view_fg) = (&p.accent_bg, &p.accent_fg, &p.view_bg, &p.view_fg);
+    let (copy, mv) = (p.copy, p.mv);
     format!(
         "
         /* The pane with the keyboard focus: thick accent frame and a filled path bar. */
-        .pane-frame {{ border: 3px solid transparent; }}
-        /* The folder (row) or pane that files being dragged would go into. */
-        .drop-target {{ background-color: alpha({accent_bg}, 0.3); }}
+        .pane-frame {{ border: 4px solid transparent; }}
         .pane-frame.pane-active {{ border-color: {accent_bg}; }}
+        /* The inactive pane keeps its selection, but grey: only the active pane is coloured. */
+        .pane-frame:not(.pane-active) columnview > listview > row:selected {{
+            background-color: alpha(currentColor, 0.16);
+            color: inherit;
+        }}
+        /* Status line under the list; tinted in the active pane. */
+        .pane-status {{
+            padding: 3px 8px;
+            font-size: 90%;
+            color: alpha(currentColor, 0.7);
+            border-top: 1px solid alpha(currentColor, 0.15);
+            font-feature-settings: \"tnum\";
+        }}
+        .pane-frame.pane-active .pane-status {{ background-color: alpha({accent_bg}, 0.18); color: currentColor; }}
+        .empty-state {{ font-size: 110%; }}
+        /* The folder (row) or pane that files being dragged would go into; blue = copy, purple = move. */
+        .drop-target {{ background-color: alpha({accent_bg}, 0.3); }}
+        .drop-copy {{ background-color: alpha({copy}, 0.32); }}
+        .drop-move {{ background-color: alpha({mv}, 0.32); }}
+        .op-copy {{ color: {copy}; }}
+        .op-move {{ color: {mv}; }}
+        .task-copy {{ border-left: 3px solid {copy}; padding-left: 6px; }}
+        .task-move {{ border-left: 3px solid {mv}; padding-left: 6px; }}
+        /* File list: numbers line up, secondary columns are quieter, density follows the setting. */
+        .size-cell, .modified-cell {{ color: alpha(currentColor, 0.7); font-feature-settings: \"tnum\"; }}
+        columnview.compact > listview > row > cell {{ padding-top: 0; padding-bottom: 0; min-height: 0; }}
+        columnview.comfortable > listview > row > cell {{ padding-top: 3px; padding-bottom: 3px; }}
+        /* Keyboard focus is always visible. */
+        .pair-strip button:focus-visible, .pane-frame button:focus-visible {{ outline: 2px solid {accent_bg}; outline-offset: -2px; }}
+        /* The close button of a tab appears on hover and on the current tab. */
+        .tab-close {{ min-width: 0; min-height: 0; padding: 1px; margin-left: 4px; opacity: 0; }}
+        .pane-frame > header.top > tabs > tab:hover .tab-close,
+        .pane-frame > header.top > tabs > tab:checked .tab-close {{ opacity: 1; }}
         .pane-path {{ padding: 4px 6px; color: alpha(currentColor, 0.75); }}
         .pane-path.pane-active {{ background-color: {accent_bg}; color: {accent_fg}; font-weight: bold; }}
         /* The path bar is a text entry: flat like a label until it has the focus. */
@@ -1769,7 +2077,7 @@ fn pane_css(p: &Palette) -> String {
         /* The sash between the panes of a pair is as wide as the button strip that sits on it. */
         paned.pair-row > separator {{ min-width: {PAIR_SASH}px; background-color: alpha(currentColor, 0.06); }}
         .tab-label {{ padding: 3px 12px; }}
-        .pair-strip button {{ min-height: 0; min-width: 0; padding: 4px 2px; margin: 0; }}
+        .pair-strip button, .pair-strip menubutton > button {{ min-height: 0; min-width: 0; padding: 4px 2px; margin: 0; }}
         .pair-strip separator {{ margin: 3px 4px; }}
 
         /* Tabs as separate, bordered shapes. */
@@ -1955,7 +2263,7 @@ impl Layout {
         row.set_vexpand(true);
         // Double click on the sash: back to 50:50.
         add_sash_reset(&row, |paned| paned.set_position(half_position(paned.width())));
-        let (strip, close_button, queue_button) = self.pair_strip(&row);
+        let (strip, queue_button, bookmarks_button) = self.pair_strip(&row);
         let queue = TaskQueue::new(self.state.clone());
         {
             // The button shows when tasks are active.
@@ -1995,12 +2303,12 @@ impl Layout {
             let height = natural.min(overlay.height()).max(1);
             Some(gdk::Rectangle::new(gap_x, (overlay.height() - height) / 2, gap, height))
         });
-        Pair { outer, row, close_button, queue_button, queue, left, right }
+        Pair { outer, row, queue_button, bookmarks_button, queue, left, right }
     }
 
     /// The buttons on the sash of a pair: copy and move in both directions, a new pair above or
     /// below, and closing the pair. They never take the keyboard focus, so Tab keeps cycling panes.
-    fn pair_strip(self: &Rc<Self>, row: &gtk::Paned) -> (gtk::Box, gtk::Button, gtk::Button) {
+    fn pair_strip(self: &Rc<Self>, row: &gtk::Paned) -> (gtk::Box, gtk::Button, gtk::MenuButton) {
         let strip = gtk::Box::new(gtk::Orientation::Vertical, 2);
         strip.add_css_class("pair-strip");
         strip.set_valign(gtk::Align::Center);
@@ -2026,24 +2334,32 @@ impl Layout {
         wire(&button(&["go-previous-symbolic", "edit-copy-symbolic"], "Copy to the left pane (F5)"), |l, i| l.pair_transfer(i, 1, "copy"));
         wire(&button(&["go-jump-symbolic", "go-next-symbolic"], "Move to the right pane (F6)"), |l, i| l.pair_transfer(i, 0, "move"));
         wire(&button(&["go-previous-symbolic", "go-jump-symbolic"], "Move to the left pane (F6)"), |l, i| l.pair_transfer(i, 1, "move"));
-        let queue_button = button(&["view-list-symbolic"], "Task queue");
-        wire(&queue_button, |l, i| l.pair_queue(i));
-        strip.append(&self.pair_bookmarks_button(row));
+        // Copy and move above; queue and bookmarks below. A new pair above or below and closing the
+        // pair are rarely needed: they are in the menu of a right click on the sash (and Ctrl+N,
+        // Ctrl+Shift+W).
         strip.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        wire(&button(&["list-add-symbolic", "go-up-symbolic"], PAIR_ABOVE), |l, i| l.pair_add(i, true));
-        wire(&button(&["list-add-symbolic", "go-down-symbolic"], PAIR_BELOW), |l, i| l.pair_add(i, false));
-        let close = button(&["window-close-symbolic", "view-dual-symbolic"], PAIR_CLOSE);
-        wire(&close, |l, i| l.pair_close(i));
+        let queue_button = button(&["view-list-symbolic"], "Task queue (Ctrl+Shift+Q)");
+        wire(&queue_button, |l, i| l.pair_queue(i));
+        let bookmarks_button = self.pair_bookmarks_button(row);
+        strip.append(&bookmarks_button);
         // Right click on the strip: the same pair actions as a menu.
         self.add_pair_menu_gesture(row, strip.upcast_ref(), false);
-        (strip, close, queue_button)
+        (strip, queue_button, bookmarks_button)
     }
 
     /// The star on the sash: a menu of the pane pair bookmarks.
     fn pair_bookmarks_button(self: &Rc<Self>, row: &gtk::Paned) -> gtk::MenuButton {
         let button = gtk::MenuButton::new();
-        button.set_icon_name("starred-symbolic");
-        button.set_tooltip_text(Some("Pane pair bookmarks"));
+        // Two panes and a star: not the same glyph as the favorites star in the tab row.
+        let glyphs = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        glyphs.set_halign(gtk::Align::Center);
+        for name in ["view-dual-symbolic", "starred-symbolic"] {
+            let image = gtk::Image::from_icon_name(name);
+            image.set_pixel_size(14);
+            glyphs.append(&image);
+        }
+        button.set_child(Some(&glyphs));
+        button.set_tooltip_text(Some("Pane pair bookmarks (Ctrl+Shift+B)"));
         button.set_focusable(false);
         button.set_focus_on_click(false);
         button.add_css_class("flat");
@@ -2065,6 +2381,7 @@ impl Layout {
     /// plus one icon button per other way to open it.
     fn pair_bookmarks_popover(self: &Rc<Self>, row: &gtk::Paned) -> gtk::Popover {
         let popover = gtk::Popover::new();
+        self.restore_focus_when_closed(&popover);
         let list = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let pairs = self.state.bookmarks.borrow().pairs.clone();
         let shown = |folder: &str| core_tools::address::display_address(Path::new(folder));
@@ -2326,6 +2643,7 @@ impl Layout {
             let popover = popover.clone();
             glib::idle_add_local_once(move || popover.unparent());
         });
+        self.restore_focus_when_closed(&popover);
         popover.popup();
     }
 
@@ -2336,7 +2654,41 @@ impl Layout {
             let Some(pair) = rows.get(index) else { return };
             (pair.queue.clone(), pair.queue_button.clone())
         };
-        queue.show_popover(self.root.upcast_ref(), button.upcast_ref());
+        let popover = queue.show_popover(self.root.upcast_ref(), button.upcast_ref());
+        self.restore_focus_when_closed(&popover);
+    }
+
+    /// Opens the task queue of pair `index` (keyboard shortcut).
+    pub fn show_queue(self: &Rc<Self>, index: usize) {
+        self.pair_queue(index);
+    }
+
+    /// Opens the pane pair bookmarks of pair `index` (keyboard shortcut).
+    pub fn show_pair_bookmarks(self: &Rc<Self>, index: usize) {
+        let button = self.rows.borrow().get(index).map(|p| p.bookmarks_button.clone());
+        if let Some(button) = button {
+            button.popup();
+        }
+    }
+
+    /// When `popover` closes the keyboard focus goes back to the pane that had it (GTK would pick
+    /// the first pane).
+    fn restore_focus_when_closed(self: &Rc<Self>, popover: &gtk::Popover) {
+        let weak = Rc::downgrade(self);
+        popover.connect_closed(move |_| {
+            let weak = weak.clone();
+            glib::idle_add_local_once(move || {
+                if let Some(layout) = weak.upgrade() {
+                    // A dialog opened by the menu entry is another window with the focus: leave it.
+                    let main_window = layout.window();
+                    let in_main_window = main_window.as_ref().is_some_and(|w| w.is_active());
+                    if in_main_window || main_window.is_none() {
+                        let panes = layout.panes();
+                        panes[layout.last_active().min(panes.len() - 1)].current().view.grab_focus();
+                    }
+                }
+            });
+        });
     }
 
     /// The task queue of the pair that pane `pane_index` belongs to.
@@ -2399,9 +2751,7 @@ impl Layout {
         }
         let rows: Vec<gtk::Widget> = self.rows.borrow().iter().map(|p| p.outer.clone().upcast()).collect();
         let only_one = rows.len() <= 1;
-        for pair in self.rows.borrow().iter() {
-            pair.close_button.set_sensitive(!only_one);
-        }
+        let _ = only_one;
         let mut dividers = Vec::new();
         let top = chain(&rows, &mut dividers);
         self.root.append(&top);
@@ -2416,6 +2766,15 @@ impl Layout {
             .flat_map(|pane| pane.tabs.borrow().clone())
             .filter(|tab| tab.repair_if_missing())
             .count()
+    }
+
+    /// After a setting that changes how every tab looks.
+    pub fn refresh_titles(&self) {
+        self.panes().iter().for_each(|p| p.refresh_titles());
+    }
+
+    pub fn set_compact(&self, compact: bool) {
+        self.panes().iter().for_each(|p| p.set_compact(compact));
     }
 
     /// Highlights the pane that contains the window's focus widget. If the
@@ -2820,6 +3179,8 @@ fn text_column(
     title: &str,
     expand: bool,
     with_icon: bool,
+    class: Option<&'static str>,
+    align_end: bool,
     text: impl Fn(&gio::FileInfo) -> String + 'static,
     on_context: Rc<dyn Fn(Option<u32>, &gtk::Widget, f64, f64)>,
     tab: Rc<RefCell<Weak<Tab>>>,
@@ -2828,9 +3189,12 @@ fn text_column(
     factory.connect_setup(move |_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().expect("ListItem");
         let label = gtk::Label::new(None);
-        label.set_xalign(0.0);
+        label.set_xalign(if align_end { 1.0 } else { 0.0 });
         label.set_ellipsize(gtk::pango::EllipsizeMode::End);
         label.set_hexpand(true);
+        if let Some(class) = class {
+            label.add_css_class(class);
+        }
         let cell: gtk::Widget = if with_icon {
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
             let image = gtk::Image::new();
@@ -2889,6 +3253,23 @@ mod tests {
         assert_eq!(PairOpen::from_modifiers(none), PairOpen::CurrentTabs);
         assert_eq!(PairOpen::from_modifiers(gdk::ModifierType::CONTROL_MASK), PairOpen::NewTabs);
         assert_eq!(PairOpen::from_modifiers(gdk::ModifierType::SHIFT_MASK), PairOpen::NewInstance);
+    }
+
+    #[test]
+    fn tab_captions_follow_the_setting_and_the_platform() {
+        use super::{folder_name_of, status_text, tab_caption};
+        assert_eq!(tab_caption("/home/me/docs", false, false), "docs");
+        assert_eq!(tab_caption("/home/me/docs", true, false), "/home/me/docs");
+        assert_eq!(folder_name_of(r"C:\Users\me\docs", true), "docs");
+        assert_eq!(folder_name_of(r"C:\Users\me\docs\", true), "docs");
+        assert_eq!(folder_name_of(r"C:\", true), r"C:\");
+        assert_eq!(folder_name_of(r"\\srv\share\dir", true), "dir");
+        assert_eq!(folder_name_of("D:/data/x", true), "x");
+        // On Linux a backslash is part of a name.
+        assert_eq!(folder_name_of(r"/tmp/a\b", false), r"a\b");
+        assert_eq!(status_text(42, 0, 0, None), "42 items");
+        assert_eq!(status_text(1, 0, 0, None), "1 item");
+        assert!(status_text(42, 3, 0, Some(2_000_000_000)).starts_with("3 of 42 selected, "));
     }
 
     #[test]

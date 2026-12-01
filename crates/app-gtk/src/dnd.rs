@@ -121,20 +121,22 @@ fn install_target(
     // ASK as well: with Alt held GTK would otherwise refuse the drop.
     let target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY | gdk::DragAction::MOVE | gdk::DragAction::ASK);
     let resolve = Rc::new(resolve);
+    // Load the dragged files already while the pointer is over the target: the highlight depends on them.
+    target.set_preload(true);
     {
         let (resolve, widget) = (resolve.clone(), widget.downgrade());
-        target.connect_enter(move |_, _, _| {
+        target.connect_enter(move |target, _, _| {
             if let Some(widget) = widget.upgrade() {
-                // A row is highlighted only if the drop would go into that row's folder.
-                if highlight_row {
-                    if let Some((tab, dest, _)) = resolve(&widget) {
-                        if dest != *tab.cwd.borrow() {
-                            widget.add_css_class("drop-target");
-                        }
-                    }
-                } else {
-                    widget.add_css_class("drop-target");
-                }
+                mark(&widget, target, &*resolve, highlight_row);
+            }
+            gdk::DragAction::MOVE
+        });
+    }
+    {
+        let (resolve, widget) = (resolve.clone(), widget.downgrade());
+        target.connect_motion(move |target, _, _| {
+            if let Some(widget) = widget.upgrade() {
+                mark(&widget, target, &*resolve, highlight_row);
             }
             gdk::DragAction::MOVE
         });
@@ -143,7 +145,7 @@ fn install_target(
         let widget = widget.downgrade();
         target.connect_leave(move |_| {
             if let Some(widget) = widget.upgrade() {
-                widget.remove_css_class("drop-target");
+                clear_marks(&widget);
             }
         });
     }
@@ -151,7 +153,7 @@ fn install_target(
         let widget = widget.downgrade();
         target.connect_drop(move |target, value, x, y| {
             let Some(widget) = widget.upgrade() else { return false };
-            widget.remove_css_class("drop-target");
+            clear_marks(&widget);
             let Some((tab, dest, _)) = resolve(&widget) else { return false };
             let mut modifiers = modifiers_of(&widget);
             // Inside this program GTK also reports the action it negotiated: copy means Ctrl.
@@ -164,6 +166,39 @@ fn install_target(
         });
     }
     widget.add_controller(target);
+}
+
+fn clear_marks(widget: &gtk::Widget) {
+    for class in ["drop-target", "drop-copy", "drop-move"] {
+        widget.remove_css_class(class);
+    }
+}
+
+/// Highlights the row (or list) the files would go into: purple for a move, blue for a copy, the
+/// accent colour if the keys say "ask" or the files are not known yet. A row that is not a folder
+/// is not marked: the files would go into the folder the pane shows.
+fn mark(
+    widget: &gtk::Widget,
+    target: &gtk::DropTarget,
+    resolve: &dyn Fn(&gtk::Widget) -> Option<(Rc<Tab>, PathBuf, u32)>,
+    highlight_row: bool,
+) {
+    clear_marks(widget);
+    let Some((tab, dest, _)) = resolve(widget) else { return };
+    if highlight_row && dest == *tab.cwd.borrow() {
+        return;
+    }
+    let sources = target.value().map(|v| files_of(&v)).unwrap_or_default();
+    let class = if sources.is_empty() {
+        "drop-target"
+    } else {
+        match decide(modifiers_of(widget), same_device(&sources, &dest)) {
+            DropAction::Copy => "drop-copy",
+            DropAction::Move => "drop-move",
+            DropAction::Menu => "drop-target",
+        }
+    };
+    widget.add_css_class(class);
 }
 
 /// Checks a drop and does it (or asks, when Ctrl was held). `anchor` and (x, y) say where the menu opens.
@@ -218,6 +253,11 @@ fn choice_menu(tab: &Rc<Tab>, anchor: &gtk::Widget, x: f64, y: f64, sources: &[P
     for (title, kind) in [(format!("Copy {what} here"), Some(OpKind::Copy)), (format!("Move {what} here"), Some(OpKind::Move)), ("Cancel".to_owned(), None)] {
         let item = gtk::Button::with_label(&title);
         item.add_css_class("flat");
+        match kind {
+            Some(OpKind::Copy) => item.add_css_class("op-copy"),
+            Some(OpKind::Move) => item.add_css_class("op-move"),
+            _ => {}
+        }
         if let Some(label) = item.child().and_downcast::<gtk::Label>() {
             label.set_xalign(0.0);
         }

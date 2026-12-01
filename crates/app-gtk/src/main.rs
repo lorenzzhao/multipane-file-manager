@@ -42,6 +42,8 @@ enum Action {
     Paste,
     CopyPath,
     CopyParentPath,
+    TaskQueue,
+    PairBookmarks,
     SessionManager,
     SelectAll,
     Back,
@@ -124,7 +126,7 @@ const fn info(action: Action, name: &'static str, label: &'static str, menu: Men
     ActionInfo { action, name, label, menu, group }
 }
 
-const ACTIONS: [ActionInfo; 45] = [
+const ACTIONS: [ActionInfo; 47] = [
     // File
     info(Action::MakeDir, "make_dir", "New folder", Menu::File, 0),
     info(Action::Rename, "rename", "Rename", Menu::File, 0),
@@ -157,6 +159,7 @@ const ACTIONS: [ActionInfo; 45] = [
     info(Action::PrevTab, "prev_tab", "Previous tab", Menu::View, 1),
     info(Action::NextPane, "switch_pane", "Next pane", Menu::View, 2),
     info(Action::PrevPane, "prev_pane", "Previous pane", Menu::View, 2),
+    info(Action::TaskQueue, "task_queue", "Task queue", Menu::View, 2),
     info(Action::NewPair, "new_pair", "New pair of panes", Menu::View, 2),
     info(Action::ClosePair, "close_pair", "Close pair of panes", Menu::View, 2),
     // Go
@@ -165,6 +168,7 @@ const ACTIONS: [ActionInfo; 45] = [
     info(Action::Forward, "forward", "Forward", Menu::Go, 0),
     info(Action::FocusAddress, "focus_address", "Edit address", Menu::Go, 0),
     info(Action::BookmarkAdd, "bookmark_add", "Bookmark this folder", Menu::Go, 1),
+    info(Action::PairBookmarks, "pair_bookmarks", "Pane pair bookmarks", Menu::Go, 1),
     info(Action::Mounts, "mounts", "Places and devices...", Menu::Go, 2),
     info(Action::Connect, "connect", "Connect to server...", Menu::Go, 2),
     // Tools
@@ -398,6 +402,8 @@ fn perform(action: Action, ctx: &ActionCtx) {
             }
             clipboard::copy_text(&parents.join("\n"));
         }
+        Action::TaskQueue => ctx.layout.show_queue(ctx.active / 2),
+        Action::PairBookmarks => ctx.layout.show_pair_bookmarks(ctx.active / 2),
         Action::SessionManager => sessions_ui::session_manager(ctx),
         Action::CopyPath => {
             let text = src.selected_paths().iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join("\n");
@@ -707,16 +713,22 @@ fn make_window(app: &gtk::Application, layout: &Rc<Layout>, state: &Rc<AppState>
     // Menu bar on the left, quick toggles for settings on the right.
     let bar = gtk::Box::new(gtk::Orientation::Horizontal, 0);
     bar.append(&menubar);
-    let hidden = gtk::ToggleButton::new();
-    hidden.set_icon_name("view-reveal-symbolic");
-    hidden.set_tooltip_text(Some("Show hidden files"));
-    hidden.add_css_class("flat");
-    hidden.set_focusable(false);
-    hidden.set_focus_on_click(false);
-    hidden.set_valign(gtk::Align::Center);
-    hidden.set_margin_end(4);
-    hidden.set_active(state.show_hidden.get());
-    bar.append(&hidden);
+    let toggle = |icon: &str, tip: &str, key: &str| {
+        let button = gtk::ToggleButton::new();
+        button.set_icon_name(icon);
+        button.set_tooltip_text(Some(tip));
+        button.add_css_class("flat");
+        button.set_focusable(false);
+        button.set_focus_on_click(false);
+        button.set_valign(gtk::Align::Center);
+        button.set_margin_end(4);
+        button.set_active(state.setting(key));
+        bar.append(&button);
+        button
+    };
+    // Quick toggles for settings, right-aligned in the menu bar.
+    let tab_path = toggle("folder-open-symbolic", "Tab captions: full path (off: folder name only)", "tab_full_path");
+    let hidden = toggle("view-reveal-symbolic", "Show hidden files (Ctrl+H)", "show_hidden");
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.append(&bar);
     content.append(&layout.root);
@@ -778,9 +790,33 @@ fn make_window(app: &gtk::Application, layout: &Rc<Layout>, state: &Rc<AppState>
             }
         });
         let weak_button = hidden.downgrade();
-        state.on_hidden_changed(move |on| {
+        state.on_setting_changed("show_hidden", move |on| {
             if let Some(button) = weak_button.upgrade() {
                 button.set_active(on);
+            }
+        });
+        // The caption toggle changes the setting directly; the setting updates the tabs and the toggle.
+        let state_for_tabs = state.clone();
+        tab_path.connect_toggled(move |button| {
+            if button.is_active() != state_for_tabs.tab_full_path.get() {
+                if let Err(message) = state_for_tabs.set_setting("tab_full_path", button.is_active()) {
+                    eprintln!("mpfm: {message}");
+                }
+            }
+        });
+        let (weak_button, weak_layout) = (tab_path.downgrade(), Rc::downgrade(layout));
+        state.on_setting_changed("tab_full_path", move |on| {
+            if let Some(button) = weak_button.upgrade() {
+                button.set_active(on);
+            }
+            if let Some(layout) = weak_layout.upgrade() {
+                layout.refresh_titles();
+            }
+        });
+        let weak_layout = Rc::downgrade(layout);
+        state.on_setting_changed("compact_rows", move |on| {
+            if let Some(layout) = weak_layout.upgrade() {
+                layout.set_compact(on);
             }
         });
     }

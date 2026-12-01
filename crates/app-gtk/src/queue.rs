@@ -365,7 +365,7 @@ impl TaskQueue {
 
     /// Opens the queue of this pair as a popover below `anchor` (a widget inside `parent`, which
     /// must outlive the popover).
-    pub fn show_popover(self: &Rc<Self>, parent: &gtk::Widget, anchor: &gtk::Widget) {
+    pub fn show_popover(self: &Rc<Self>, parent: &gtk::Widget, anchor: &gtk::Widget) -> gtk::Popover {
         let popover = gtk::Popover::new();
         popover.set_parent(parent);
         let bounds = anchor.compute_bounds(parent);
@@ -442,7 +442,9 @@ impl TaskQueue {
                 }
                 let mut fresh = Vec::new();
                 if views.is_empty() {
-                    let none = gtk::Label::new(Some("No tasks"));
+                    let none = gtk::Label::new(Some("No tasks. Copy, move and delete tasks of this pair are listed here."));
+                    none.set_wrap(true);
+                    none.set_max_width_chars(40);
                     none.add_css_class("dim-label");
                     rows.append(&none);
                 }
@@ -451,6 +453,12 @@ impl TaskQueue {
                     let text = gtk::Box::new(gtk::Orientation::Vertical, 2);
                     text.set_hexpand(true);
                     let title = gtk::Label::new(Some(&view.title));
+                    // Blue edge for copying, purple for moving (the colours of the drop highlight).
+                    if view.title.starts_with("Copying") {
+                        line.add_css_class("task-copy");
+                    } else if view.title.starts_with("Moving") && !view.title.starts_with("Moving to trash") {
+                        line.add_css_class("task-move");
+                    }
                     title.set_xalign(0.0);
                     title.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
                     title.set_max_width_chars(48);
@@ -504,5 +512,6 @@ impl TaskQueue {
             glib::idle_add_local_once(move || popover.unparent());
         });
         popover.popup();
+        popover
     }
 }

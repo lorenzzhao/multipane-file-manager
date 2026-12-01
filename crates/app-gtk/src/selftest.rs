@@ -458,7 +458,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         steps.push_back(step("hidden toggle", 1, move |r| {
             fn find_toggle(root: &gtk::Widget) -> Option<gtk::ToggleButton> {
                 if let Ok(b) = root.clone().downcast::<gtk::ToggleButton>() {
-                    if b.tooltip_text().is_some_and(|t| t == "Show hidden files") {
+                    if b.tooltip_text().is_some_and(|t| t.starts_with("Show hidden files")) {
                         return Some(b);
                     }
                 }
@@ -647,6 +647,99 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         }));
     }
     {
+        // Tab captions (setting), status line, empty-folder text, compact rows, tab reordering and
+        // the focus coming back after the task queue was closed.
+        let (layout, state, dir, window) = (layout.clone(), state.clone(), dir.clone(), window.clone());
+        let mut phase = 0;
+        let mut ticks = 0;
+        steps.push_back(step("captions, status and focus", 200, move |r| {
+            ticks += 1;
+            let pane = layout.panes()[0].clone();
+            let tab = pane.current();
+            match phase {
+                0 => {
+                    tab.navigate(dir.join("sub"));
+                    let shown = core_tools::address::display_address(&dir.join("sub"));
+                    state.set_setting("tab_full_path", false).unwrap();
+                    r.check("a tab shows only the folder name by default", tab.title.text() == "sub", || tab.title.text().to_string());
+                    state.set_setting("tab_full_path", true).unwrap();
+                    r.check("with the setting on it shows the whole path", tab.title.text() == shown, || tab.title.text().to_string());
+                    r.check("... and the tooltip has the full path in both cases", tab.title.tooltip_text().is_some_and(|t| t == shown), || format!("{:?}", tab.title.tooltip_text()));
+                    state.set_setting("tab_full_path", false).unwrap();
+                    r.check("switching it off again restores the folder name", tab.title.text() == "sub", || tab.title.text().to_string());
+                    state.set_setting("compact_rows", true).unwrap();
+                    r.check("compact rows set the class on the list", tab.view.has_css_class("compact"), || "no class".into());
+                    state.set_setting("compact_rows", false).unwrap();
+                    r.check("... and comfortable rows take it back", tab.view.has_css_class("comfortable") && !tab.view.has_css_class("compact"), || "wrong class".into());
+                    fs::create_dir_all(dir.join("emptydir")).unwrap();
+                    tab.navigate(dir.join("emptydir"));
+                    phase = 1;
+                    ticks = 0;
+                    false
+                }
+                1 => {
+                    let (status, empty) = tab.status_and_empty_text();
+                    if empty.is_none() && ticks < 60 {
+                        return false;
+                    }
+                    r.check("an empty folder explains itself", empty.as_deref().is_some_and(|t| t.starts_with("This folder is empty")), || format!("{empty:?}"));
+                    r.check("the status line counts the items", status.starts_with("0 items"), || status.clone());
+                    tab.navigate(dir.clone());
+                    phase = 2;
+                    ticks = 0;
+                    false
+                }
+                2 => {
+                    let (status, empty) = tab.status_and_empty_text();
+                    if empty.is_some() || !status.contains("items") || ticks < 5 {
+                        return ticks > 80;
+                    }
+                    r.check("a folder with files shows no empty text and its item count", empty.is_none() && status.starts_with("6 items"), || format!("{status} / {empty:?}"));
+                    tab.select_all();
+                    let (status, _) = tab.status_and_empty_text();
+                    r.check("the status line counts the selection", status.starts_with("6 of 6 selected"), || status.clone());
+                    // Tabs: two tabs, move the second to the front, the order of the tabs follows.
+                    pane.add_tab(dir.join("sub"));
+                    let first = pane.root.nth_page(Some(0)).expect("page 0");
+                    pane.root.reorder_child(&first, Some(1));
+                    let current_first = pane.snapshot().tabs[0].clone();
+                    r.check("reordering tabs keeps the tab list in page order", current_first.ends_with("sub"), || format!("{:?}", pane.snapshot().tabs));
+                    pane.close_tab_at(0);
+                    // Focus after closing the task queue.
+                    let second = layout.panes()[1].clone();
+                    second.current().view.grab_focus();
+                    phase = 3;
+                    ticks = 0;
+                    false
+                }
+                3 => {
+                    if ticks == 3 {
+                        layout.show_queue(0);
+                    }
+                    if ticks == 6 {
+                        let mut child = layout.root.first_child();
+                        while let Some(c) = child {
+                            child = c.next_sibling();
+                            if let Ok(p) = c.downcast::<gtk::Popover>() {
+                                p.popdown();
+                            }
+                        }
+                    }
+                    if ticks < 14 {
+                        return false;
+                    }
+                    let focus = gtk::prelude::GtkWindowExt::focus(&window);
+                    let second = layout.panes()[1].clone();
+                    let inside = focus.as_ref().is_some_and(|f| f.is_ancestor(&second.root));
+                    r.check("closing the task queue gives the focus back to the pane that had it", inside, || format!("focus on {focus:?}"));
+                    let _ = fs::remove_dir_all(dir.join("emptydir"));
+                    true
+                }
+                _ => true,
+            }
+        }));
+    }
+    {
         // The mouse cursor over the address bar: a hand over a folder name, the text cursor elsewhere.
         let (layout, window) = (layout.clone(), window.clone());
         steps.push_back(step("address cursor", 1, move |r| {
@@ -806,9 +899,9 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                     layout.pair_menu(&row, row.upcast_ref(), 10.0, 10.0);
                     let items = menu_buttons(&layout);
                     let texts: Vec<String> = items.iter().filter_map(|b| b.label().map(|l| l.to_string())).collect();
-                    let tip = |t: &str| find_button(layout.root.upcast_ref(), t).and_then(|b| b.tooltip_text()).map(|t| t.to_string());
-                    let same = texts.len() == 3 && [("New pair above", 0), ("New pair below", 1), ("Close this pair", 2)].iter().all(|(start, i)| tip(start).as_deref() == Some(texts[*i].as_str()));
-                    r.check("the sash menu has three entries with the texts of the strip tooltips", same, || format!("{texts:?}"));
+                    let same = texts.len() == 3 && texts[0].starts_with("New pair above") && texts[1].starts_with("New pair below") && texts[2].starts_with("Close this pair");
+                    r.check("the sash menu has the three pair entries (new pair above, below, close)", same, || format!("{texts:?}"));
+                    r.check("the strip itself no longer has those rarely used buttons", find_button(layout.root.upcast_ref(), "New pair above").is_none() && find_button(layout.root.upcast_ref(), "Close this pair").is_none(), || "still there".into());
                     r.check("all sash menu entries are enabled", items.iter().all(|b| b.is_sensitive()), || "insensitive".into());
                     if let Some(first) = items.first() {
                         first.emit_clicked();
@@ -818,8 +911,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                 }
                 1 if layout.pair_count() == before + 1 => {
                     r.check("'New pair above' in the sash menu adds a pair", true, || String::new());
-                    let Some(btn) = find_button(layout.root.upcast_ref(), "Close this pair") else { return false };
-                    btn.emit_clicked();
+                    layout.close_pair(0);
                     phase = 2;
                     false
                 }
@@ -916,32 +1008,12 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         let mut before = 0;
         let mut first_dirs = (PathBuf::new(), PathBuf::new());
         steps.push_back(step("sash buttons", 60, move |r| {
-            match phase {
-                0 => {
-                    before = layout.pair_count();
-                    let p = layout.panes();
-                    first_dirs = (p[0].current().persistent_dir(), p[1].current().persistent_dir());
-                    let Some(btn) = find_button(layout.root.upcast_ref(), "New pair above") else { return false };
-                    r.check("sash buttons never take the keyboard focus", !btn.is_focusable(), || "focusable".into());
-                    btn.emit_clicked();
-                    phase = 1;
-                    false
-                }
-                1 if layout.pair_count() == before + 1 => {
-                    let p = layout.panes();
-                    let same = (p[0].current().persistent_dir(), p[1].current().persistent_dir()) == first_dirs;
-                    r.check("'new pair above' inserts a pair on top with the same folders", same, || "different folders".into());
-                    let Some(btn) = find_button(layout.root.upcast_ref(), "Close this pair") else { return false };
-                    btn.emit_clicked();
-                    phase = 2;
-                    false
-                }
-                2 if layout.pair_count() == before => {
-                    r.check("the close button on the sash removes its pair again", true, || String::new());
-                    true
-                }
-                _ => false,
-            }
+            let _ = (&mut phase, &mut before, &mut first_dirs);
+            let Some(copy) = find_button(layout.root.upcast_ref(), "Copy to the right pane") else { return false };
+            r.check("sash buttons never take the keyboard focus", !copy.is_focusable(), || "focusable".into());
+            let queue = find_button(layout.root.upcast_ref(), "Task queue");
+            r.check("the strip has a task queue button", queue.is_some_and(|b| !b.is_focusable()), || "missing or focusable".into());
+            true
         }));
     }
     {
@@ -1360,11 +1432,19 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
     }
     {
         let (layout, dir, make_ctx) = (layout.clone(), dir.clone(), make_ctx.clone());
-        steps.push_back(step("same folder transfer", 1, move |r| {
+        let mut navigated = false;
+        steps.push_back(step("same folder transfer", 60, move |r| {
             let panes = layout.panes();
-            panes[0].current().navigate(dir.clone());
-            panes[1].current().navigate(dir.clone());
+            if !navigated {
+                panes[0].current().navigate(dir.clone());
+                panes[1].current().navigate(dir.clone());
+                navigated = true;
+            }
+            // The listing arrives asynchronously.
             panes[0].current().select_all();
+            if panes[0].current().selected_paths().is_empty() {
+                return false;
+            }
             let count = || gtk::Window::list_toplevels().len();
             let before = count();
             perform(Action::Copy, &make_ctx(0));

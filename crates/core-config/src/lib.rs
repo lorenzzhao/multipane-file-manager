@@ -81,6 +81,10 @@ pub struct Config {
     pub auto_hide_progress: bool,
     /// Remove a task from the queue list when it finished successfully.
     pub auto_clear_finished: bool,
+    /// Tab captions show the whole path (shortened in the middle) instead of the folder name.
+    pub tab_full_path: bool,
+    /// Less space around the rows of the file lists.
+    pub compact_rows: bool,
     /// User-defined commands, `[[actions]]` tables in the config file.
     pub actions: Vec<UserAction>,
     /// Action name -> key accelerator (GTK syntax, e.g. `<Control>h`).
@@ -117,6 +121,8 @@ impl Default for Config {
             ("checksum", "<Control>g"),
             ("bookmark_add", "<Control>d"),
             ("bookmarks", "<Control>b"),
+            ("task_queue", "<Control><Shift>q"),
+            ("pair_bookmarks", "<Control><Shift>b"),
             ("mounts", "<Control><Shift>m"),
             ("connect", "<Control>k"),
             ("open_with", "<Control>o"),
@@ -134,7 +140,7 @@ impl Default for Config {
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
-        Self { show_hidden: true, restore_session: true, verify_after_copy: false, auto_hide_progress: false, auto_clear_finished: false, actions: Vec::new(), keybindings }
+        Self { show_hidden: true, restore_session: true, verify_after_copy: false, auto_hide_progress: false, auto_clear_finished: false, tab_full_path: false, compact_rows: false, actions: Vec::new(), keybindings }
     }
 }
 
@@ -170,6 +176,12 @@ impl Config {
         }
         if let Some(v) = user.verify_after_copy {
             cfg.verify_after_copy = v;
+        }
+        if let Some(v) = user.tab_full_path {
+            cfg.tab_full_path = v;
+        }
+        if let Some(v) = user.compact_rows {
+            cfg.compact_rows = v;
         }
         if let Some(v) = user.auto_clear_finished {
             cfg.auto_clear_finished = v;
@@ -547,6 +559,8 @@ struct PartialConfig {
     verify_after_copy: Option<bool>,
     auto_hide_progress: Option<bool>,
     auto_clear_finished: Option<bool>,
+    tab_full_path: Option<bool>,
+    compact_rows: Option<bool>,
     restore_session: Option<bool>,
     actions: Option<Vec<UserAction>>,
     keybindings: Option<BTreeMap<String, String>>,
@@ -836,7 +850,11 @@ mod tests {
         Config::save_setting(&path, "auto_clear_finished", true).unwrap();
         assert!(Config::load(&path).unwrap().auto_clear_finished);
         let defaults = Config::default();
-        assert!(!defaults.auto_clear_finished);
+        assert!(!defaults.auto_clear_finished && !defaults.tab_full_path && !defaults.compact_rows);
+        Config::save_setting(&path, "tab_full_path", true).unwrap();
+        Config::save_setting(&path, "compact_rows", true).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert!(loaded.tab_full_path && loaded.compact_rows);
         assert_eq!(defaults.keybindings["delete"], "Delete");
         assert_eq!(defaults.keybindings["delete_permanent"], "<Shift>Delete");
 

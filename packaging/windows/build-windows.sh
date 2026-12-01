@@ -36,6 +36,12 @@ cp "$PREFIX/share/glib-2.0/schemas/gschemas.compiled" "$PKG/share/glib-2.0/schem
 for theme in Adwaita hicolor; do
     [ -d "$PREFIX/share/icons/$theme" ] && cp -r "$PREFIX/share/icons/$theme" "$PKG/share/icons/"
 done
+# The program's own icon in the icon theme (window icon, task switcher); PNGs, no SVG loader needed.
+cp -r packaging/windows/icons/hicolor/. "$PKG/share/icons/hicolor/"
+cp packaging/io.github.lorenzzhao.MultipaneFileManager.svg "$PKG/share/icons/hicolor/scalable/apps/" 2>/dev/null || {
+    mkdir -p "$PKG/share/icons/hicolor/scalable/apps"
+    cp packaging/io.github.lorenzzhao.MultipaneFileManager.svg "$PKG/share/icons/hicolor/scalable/apps/"
+}
 [ -d "$PREFIX/lib/gdk-pixbuf-2.0" ] && { mkdir -p "$PKG/lib"; cp -r "$PREFIX/lib/gdk-pixbuf-2.0" "$PKG/lib/"; }
 # The image loaders are DLLs with dependencies of their own: bundle (and later document) those too.
 find "$PKG/lib" -name '*.dll' 2>/dev/null | while read -r loader; do
@@ -67,6 +73,8 @@ OWNERS="$OUT/owners.txt"; UNOWNED="$OUT/unowned-files.txt"; : > "$OWNERS"; : > "
 find "$PKG/bin" "$PKG/share" "$PKG/lib" -type f ! -name mpfm.exe 2>/dev/null | sed "s|^$PKG/||" | while read -r rel; do
     case "$rel" in
         share/glib-2.0/schemas/gschemas.compiled|lib/gdk-pixbuf-2.0/*/loaders.cache|share/icons/*/icon-theme.cache) continue ;;
+        # This program's own icon (MIT, part of this repository), not a bundled component.
+        share/icons/hicolor/*/apps/io.github.lorenzzhao.MultipaneFileManager.*) continue ;;
     esac
     if owner=$(pacman -Qoq "$PREFIX/$rel" 2>/dev/null) && [ -n "$owner" ]; then
         echo "$owner" >> "$OWNERS"
@@ -164,6 +172,11 @@ multipane-file-manager $VERSION (Windows, x86_64)
 Unzip anywhere and start "Multipane File Manager.cmd" (or bin\\mpfm.exe). Nothing is installed.
 SOURCE_OFFER.txt: how to obtain the source code of the bundled libraries.
 Settings are stored in %APPDATA%\\multipane-file-manager.
+Long paths: file names beyond 260 characters need the Windows setting "Enable Win32 long paths"
+(Windows 10 version 1607 or newer; run once as administrator in PowerShell:
+ New-ItemProperty -Path HKLM:\\SYSTEM\\CurrentControlSet\\Control\\FileSystem -Name LongPathsEnabled -Value 1 -PropertyType DWORD -Force ).
+mpfm.exe is marked long-path aware and shows deep folders with the \\\\?\\ prefix, but Windows itself decides
+what other programs may open.
 SFTP/SMB/FTP browsing (Ctrl+K) relies on GVfs and is not available on Windows; open network shares as
 UNC paths (\\\\server\\share) in the address bar. Symbolic links are skipped when copying.
 

@@ -1,0 +1,4 @@
+// Resources of mpfm.exe: the program icon (GDK-Win32 takes the window and taskbar icon from the
+// first icon of the executable) and the manifest that makes the program long-path aware.
+1 ICON "mpfm.ico"
+1 24 "mpfm.manifest"
