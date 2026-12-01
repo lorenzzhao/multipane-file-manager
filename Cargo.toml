@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/core-vfs", "crates/core-config", "crates/core-ops", "crates/core-tools", "crates/app-gtk"]
 
 [workspace.package]
-version = "0.9.1"
+version = "0.10.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.85"
