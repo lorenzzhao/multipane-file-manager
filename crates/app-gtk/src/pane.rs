@@ -445,7 +445,7 @@ impl Tab {
             let click = gtk::GestureClick::new();
             click.set_button(gdk::BUTTON_SECONDARY);
             let on_context = on_context.clone();
-            click.connect_pressed(move |gesture, _, x, y| {
+            click.connect_released(move |gesture, _, x, y| {
                 if let Some(widget) = gesture.widget() {
                     gesture.set_state(gtk::EventSequenceState::Claimed);
                     on_context(None, &widget, x, y);
@@ -1638,6 +1638,7 @@ impl Pane {
             }
         });
         label.add_controller(click);
+        crate::dnd::install_tab(label.upcast_ref(), Rc::downgrade(tab));
         label
     }
 
@@ -3248,12 +3249,13 @@ fn text_column(
         } else {
             label.upcast()
         };
-        // Right click: the list item is only referenced weakly (the cell belongs to it).
+        // Right click (on release, so that a right-button drag can start on the row): the list item
+        // is only referenced weakly (the cell belongs to it).
         let weak_item = item.downgrade();
         let on_context = on_context.clone();
         let click = gtk::GestureClick::new();
         click.set_button(gdk::BUTTON_SECONDARY);
-        click.connect_pressed(move |gesture, _, x, y| {
+        click.connect_released(move |gesture, _, x, y| {
             if let (Some(item), Some(widget)) = (weak_item.upgrade(), gesture.widget()) {
                 gesture.set_state(gtk::EventSequenceState::Claimed);
                 on_context(Some(item.position()), &widget, x, y);

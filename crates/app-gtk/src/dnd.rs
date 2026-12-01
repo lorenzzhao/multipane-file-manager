@@ -8,9 +8,10 @@ use crate::ops_ui::{self, OpKind};
 use crate::pane::Tab;
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DropAction {
@@ -40,13 +41,28 @@ pub fn is_inside(dest: &Path, source: &Path) -> bool {
     dest.starts_with(source)
 }
 
-/// True if the first of `sources` lives on the same drive as the folder `dest` (unix only; elsewhere
-/// false, so a plain drop copies).
+/// Which drive or share a Windows path is on ("c:", "unc:server\\share"), lower case; None for a
+/// relative path. Pure text, so it can be tested everywhere.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn volume_key(path: &str) -> Option<String> {
+    let path = path.replace('/', "\\");
+    let path = path.strip_prefix("\\\\?\\").map(|rest| rest.strip_prefix("UNC\\").map_or(rest.to_owned(), |r| format!("\\\\{r}"))).unwrap_or(path);
+    if let Some(unc) = path.strip_prefix("\\\\") {
+        let mut parts = unc.split('\\').filter(|p| !p.is_empty());
+        let (server, share) = (parts.next()?, parts.next()?);
+        return Some(format!("unc:{server}\\{share}").to_lowercase());
+    }
+    let bytes = path.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':').then(|| path[..2].to_lowercase())
+}
+
+/// True if the first of `sources` lives on the same drive as the folder `dest`: then a plain drop
+/// moves, else it copies.
 pub fn same_device(sources: &[PathBuf], dest: &Path) -> bool {
+    let parent = sources.first().and_then(|s| s.parent());
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let parent = sources.first().and_then(|s| s.parent());
         match (parent.and_then(|p| std::fs::metadata(p).ok()), std::fs::metadata(dest).ok()) {
             (Some(a), Some(b)) => a.dev() == b.dev(),
             _ => false,
@@ -54,9 +70,81 @@ pub fn same_device(sources: &[PathBuf], dest: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
-        let _ = (sources, dest);
-        false
+        match (parent.and_then(|p| volume_key(&p.to_string_lossy())), volume_key(&dest.to_string_lossy())) {
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
     }
+}
+
+thread_local! {
+    /// A drag started inside this program with another button than the left one: ask on drop.
+    static RIGHT_DRAG: Cell<bool> = const { Cell::new(false) };
+    /// When a drag from another program was last seen with the right button down (the button is
+    /// already up when the drop arrives).
+    static RIGHT_SEEN: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Auto-scroll while a drag hovers at the top or bottom edge of a list: (list, pixels per step).
+    static SCROLL: RefCell<Option<(glib::WeakRef<gtk::ScrolledWindow>, f64)>> = const { RefCell::new(None) };
+    static SCROLL_TIMER: Cell<bool> = const { Cell::new(false) };
+}
+
+/// The files a drop offers an action for: prefer move, as the keys decide later.
+fn preferred_action(target: &gtk::DropTarget) -> gdk::DragAction {
+    let offered = target.current_drop().map(|d| d.actions()).unwrap_or_else(gdk::DragAction::all);
+    [gdk::DragAction::MOVE, gdk::DragAction::COPY, gdk::DragAction::LINK, gdk::DragAction::ASK]
+        .into_iter()
+        .find(|a| offered.contains(*a))
+        .unwrap_or(gdk::DragAction::COPY)
+}
+
+fn note_right_button(widget: &gtk::Widget) {
+    let pointer = widget.display().default_seat().and_then(|s| s.pointer());
+    if pointer.is_some_and(|p| p.modifier_state().contains(gdk::ModifierType::BUTTON3_MASK)) {
+        RIGHT_SEEN.with(|c| c.set(Some(Instant::now())));
+    }
+}
+
+/// True if the drop was made with the right (or middle) button: inside this program, from the
+/// drag source; from other programs, from the pointer state seen while hovering, or the "ask"
+/// action that file managers such as Nautilus request.
+fn asked_by_button(selected: Option<gdk::DragAction>) -> bool {
+    let seen = RIGHT_SEEN.with(|c| c.take()).is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+    RIGHT_DRAG.with(Cell::get) || seen || selected == Some(gdk::DragAction::ASK)
+}
+
+/// Scrolls the list under the drag when the pointer is near its top or bottom edge.
+fn autoscroll(widget: &gtk::Widget, x: f64, y: f64) {
+    let Some(window) = widget.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>() else { return };
+    let Some(point) = widget.compute_point(&window, &gtk::graphene::Point::new(x as f32, y as f32)) else { return };
+    let (edge, height, y) = (36.0, f64::from(window.height()), f64::from(point.y()));
+    let step = if y < edge {
+        -(edge - y).min(edge) / edge * 22.0
+    } else if y > height - edge {
+        (y - (height - edge)).min(edge) / edge * 22.0
+    } else {
+        0.0
+    };
+    if step == 0.0 {
+        return stop_autoscroll();
+    }
+    SCROLL.with(|s| *s.borrow_mut() = Some((window.downgrade(), step)));
+    if !SCROLL_TIMER.with(|t| t.replace(true)) {
+        glib::timeout_add_local(Duration::from_millis(30), || {
+            let state = SCROLL.with(|s| s.borrow().clone());
+            let Some((Some(window), step)) = state.map(|(w, s)| (w.upgrade(), s)) else {
+                SCROLL_TIMER.with(|t| t.set(false));
+                return glib::ControlFlow::Break;
+            };
+            let adjustment = window.vadjustment();
+            let top = (adjustment.upper() - adjustment.page_size()).max(adjustment.lower());
+            adjustment.set_value((adjustment.value() + step).clamp(adjustment.lower(), top));
+            glib::ControlFlow::Continue
+        });
+    }
+}
+
+fn stop_autoscroll() {
+    SCROLL.with(|s| *s.borrow_mut() = None);
 }
 
 fn modifiers_of(widget: &impl IsA<gtk::Widget>) -> gdk::ModifierType {
@@ -75,7 +163,9 @@ fn files_of(value: &glib::Value) -> Vec<PathBuf> {
 /// Drag source and drop target on one cell of a row. The row is found through the weak `item`.
 pub fn install_row(cell: &gtk::Widget, item: glib::WeakRef<gtk::ListItem>, tab: Rc<RefCell<Weak<Tab>>>) {
     let source = gtk::DragSource::new();
-    source.set_actions(gdk::DragAction::COPY | gdk::DragAction::MOVE);
+    // Any button drags: the right one asks on drop. LINK: with Alt held Windows asks for it.
+    source.set_button(0);
+    source.set_actions(gdk::DragAction::COPY | gdk::DragAction::MOVE | gdk::DragAction::LINK);
     {
         let (item, tab) = (item.clone(), tab.clone());
         source.connect_prepare(move |_, _, _| {
@@ -90,13 +180,15 @@ pub fn install_row(cell: &gtk::Widget, item: glib::WeakRef<gtk::ListItem>, tab: 
     }
     {
         let cell = cell.downgrade();
-        source.connect_drag_begin(move |_, drag| {
+        source.connect_drag_begin(move |source, drag| {
+            RIGHT_DRAG.with(|c| c.set(source.current_button() != gdk::BUTTON_PRIMARY));
             if let Some(cell) = cell.upgrade() {
                 let paintable = gtk::WidgetPaintable::new(Some(&cell));
                 gtk::DragIcon::set_from_paintable(drag, &paintable, 0, 0);
             }
         });
     }
+    source.connect_drag_end(|_, _, _| RIGHT_DRAG.with(|c| c.set(false)));
     cell.add_controller(source);
     install_target(cell, move |_| {
         let (item, tab) = (item.upgrade()?, tab.borrow().upgrade()?);
@@ -112,6 +204,14 @@ pub fn install_view(view: &gtk::ColumnView, tab: Rc<RefCell<Weak<Tab>>>) {
     }, false);
 }
 
+/// A tab in the tab row: files dropped on it go into the folder it shows.
+pub fn install_tab(label: &gtk::Widget, tab: Weak<Tab>) {
+    install_target(label, move |_| {
+        let tab = tab.upgrade()?;
+        Some((tab.clone(), tab.drop_destination(None)?, u32::MAX))
+    }, false);
+}
+
 /// `resolve` names the pane and destination folder for a drop on `widget` (None: not a target).
 fn install_target(
     widget: &gtk::Widget,
@@ -119,31 +219,34 @@ fn install_target(
     highlight_row: bool,
 ) {
     // ASK as well: with Alt held GTK would otherwise refuse the drop.
-    let target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY | gdk::DragAction::MOVE | gdk::DragAction::ASK);
+    let target = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY | gdk::DragAction::MOVE | gdk::DragAction::LINK | gdk::DragAction::ASK);
     let resolve = Rc::new(resolve);
     // Load the dragged files already while the pointer is over the target: the highlight depends on them.
     target.set_preload(true);
     {
         let (resolve, widget) = (resolve.clone(), widget.downgrade());
-        target.connect_enter(move |target, _, _| {
+        target.connect_enter(move |target, x, y| {
             if let Some(widget) = widget.upgrade() {
                 mark(&widget, target, &*resolve, highlight_row);
+                autoscroll(&widget, x, y);
             }
-            gdk::DragAction::MOVE
+            preferred_action(target)
         });
     }
     {
         let (resolve, widget) = (resolve.clone(), widget.downgrade());
-        target.connect_motion(move |target, _, _| {
+        target.connect_motion(move |target, x, y| {
             if let Some(widget) = widget.upgrade() {
                 mark(&widget, target, &*resolve, highlight_row);
+                autoscroll(&widget, x, y);
             }
-            gdk::DragAction::MOVE
+            preferred_action(target)
         });
     }
     {
         let widget = widget.downgrade();
         target.connect_leave(move |_| {
+            stop_autoscroll();
             if let Some(widget) = widget.upgrade() {
                 clear_marks(&widget);
             }
@@ -154,12 +257,20 @@ fn install_target(
         target.connect_drop(move |target, value, x, y| {
             let Some(widget) = widget.upgrade() else { return false };
             clear_marks(&widget);
+            stop_autoscroll();
             let Some((tab, dest, _)) = resolve(&widget) else { return false };
             let mut modifiers = modifiers_of(&widget);
             // Inside this program GTK also reports the action it negotiated: copy means Ctrl.
             let selected = target.current_drop().and_then(|d| d.drag()).map(|d| d.selected_action());
             if modifiers.is_empty() && selected == Some(gdk::DragAction::COPY) {
                 modifiers = gdk::ModifierType::CONTROL_MASK;
+            }
+            // Alt asks for "link" on Windows: for us it means copy.
+            if modifiers.is_empty() && selected == Some(gdk::DragAction::LINK) {
+                modifiers = gdk::ModifierType::ALT_MASK;
+            }
+            if asked_by_button(selected) {
+                modifiers |= gdk::ModifierType::CONTROL_MASK;
             }
             handle_drop(&tab, &widget, x, y, files_of(value), dest, modifiers);
             true
@@ -184,6 +295,7 @@ fn mark(
     highlight_row: bool,
 ) {
     clear_marks(widget);
+    note_right_button(widget);
     let Some((tab, dest, _)) = resolve(widget) else { return };
     if highlight_row && dest == *tab.cwd.borrow() {
         return;
@@ -292,6 +404,19 @@ mod tests {
         assert_eq!(decide(gdk::ModifierType::CONTROL_MASK, false), DropAction::Menu);
         assert_eq!(decide(gdk::ModifierType::SHIFT_MASK, false), DropAction::Move);
         assert_eq!(decide(gdk::ModifierType::ALT_MASK, true), DropAction::Copy);
+    }
+
+    #[test]
+    fn windows_drives_and_shares_are_told_apart() {
+        assert_eq!(volume_key(r"C:\Users\a").as_deref(), Some("c:"));
+        assert_eq!(volume_key("c:/x"), volume_key(r"C:\y"));
+        assert_ne!(volume_key(r"C:\x"), volume_key(r"D:\x"));
+        assert_eq!(volume_key(r"\\?\D:\very\long").as_deref(), Some("d:"));
+        assert_eq!(volume_key(r"\\Server\Share\a\b").as_deref(), Some(r"unc:server\share"));
+        assert_eq!(volume_key(r"\\?\UNC\server\share\a"), volume_key(r"\\SERVER\SHARE"));
+        assert_ne!(volume_key(r"\\server\one\a"), volume_key(r"\\server\two\a"));
+        assert_eq!(volume_key("relative/path"), None);
+        assert_eq!(volume_key("/home/x"), None);
     }
 
     #[test]

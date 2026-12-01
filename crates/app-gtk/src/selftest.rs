@@ -574,6 +574,8 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                 0 => {
                     tab.navigate(dir.clone());
                     r.check("the list is a drop target", tab.view.observe_controllers().into_iter().flatten().any(|c| c.downcast::<gtk::DropTarget>().is_ok()), || "no DropTarget".into());
+                    let tab_label = tab.title.parent();
+                    r.check("a tab is a drop target", tab_label.is_some_and(|l| l.observe_controllers().into_iter().flatten().any(|c| c.downcast::<gtk::DropTarget>().is_ok())), || "no DropTarget on the tab".into());
                     fs::write(dir.join("dropme.txt"), "x").unwrap();
                     fs::write(dir.join("dropme2.txt"), "y").unwrap();
                     fs::write(dir.join("dropme3.txt"), "z").unwrap();
