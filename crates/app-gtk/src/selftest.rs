@@ -672,14 +672,14 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                     {
                         use gtk::pango::EllipsizeMode as E;
                         use core_config::CaptionEllipsis as C;
-                        r.check("one caption line does not wrap", !tab.title.wraps() && tab.title.lines() <= 1 && tab.title.ellipsize() == E::Middle, || format!("wrap={} lines={}", tab.title.wraps(), tab.title.lines()));
+                        r.check("the caption label does not wrap by itself (lines are broken by the program)", !tab.title.wraps() && tab.title.ellipsize() == E::Middle, || format!("wrap={}", tab.title.wraps()));
                         state.set_tab_caption_ellipsis(C::Start).unwrap();
                         state.set_setting("tab_full_path", true).unwrap();
                         r.check("the full path can be cut at its beginning", tab.title.ellipsize() == E::Start, || format!("{:?}", tab.title.ellipsize()));
                         state.set_setting("tab_full_path", false).unwrap();
                         r.check("the folder name alone is always cut in the middle", tab.title.ellipsize() == E::Middle, || format!("{:?}", tab.title.ellipsize()));
                         state.set_tab_caption_lines(3).unwrap();
-                        r.check("several lines make the caption wrap", tab.title.wraps() && tab.title.lines() == 3, || format!("wrap={} lines={}", tab.title.wraps(), tab.title.lines()));
+                        r.check("the number of caption lines is kept", state.tab_caption_lines.get() == 3, || state.tab_caption_lines.get().to_string());
                         state.set_tab_caption_lines(99).unwrap();
                         r.check("the number of lines is limited", state.tab_caption_lines.get() == core_config::MAX_CAPTION_LINES, || state.tab_caption_lines.get().to_string());
                         state.set_tab_caption_lines(1).unwrap();

@@ -10,6 +10,7 @@
 
 mod clipboard;
 mod bookmarks_ui;
+mod caption;
 mod dnd;
 mod ops_ui;
 mod pane;

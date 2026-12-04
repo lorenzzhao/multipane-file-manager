@@ -447,6 +447,10 @@ pub struct Tab {
     empty_label: gtk::Label,
     /// Free space of the drive of the shown folder, once known.
     free_space: Cell<Option<u64>>,
+    /// The full text of the tab caption (the label shows it broken into lines and cut to fit).
+    caption: RefCell<String>,
+    /// What the label was last fitted for: (width, style flags, lines, cut), to refit only on change.
+    caption_key: Cell<(i32, u32, u32, u8)>,
 }
 
 impl Drop for Tab {
@@ -603,7 +607,8 @@ impl Tab {
         root.append(&status);
         view.add_css_class(if state.compact_rows.get() { "compact" } else { "comfortable" });
 
-        let title = gtk::Label::new(Some(&tab_caption(&core_tools::address::display_address(&start), state.tab_full_path.get(), cfg!(windows))));
+        let title_text = tab_caption(&core_tools::address::display_address(&start), state.tab_full_path.get(), cfg!(windows));
+        let title = gtk::Label::new(Some(&title_text));
         title.set_tooltip_text(Some(&core_tools::address::display_address(&start)));
         title.set_width_chars(8);
         title.set_max_width_chars(40);
@@ -634,6 +639,8 @@ impl Tab {
             status,
             empty_label,
             free_space: Cell::new(None),
+            caption: RefCell::new(title_text),
+            caption_key: Cell::new((-1, 0, 0, 0)),
         });
         {
             // The status line and the empty-folder text follow the list.
@@ -650,6 +657,17 @@ impl Tab {
             let again = update.clone();
             tab.list.connect_notify_local(Some("loading"), move |_, _| again());
             tab.list.connect_notify_local(Some("error"), move |_, _| update());
+        }
+        {
+            // The caption is fitted to the width the tab gives it, also when that changes.
+            let weak = Rc::downgrade(&tab);
+            tab.title.add_tick_callback(move |_, _| match weak.upgrade() {
+                Some(tab) => {
+                    tab.refit_caption();
+                    glib::ControlFlow::Continue
+                }
+                None => glib::ControlFlow::Break,
+            });
         }
         tab.update_status();
         tab.refresh_free_space();
@@ -1181,9 +1199,43 @@ impl Tab {
     /// label) if the setting asks for it. The tooltip always has the full address.
     pub fn update_title(&self) {
         let shown = self.shown_location();
-        self.title.set_text(&tab_caption(&shown, self.state.tab_full_path.get(), cfg!(windows)));
+        *self.caption.borrow_mut() = tab_caption(&shown, self.state.tab_full_path.get(), cfg!(windows));
+        self.caption_key.set((-1, 0, 0, 0));
         style_caption(&self.title, &self.state);
+        self.refit_caption();
         self.title.set_tooltip_text(Some(&shown));
+    }
+
+    /// Breaks the caption into the allowed number of lines for the width the tab gives it, and cuts
+    /// a piece out of the whole text if it is still too long (see `caption.rs`). Called when the
+    /// text, the settings or the size change.
+    pub fn refit_caption(&self) {
+        let width = self.title.width();
+        let lines = self.state.tab_caption_lines.get().max(1);
+        let cut = match (self.state.tab_full_path.get(), self.state.tab_caption_ellipsis.get()) {
+            (true, CaptionEllipsis::Start) => crate::caption::Cut::Start,
+            _ => crate::caption::Cut::Middle,
+        };
+        let key = (width, self.title.state_flags().bits(), lines, cut as u8);
+        if key == self.caption_key.get() {
+            return;
+        }
+        self.caption_key.set(key);
+        let caption = self.caption.borrow().clone();
+        // Not laid out yet: show the plain text, the label cuts it itself.
+        if width <= 1 {
+            self.title.set_text(&caption);
+            return;
+        }
+        let layout = self.title.create_pango_layout(None);
+        let measure = |text: &str| {
+            layout.set_text(text);
+            layout.pixel_size().0
+        };
+        let fitted = crate::caption::fit(&measure, &caption, width - 1, lines as usize, cut);
+        if self.title.text() != fitted {
+            self.title.set_text(&fitted);
+        }
     }
 
     /// Compact or comfortable rows.
@@ -1465,18 +1517,15 @@ impl Tab {
     }
 }
 
-/// Cuts and wraps a tab caption as the settings say: a path too long for `lines` lines loses its
-/// middle or its beginning (the folder name alone is always cut in the middle).
+/// The cut the label itself falls back to while a caption is not fitted (see `Tab::refit_caption`):
+/// the folder name alone is always cut in the middle.
 fn style_caption(label: &gtk::Label, state: &AppState) {
-    let lines = state.tab_caption_lines.get().max(1);
     let mode = match (state.tab_full_path.get(), state.tab_caption_ellipsis.get()) {
         (true, CaptionEllipsis::Start) => gtk::pango::EllipsizeMode::Start,
         _ => gtk::pango::EllipsizeMode::Middle,
     };
     label.set_ellipsize(mode);
-    label.set_wrap(lines > 1);
-    label.set_wrap_mode(gtk::pango::WrapMode::Char);
-    label.set_lines(lines as i32);
+    label.set_wrap(false);
 }
 
 /// The text of a tab: the whole address if `full`, else the folder name.
