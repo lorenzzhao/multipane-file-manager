@@ -2,7 +2,7 @@
 
 use crate::queue::TaskQueue;
 use crate::{ops_ui, tools_ui};
-use core_config::{Bookmarks, Config, PairSession, PaneSession, Session, Sessions, MAX_PAIRS};
+use core_config::{Bookmarks, CaptionEllipsis, Config, PairSession, PaneSession, Session, Sessions, MAX_PAIRS};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use std::cell::{Cell, RefCell};
@@ -24,6 +24,8 @@ pub struct AppState {
     pub auto_hide_progress: Cell<bool>,
     pub auto_clear_finished: Cell<bool>,
     pub tab_full_path: Cell<bool>,
+    pub tab_caption_ellipsis: Cell<CaptionEllipsis>,
+    pub tab_caption_lines: Cell<u32>,
     pub compact_rows: Cell<bool>,
     settings_path: Option<PathBuf>,
     pub bookmarks: RefCell<Bookmarks>,
@@ -37,6 +39,7 @@ pub struct AppState {
     pub startup_pair: Option<(String, String)>,
     /// Called with the new value whenever the named yes/no setting changes (keeps toggles and views in step).
     setting_listeners: RefCell<Vec<(&'static str, Box<dyn Fn(bool)>)>>,
+    caption_listeners: RefCell<Vec<Box<dyn Fn()>>>,
     archive_root: PathBuf,
     /// Runs a drop of files onto a pane (copy or move into a folder, with conflict handling and the
     /// task queue); set by the window.
@@ -71,6 +74,8 @@ impl AppState {
             auto_hide_progress: Cell::new(config.auto_hide_progress),
             auto_clear_finished: Cell::new(config.auto_clear_finished),
             tab_full_path: Cell::new(config.tab_full_path),
+            tab_caption_ellipsis: Cell::new(config.tab_caption_ellipsis),
+            tab_caption_lines: Cell::new(config.tab_caption_lines),
             compact_rows: Cell::new(config.compact_rows),
             settings_path: Config::default_path(),
             config,
@@ -81,6 +86,7 @@ impl AppState {
             sessions_menu: gio::Menu::new(),
             startup_pair,
             setting_listeners: RefCell::new(Vec::new()),
+            caption_listeners: RefCell::new(Vec::new()),
             archive_root: archives.join(std::process::id().to_string()),
             drop_handler: RefCell::new(None),
             archive_counter: Cell::new(0),
@@ -125,6 +131,39 @@ impl AppState {
             Some(path) => Config::save_setting(path, key, value).map_err(|e| e.to_string()),
             None => Ok(()),
         }
+    }
+
+    /// Where long tab captions are cut. Saved into `settings.toml`; the tabs follow at once.
+    pub fn set_tab_caption_ellipsis(&self, value: CaptionEllipsis) -> Result<(), String> {
+        self.tab_caption_ellipsis.set(value);
+        self.caption_changed();
+        self.save_with(|path| Config::save_text(path, "tab_caption_ellipsis", value.as_str()))
+    }
+
+    /// How many lines a tab caption may take (clamped to 1..=`MAX_CAPTION_LINES`).
+    pub fn set_tab_caption_lines(&self, lines: u32) -> Result<(), String> {
+        let lines = lines.clamp(1, core_config::MAX_CAPTION_LINES);
+        self.tab_caption_lines.set(lines);
+        self.caption_changed();
+        self.save_with(|path| Config::save_int(path, "tab_caption_lines", i64::from(lines)))
+    }
+
+    fn save_with(&self, save: impl FnOnce(&Path) -> Result<(), core_config::ConfigError>) -> Result<(), String> {
+        match &self.settings_path {
+            Some(path) => save(path).map_err(|e| e.to_string()),
+            None => Ok(()),
+        }
+    }
+
+    fn caption_changed(&self) {
+        for listener in self.caption_listeners.borrow().iter() {
+            listener();
+        }
+    }
+
+    /// Calls `listener` whenever the style of the tab captions (ellipsis, lines) changes.
+    pub fn on_caption_style_changed(&self, listener: impl Fn() + 'static) {
+        self.caption_listeners.borrow_mut().push(Box::new(listener));
     }
 
     /// Calls `listener` with the new value whenever the setting `key` changes.
@@ -288,17 +327,69 @@ impl ActionCtx {
 }
 
 /// Opens a file with the default application (or asks which one).
+///
+/// Not through `gtk::FileLauncher` on Linux: that goes through the desktop portal, which may answer
+/// "No Apps Available" although a default application exists. This program is not sandboxed, so it
+/// asks GIO for the default application itself.
 pub fn open_with_default(window: &gtk::ApplicationWindow, path: &Path, always_ask: bool) {
-    let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(path)));
-    launcher.set_always_ask(always_ask);
+    #[cfg(unix)]
+    {
+        let file = gio::File::for_path(path);
+        let win = window.clone();
+        if always_ask {
+            return choose_application(&win, file);
+        }
+        glib::spawn_future_local(async move {
+            let content_type = file
+                .query_info_future("standard::content-type", gio::FileQueryInfoFlags::NONE, glib::Priority::DEFAULT)
+                .await
+                .ok()
+                .and_then(|info| info.content_type());
+            match content_type.and_then(|t| gio::AppInfo::default_for_type(&t, false)) {
+                Some(app) => launch_application(&win, &app, &file),
+                // No default application: let the user pick one.
+                None => choose_application(&win, file),
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(path)));
+        launcher.set_always_ask(always_ask);
+        let win = window.clone();
+        launcher.launch(Some(window), gio::Cancellable::NONE, move |result| {
+            if let Err(e) = result {
+                if !e.matches(gtk::DialogError::Dismissed) {
+                    ops_ui::show_error(&win, &e.to_string());
+                }
+            }
+        });
+    }
+}
+
+#[cfg(unix)]
+fn launch_application(window: &gtk::ApplicationWindow, app: &gio::AppInfo, file: &gio::File) {
+    let context = WidgetExt::display(window).app_launch_context();
+    if let Err(e) = app.launch(&[file.clone()], Some(&context)) {
+        ops_ui::show_error(window, &format!("Cannot start {}: {e}", app.name()));
+    }
+}
+
+/// The list of installed applications that can open `file`; the chosen one is started.
+#[cfg(unix)]
+#[allow(deprecated)]
+fn choose_application(window: &gtk::ApplicationWindow, file: gio::File) {
+    let dialog = gtk::AppChooserDialog::new(Some(window), gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT, &file);
     let win = window.clone();
-    launcher.launch(Some(window), gio::Cancellable::NONE, move |result| {
-        if let Err(e) = result {
-            if !e.matches(gtk::DialogError::Dismissed) {
-                ops_ui::show_error(&win, &e.to_string());
+    dialog.connect_response(move |dialog, response| {
+        if response == gtk::ResponseType::Ok {
+            if let Some(app) = dialog.app_info() {
+                launch_application(&win, &app, &file);
             }
         }
+        dialog.destroy();
     });
+    dialog.present();
 }
 
 /// Matches being cycled through with repeated Tab in the address bar.
@@ -517,7 +608,7 @@ impl Tab {
         title.set_width_chars(8);
         title.set_max_width_chars(40);
         title.set_hexpand(true);
-        title.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+        style_caption(&title, &state);
 
         let tab = Rc::new(Tab {
             root,
@@ -1091,6 +1182,7 @@ impl Tab {
     pub fn update_title(&self) {
         let shown = self.shown_location();
         self.title.set_text(&tab_caption(&shown, self.state.tab_full_path.get(), cfg!(windows)));
+        style_caption(&self.title, &self.state);
         self.title.set_tooltip_text(Some(&shown));
     }
 
@@ -1371,6 +1463,20 @@ impl Tab {
         self.filter_entry.set_visible(false);
         self.view.grab_focus();
     }
+}
+
+/// Cuts and wraps a tab caption as the settings say: a path too long for `lines` lines loses its
+/// middle or its beginning (the folder name alone is always cut in the middle).
+fn style_caption(label: &gtk::Label, state: &AppState) {
+    let lines = state.tab_caption_lines.get().max(1);
+    let mode = match (state.tab_full_path.get(), state.tab_caption_ellipsis.get()) {
+        (true, CaptionEllipsis::Start) => gtk::pango::EllipsizeMode::Start,
+        _ => gtk::pango::EllipsizeMode::Middle,
+    };
+    label.set_ellipsize(mode);
+    label.set_wrap(lines > 1);
+    label.set_wrap_mode(gtk::pango::WrapMode::Char);
+    label.set_lines(lines as i32);
 }
 
 /// The text of a tab: the whole address if `full`, else the folder name.

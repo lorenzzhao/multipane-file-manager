@@ -734,7 +734,7 @@ fn make_window(app: &gtk::Application, layout: &Rc<Layout>, state: &Rc<AppState>
         button
     };
     // Quick toggles for settings, right-aligned in the menu bar.
-    let tab_path = toggle("folder-open-symbolic", "Tab captions: full path (off: folder name only)", "tab_full_path");
+    let tab_path = toggle("folder-open-symbolic", "Tab captions: full path (off: folder name only). Right click for more options.", "tab_full_path");
     let hidden = toggle("view-reveal-symbolic", "Show hidden files (Ctrl+H)", "show_hidden");
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
     content.append(&bar);
@@ -820,6 +820,25 @@ fn make_window(app: &gtk::Application, layout: &Rc<Layout>, state: &Rc<AppState>
                 layout.refresh_titles();
             }
         });
+        let weak_layout = Rc::downgrade(layout);
+        state.on_caption_style_changed(move || {
+            if let Some(layout) = weak_layout.upgrade() {
+                layout.refresh_titles();
+            }
+        });
+        // Right click on the folder button: all caption options.
+        {
+            let popover = settings_ui::caption_popover(state, &tab_path);
+            let owned = popover.clone();
+            tab_path.connect_destroy(move |_| owned.unparent());
+            let right = gtk::GestureClick::new();
+            right.set_button(gdk::BUTTON_SECONDARY);
+            right.connect_pressed(move |gesture, _, _, _| {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                popover.popup();
+            });
+            tab_path.add_controller(right);
+        }
         let weak_layout = Rc::downgrade(layout);
         state.on_setting_changed("compact_rows", move |on| {
             if let Some(layout) = weak_layout.upgrade() {

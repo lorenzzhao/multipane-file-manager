@@ -669,6 +669,28 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                     r.check("... and the tooltip has the full path in both cases", tab.title.tooltip_text().is_some_and(|t| t == shown), || format!("{:?}", tab.title.tooltip_text()));
                     state.set_setting("tab_full_path", false).unwrap();
                     r.check("switching it off again restores the folder name", tab.title.text() == "sub", || tab.title.text().to_string());
+                    {
+                        use gtk::pango::EllipsizeMode as E;
+                        use core_config::CaptionEllipsis as C;
+                        r.check("one caption line does not wrap", !tab.title.wraps() && tab.title.lines() <= 1 && tab.title.ellipsize() == E::Middle, || format!("wrap={} lines={}", tab.title.wraps(), tab.title.lines()));
+                        state.set_tab_caption_ellipsis(C::Start).unwrap();
+                        state.set_setting("tab_full_path", true).unwrap();
+                        r.check("the full path can be cut at its beginning", tab.title.ellipsize() == E::Start, || format!("{:?}", tab.title.ellipsize()));
+                        state.set_setting("tab_full_path", false).unwrap();
+                        r.check("the folder name alone is always cut in the middle", tab.title.ellipsize() == E::Middle, || format!("{:?}", tab.title.ellipsize()));
+                        state.set_tab_caption_lines(3).unwrap();
+                        r.check("several lines make the caption wrap", tab.title.wraps() && tab.title.lines() == 3, || format!("wrap={} lines={}", tab.title.wraps(), tab.title.lines()));
+                        state.set_tab_caption_lines(99).unwrap();
+                        r.check("the number of lines is limited", state.tab_caption_lines.get() == core_config::MAX_CAPTION_LINES, || state.tab_caption_lines.get().to_string());
+                        state.set_tab_caption_lines(1).unwrap();
+                        state.set_tab_caption_ellipsis(C::Middle).unwrap();
+                        r.check("the caption choices follow the settings", crate::settings_ui::caption_choice(&state) == 0, || crate::settings_ui::caption_choice(&state).to_string());
+                        crate::settings_ui::apply_caption_choice(&state, 2).unwrap();
+                        r.check("choosing 'at the beginning' turns the full path on and cuts the start", state.tab_full_path.get() && state.tab_caption_ellipsis.get() == C::Start && crate::settings_ui::caption_choice(&state) == 2, || "wrong settings".into());
+                        crate::settings_ui::apply_caption_choice(&state, 0).unwrap();
+                        r.check("choosing 'folder name only' turns it off", !state.tab_full_path.get() && tab.title.text() == "sub", || tab.title.text().to_string());
+                        state.set_tab_caption_ellipsis(C::Middle).unwrap();
+                    }
                     state.set_setting("compact_rows", true).unwrap();
                     r.check("compact rows set the class on the list", tab.view.has_css_class("compact"), || "no class".into());
                     state.set_setting("compact_rows", false).unwrap();

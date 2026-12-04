@@ -81,14 +81,46 @@ pub struct Config {
     pub auto_hide_progress: bool,
     /// Remove a task from the queue list when it finished successfully.
     pub auto_clear_finished: bool,
-    /// Tab captions show the whole path (shortened in the middle) instead of the folder name.
+    /// Tab captions show the whole path instead of the folder name only.
     pub tab_full_path: bool,
+    /// Where a path too long for its tab is cut: in the middle or at the beginning.
+    pub tab_caption_ellipsis: CaptionEllipsis,
+    /// How many lines a tab caption may take (1 to `MAX_CAPTION_LINES`).
+    pub tab_caption_lines: u32,
     /// Less space around the rows of the file lists.
     pub compact_rows: bool,
     /// User-defined commands, `[[actions]]` tables in the config file.
     pub actions: Vec<UserAction>,
     /// Action name -> key accelerator (GTK syntax, e.g. `<Control>h`).
     pub keybindings: BTreeMap<String, String>,
+}
+
+/// The most lines a tab caption may take.
+pub const MAX_CAPTION_LINES: u32 = 6;
+
+/// Where a tab caption that is too long for its tab is cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptionEllipsis {
+    Middle,
+    Start,
+}
+
+impl CaptionEllipsis {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Middle => "middle",
+            Self::Start => "start",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "middle" => Some(Self::Middle),
+            "start" => Some(Self::Start),
+            _ => None,
+        }
+    }
 }
 
 impl Default for Config {
@@ -140,7 +172,7 @@ impl Default for Config {
         .into_iter()
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
-        Self { show_hidden: true, restore_session: true, verify_after_copy: false, auto_hide_progress: false, auto_clear_finished: false, tab_full_path: false, compact_rows: false, actions: Vec::new(), keybindings }
+        Self { show_hidden: true, restore_session: true, verify_after_copy: false, auto_hide_progress: false, auto_clear_finished: false, tab_full_path: false, tab_caption_ellipsis: CaptionEllipsis::Middle, tab_caption_lines: 1, compact_rows: false, actions: Vec::new(), keybindings }
     }
 }
 
@@ -179,6 +211,12 @@ impl Config {
         }
         if let Some(v) = user.tab_full_path {
             cfg.tab_full_path = v;
+        }
+        if let Some(v) = user.tab_caption_ellipsis.as_deref().and_then(CaptionEllipsis::parse) {
+            cfg.tab_caption_ellipsis = v;
+        }
+        if let Some(v) = user.tab_caption_lines {
+            cfg.tab_caption_lines = v.clamp(1, MAX_CAPTION_LINES);
         }
         if let Some(v) = user.compact_rows {
             cfg.compact_rows = v;
@@ -224,13 +262,27 @@ impl Config {
     /// file is created (starting from a legacy `config.toml`, if there is one, so nothing is lost);
     /// a file that is not valid TOML is left untouched and an error is returned.
     pub fn save_setting(path: &Path, key: &str, value: bool) -> Result<(), ConfigError> {
+        Self::save_value(path, key, toml_edit::Value::from(value))
+    }
+
+    /// Like [`Config::save_setting`] for a text value.
+    pub fn save_text(path: &Path, key: &str, value: &str) -> Result<(), ConfigError> {
+        Self::save_value(path, key, toml_edit::Value::from(value))
+    }
+
+    /// Like [`Config::save_setting`] for a whole number.
+    pub fn save_int(path: &Path, key: &str, value: i64) -> Result<(), ConfigError> {
+        Self::save_value(path, key, toml_edit::Value::from(value))
+    }
+
+    fn save_value(path: &Path, key: &str, value: toml_edit::Value) -> Result<(), ConfigError> {
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::read_to_string(Self::legacy_path(path)).unwrap_or_default(),
             Err(e) => return Err(ConfigError::Io(e)),
         };
         let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| ConfigError::Edit(e.to_string()))?;
-        doc[key] = toml_edit::value(value);
+        doc[key] = toml_edit::Item::Value(value);
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).map_err(ConfigError::Io)?;
         }
@@ -560,6 +612,8 @@ struct PartialConfig {
     auto_hide_progress: Option<bool>,
     auto_clear_finished: Option<bool>,
     tab_full_path: Option<bool>,
+    tab_caption_ellipsis: Option<String>,
+    tab_caption_lines: Option<u32>,
     compact_rows: Option<bool>,
     restore_session: Option<bool>,
     actions: Option<Vec<UserAction>>,
@@ -852,9 +906,22 @@ mod tests {
         let defaults = Config::default();
         assert!(!defaults.auto_clear_finished && !defaults.tab_full_path && !defaults.compact_rows);
         Config::save_setting(&path, "tab_full_path", true).unwrap();
+        Config::save_text(&path, "tab_caption_ellipsis", "start").unwrap();
+        Config::save_int(&path, "tab_caption_lines", 3).unwrap();
         Config::save_setting(&path, "compact_rows", true).unwrap();
         let loaded = Config::load(&path).unwrap();
         assert!(loaded.tab_full_path && loaded.compact_rows);
+        assert_eq!((defaults.tab_caption_ellipsis, defaults.tab_caption_lines), (CaptionEllipsis::Middle, 1));
+        assert_eq!((loaded.tab_caption_ellipsis, loaded.tab_caption_lines), (CaptionEllipsis::Start, 3));
+        // Out-of-range and unknown values fall back / are clamped.
+        Config::save_int(&path, "tab_caption_lines", 99).unwrap();
+        Config::save_text(&path, "tab_caption_ellipsis", "sideways").unwrap();
+        let odd = Config::load(&path).unwrap();
+        assert_eq!((odd.tab_caption_ellipsis, odd.tab_caption_lines), (CaptionEllipsis::Middle, MAX_CAPTION_LINES));
+        Config::save_int(&path, "tab_caption_lines", 0).unwrap();
+        assert_eq!(Config::load(&path).unwrap().tab_caption_lines, 1);
+        Config::save_text(&path, "tab_caption_ellipsis", "start").unwrap();
+        Config::save_int(&path, "tab_caption_lines", 3).unwrap();
         assert_eq!(defaults.keybindings["delete"], "Delete");
         assert_eq!(defaults.keybindings["delete_permanent"], "<Shift>Delete");
 
