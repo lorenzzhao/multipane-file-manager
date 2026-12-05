@@ -141,7 +141,7 @@ pub fn connect_to(window: &gtk::ApplicationWindow, tab: Rc<crate::pane::Tab>, ad
     }
     let file = gio::File::for_uri(&address);
     let operation = gtk::MountOperation::new(Some(window));
-    let (file_after, window) = (file.clone(), window.clone());
+    let (file_after, window, address) = (file.clone(), window.clone(), address.clone());
     file.mount_enclosing_volume(gio::MountMountFlags::NONE, Some(&operation), gio::Cancellable::NONE, move |result| {
         let usable = match &result {
             Ok(()) => true,
@@ -153,13 +153,34 @@ pub fn connect_to(window: &gtk::ApplicationWindow, tab: Rc<crate::pane::Tab>, ad
             }
             return;
         }
-        match file_after.path() {
-            Some(path) => tab.navigate(path),
-            None => ops_ui::show_error(
-                &window,
-                "Connected, but the location has no local path. Install gvfs-fuse and log in again.",
-            ),
-        }
+        wait_for_local_path(file_after, address, window, tab, 0);
+    });
+}
+
+/// The local path of a mounted server location: GIO's own, or for a share the folder GVfs-FUSE
+/// shows it in (GIO can lack the path for a while, or for good in a long-running program).
+fn local_path(file: &gio::File, address: &str) -> Option<PathBuf> {
+    if let Some(path) = file.path() {
+        return Some(path);
+    }
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("gvfs"))?;
+    core_tools::address::smb_uri_fuse_path(address, &dir).filter(|p| p.exists())
+}
+
+/// Opens the mounted location in `tab` as soon as it has a local path; asks again for a few
+/// seconds, because the mount may not be known to this program yet.
+fn wait_for_local_path(file: gio::File, address: String, window: gtk::ApplicationWindow, tab: Rc<crate::pane::Tab>, tries: u32) {
+    if let Some(path) = local_path(&file, &address) {
+        return tab.navigate(path);
+    }
+    if tries >= 30 {
+        return ops_ui::show_error(
+            &window,
+            "Connected, but the location has no local path. Install gvfs-fuse and log in again.",
+        );
+    }
+    glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {
+        wait_for_local_path(file, address, window, tab, tries + 1);
     });
 }
 

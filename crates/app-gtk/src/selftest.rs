@@ -649,6 +649,102 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         }));
     }
     {
+        // The list follows a file that grows (the folder monitor reports it only when closed) and
+        // names the monitor missed.
+        let layout = layout.clone();
+        let mut phase = 0;
+        let mut ticks = 0;
+        steps.push_back(step("listing follows the disk", 400, move |r| {
+            ticks += 1;
+            let tab = layout.panes()[0].current();
+            let w = std::env::temp_dir().join(format!("mpfm-sync-{}", std::process::id()));
+            let size_shown = |name: &str| tab.list_size_of(name);
+            match phase {
+                0 => {
+                    let _ = fs::remove_dir_all(&w);
+                    fs::create_dir_all(&w).unwrap();
+                    fs::write(w.join("download.part"), "x").unwrap();
+                    tab.navigate(w.clone());
+                    phase = 1;
+                    ticks = 0;
+                    false
+                }
+                1 => {
+                    if size_shown("download.part") != Some(1) {
+                        return ticks > 50;
+                    }
+                    use std::io::Write;
+                    let mut f = fs::OpenOptions::new().append(true).open(w.join("download.part")).unwrap();
+                    f.write_all(&[b'y'; 5000]).unwrap();
+                    f.flush().unwrap();
+                    std::mem::forget(f); // never closed: no "changes done" event
+                    phase = 2;
+                    ticks = 0;
+                    false
+                }
+                _ => {
+                    if size_shown("download.part") != Some(5001) && ticks < 80 {
+                        return false;
+                    }
+                    r.check("the size of a file that is still being written is updated", size_shown("download.part") == Some(5001), || format!("{:?}", size_shown("download.part")));
+                    let _ = fs::remove_dir_all(&w);
+                    true
+                }
+            }
+        }));
+    }
+    {
+        // A copy arrives as a rename (temporary name -> final name), which GTK's list ignores.
+        let layout = layout.clone();
+        let mut phase = 0;
+        let mut ticks = 0;
+        steps.push_back(step("copies and deletions show up", 300, move |r| {
+            ticks += 1;
+            let tab = layout.panes()[0].current();
+            let w = std::env::temp_dir().join(format!("mpfm-rename-{}", std::process::id()));
+            let (f, t) = (w.join("copied.pdf"), w.join(".mpfm-tmp-1-1"));
+            match phase {
+                0 => {
+                    let _ = fs::remove_dir_all(&w);
+                    fs::create_dir_all(&w).unwrap();
+                    fs::write(w.join("old.txt"), "x").unwrap();
+                    tab.navigate(w.clone());
+                    phase = 1;
+                    ticks = 0;
+                    false
+                }
+                1 => {
+                    if tab.list_size_of("old.txt").is_none() {
+                        return ticks > 50;
+                    }
+                    fs::write(&t, "xx").unwrap();
+                    fs::rename(&t, &f).unwrap();
+                    phase = 2;
+                    ticks = 0;
+                    false
+                }
+                2 => {
+                    if tab.list_size_of("copied.pdf").is_none() && ticks < 40 {
+                        return false;
+                    }
+                    r.check("a file that arrives by rename shows up quickly", tab.list_size_of("copied.pdf") == Some(2), || format!("{:?}", tab.list_size_of("copied.pdf")));
+                    let _ = fs::remove_file(&f);
+                    phase = 3;
+                    ticks = 0;
+                    false
+                }
+                _ => {
+                    if tab.list_size_of("copied.pdf").is_some() && ticks < 40 {
+                        return false;
+                    }
+                    r.check("a deleted file disappears", tab.list_size_of("copied.pdf").is_none() && tab.list_size_of("old.txt").is_some(), || "wrong list".into());
+                    let _ = fs::remove_dir_all(&w);
+                    true
+                }
+            }
+        }));
+    }
+    {
         // Tab captions (setting), status line, empty-folder text, compact rows, tab reordering and
         // the focus coming back after the task queue was closed.
         let (layout, state, dir, window) = (layout.clone(), state.clone(), dir.clone(), window.clone());
@@ -953,7 +1049,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                     let texts: Vec<String> = items.iter().filter_map(|b| b.label().map(|l| l.to_string())).collect();
                     let same = texts.len() == 3 && texts[0].starts_with("New pair above") && texts[1].starts_with("New pair below") && texts[2].starts_with("Close this pair");
                     r.check("the sash menu has the three pair entries (new pair above, below, close)", same, || format!("{texts:?}"));
-                    r.check("the strip itself no longer has those rarely used buttons", find_button(layout.root.upcast_ref(), "New pair above").is_none() && find_button(layout.root.upcast_ref(), "Close this pair").is_none(), || "still there".into());
+                    r.check("the strip has the new pair buttons but not the close button", find_button(layout.root.upcast_ref(), "New pair above").is_some() && find_button(layout.root.upcast_ref(), "New pair below").is_some() && find_button(layout.root.upcast_ref(), "Close this pair").is_none(), || "wrong buttons".into());
                     r.check("all sash menu entries are enabled", items.iter().all(|b| b.is_sensitive()), || "insensitive".into());
                     if let Some(first) = items.first() {
                         first.emit_clicked();

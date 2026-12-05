@@ -6,6 +6,7 @@ use core_config::{Bookmarks, CaptionEllipsis, Config, PairSession, PaneSession, 
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
@@ -451,6 +452,14 @@ pub struct Tab {
     caption: RefCell<String>,
     /// What the label was last fitted for: (width, style flags, lines, cut), to refit only on change.
     caption_key: Cell<(i32, u32, u32, u8)>,
+    /// True while a comparison of the list with the folder on disk runs (see `sync_listing`).
+    syncing: Cell<bool>,
+    /// The last comparison found other names than the list shows; a second one in a row reloads.
+    out_of_sync: Cell<bool>,
+    /// Our own watch on the folder (GTK's list misses renames, which is how copies arrive).
+    fs_monitor: RefCell<Option<gio::FileMonitor>>,
+    /// A comparison with the disk is already scheduled after a change.
+    sync_queued: Cell<bool>,
 }
 
 impl Drop for Tab {
@@ -641,7 +650,24 @@ impl Tab {
             free_space: Cell::new(None),
             caption: RefCell::new(title_text),
             caption_key: Cell::new((-1, 0, 0, 0)),
+            syncing: Cell::new(false),
+            out_of_sync: Cell::new(false),
+            fs_monitor: RefCell::new(None),
+            sync_queued: Cell::new(false),
         });
+        tab.watch_folder();
+        {
+            // Safety net for what the folder monitor does not report: files that grow while
+            // they are written (downloads) and any change it missed.
+            let weak = Rc::downgrade(&tab);
+            glib::timeout_add_local(Duration::from_secs(2), move || match weak.upgrade() {
+                Some(tab) => {
+                    tab.sync_listing();
+                    glib::ControlFlow::Continue
+                }
+                None => glib::ControlFlow::Break,
+            });
+        }
         {
             // The status line and the empty-folder text follow the list.
             let weak = Rc::downgrade(&tab);
@@ -1168,6 +1194,161 @@ impl Tab {
         });
     }
 
+    /// Compares the list with the folder on disk. The folder monitor of GTK reports a changed
+    /// file only once its writer has closed it, so the size of a download in progress stays old;
+    /// this updates sizes and times in place and reloads the folder if names differ (twice in
+    /// a row, so a change the monitor is still handling does not count).
+    fn sync_listing(self: &Rc<Self>) {
+        if self.syncing.get() || self.is_virtual() || self.list.is_loading() || self.list.error().is_some() || !self.root.is_mapped() {
+            return;
+        }
+        self.syncing.set(true);
+        let dir = self.cwd.borrow().clone();
+        let weak = Rc::downgrade(self);
+        let job = gio::spawn_blocking({
+            let dir = dir.clone();
+            move || disk_listing(&dir)
+        });
+        glib::spawn_future_local(async move {
+            let disk = job.await.ok().flatten();
+            let Some(tab) = weak.upgrade() else { return };
+            tab.syncing.set(false);
+            if let Some(disk) = disk {
+                if *tab.cwd.borrow() == dir && !tab.is_virtual() && !tab.list.is_loading() {
+                    tab.apply_disk_listing(disk);
+                }
+            }
+        });
+    }
+
+    /// Compares with the disk soon, once for any number of calls.
+    fn queue_sync(self: &Rc<Self>, delay: Duration) {
+        if self.sync_queued.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(delay, move || {
+            if let Some(tab) = weak.upgrade() {
+                tab.sync_queued.set(false);
+                tab.sync_listing();
+            }
+        });
+    }
+
+    /// Watches the shown folder ourselves. GTK's list takes renames as nothing (a copy is
+    /// written under a temporary name and renamed), so any change here triggers the comparison
+    /// with the disk, which updates the rows.
+    fn watch_folder(self: &Rc<Self>) {
+        *self.fs_monitor.borrow_mut() = None;
+        if self.is_virtual() {
+            return;
+        }
+        let file = gio::File::for_path(core_tools::address::listing_path(&self.cwd.borrow()));
+        let Ok(monitor) = file.monitor_directory(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE) else { return };
+        let weak = Rc::downgrade(self);
+        monitor.connect_changed(move |_, _, _, _| {
+            if let Some(tab) = weak.upgrade() {
+                tab.queue_sync(Duration::from_millis(250));
+            }
+        });
+        *self.fs_monitor.borrow_mut() = Some(monitor);
+    }
+
+    fn apply_disk_listing(self: &Rc<Self>, disk: HashMap<String, (bool, i64, i64)>) {
+        let model = self.list.upcast_ref::<gio::ListModel>();
+        let mut shown = HashMap::new();
+        let mut stale = Vec::new();
+        for pos in 0..model.n_items() {
+            let Some(info) = model.item(pos).and_downcast::<gio::FileInfo>() else { continue };
+            let name = info.name().to_string_lossy().into_owned();
+            let is_dir = info.file_type() == gio::FileType::Directory;
+            let key = if is_dir { (true, 0, 0) } else { (false, info.size(), info.modification_date_time().map_or(0, |t| t.to_unix())) };
+            if disk.get(&name).is_some_and(|d| *d != key && d.0 == key.0) {
+                stale.push((pos, disk[&name]));
+            }
+            shown.insert(name, key);
+        }
+        let same_names = shown.len() == disk.len() && shown.keys().all(|n| disk.get(n).is_some_and(|d| d.0 == shown[n].0));
+        if !same_names {
+            if self.out_of_sync.replace(true) {
+                self.out_of_sync.set(false);
+                self.reload_listing();
+            } else {
+                self.queue_sync(Duration::from_millis(400));
+            }
+            return;
+        }
+        self.out_of_sync.set(false);
+        if stale.is_empty() {
+            return;
+        }
+        let selected = self.selected_names();
+        for (pos, (_, size, modified)) in stale {
+            if let Some(info) = model.item(pos).and_downcast::<gio::FileInfo>() {
+                info.set_size(size);
+                if let Ok(time) = glib::DateTime::from_unix_utc(modified) {
+                    info.set_modification_date_time(&time);
+                }
+            }
+            model.items_changed(pos, 1, 1);
+        }
+        self.select_names(&selected);
+    }
+
+    /// Names of the selected rows, to select them again after the list was rebuilt.
+    fn selected_names(&self) -> HashSet<String> {
+        (0..self.selection.n_items())
+            .filter(|&i| self.selection.is_selected(i))
+            .filter_map(|i| self.selection.item(i).and_downcast::<gio::FileInfo>())
+            .filter(|info| !is_parent_row(info))
+            .map(|info| info.name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn select_names(&self, names: &HashSet<String>) {
+        if names.is_empty() {
+            return;
+        }
+        for i in 0..self.selection.n_items() {
+            let Some(info) = self.selection.item(i).and_downcast::<gio::FileInfo>() else { continue };
+            if !is_parent_row(&info) && names.contains(info.name().to_string_lossy().as_ref()) {
+                self.selection.select_item(i, false);
+            }
+        }
+    }
+
+    /// Lists the folder again and selects what was selected before.
+    fn reload_listing(self: &Rc<Self>) {
+        let had_focus = self.list_has_focus();
+        let selected = self.selected_names();
+        let scroll = self.view.vadjustment().map_or(0.0, |a| a.value());
+        let file = gio::File::for_path(core_tools::address::listing_path(&self.cwd.borrow()));
+        self.list.set_file(None::<&gio::File>);
+        self.list.set_file(Some(&file));
+        self.keep_focus_for_new_listing(had_focus);
+        let weak = Rc::downgrade(self);
+        let id: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::default();
+        let id2 = id.clone();
+        *id.borrow_mut() = Some(self.list.connect_loading_notify(move |list| {
+            if list.is_loading() {
+                return;
+            }
+            if let Some(tab) = weak.upgrade() {
+                tab.select_names(&selected);
+                // The rows exist after the next layout pass.
+                let weak = Rc::downgrade(&tab);
+                glib::idle_add_local_once(move || {
+                    if let Some(adjustment) = weak.upgrade().and_then(|t| t.view.vadjustment()) {
+                        adjustment.set_value(scroll);
+                    }
+                });
+            }
+            if let Some(id) = id2.borrow_mut().take() {
+                list.disconnect(id);
+            }
+        }));
+    }
+
     /// Shows the ".." row (one level up) unless this is a share list or the root folder.
     fn update_parent_row(&self) {
         let wanted = !self.is_virtual() && self.cwd.borrow().parent().is_some();
@@ -1251,6 +1432,12 @@ impl Tab {
     }
 
     /// Items, selection and free space under the list, and the text shown over an empty list.
+    /// The size the list shows for the file `name` (for tests).
+    pub fn list_size_of(&self, name: &str) -> Option<i64> {
+        let model = self.list.upcast_ref::<gio::ListModel>();
+        (0..model.n_items()).filter_map(|i| model.item(i).and_downcast::<gio::FileInfo>()).find(|i| i.name().to_string_lossy() == name).map(|i| i.size())
+    }
+
     fn update_status(&self) {
         let total = self.selection.n_items();
         let skip = u32::from(self.parent_row.n_items() > 0 && !self.is_virtual());
@@ -1308,6 +1495,7 @@ impl Tab {
     pub fn show_uri(self: &Rc<Self>, uri: String) {
         let had_focus = self.list_has_focus();
         self.list.set_monitored(false);
+        *self.fs_monitor.borrow_mut() = None;
         self.list.set_file(Some(&gio::File::for_uri(&uri)));
         self.address.set_text(&uri);
         self.address.set_position(-1);
@@ -1385,6 +1573,7 @@ impl Tab {
             self.filter_entry.set_text("");
         }
         *self.cwd.borrow_mut() = target.clone();
+        self.watch_folder();
         self.update_title();
         self.update_parent_row();
         self.refresh_free_space();
@@ -2533,9 +2722,10 @@ impl Layout {
         wire(&button(&["go-previous-symbolic", "edit-copy-symbolic"], "Copy to the left pane (F5)"), |l, i| l.pair_transfer(i, 1, "copy"));
         wire(&button(&["go-jump-symbolic", "go-next-symbolic"], "Move to the right pane (F6)"), |l, i| l.pair_transfer(i, 0, "move"));
         wire(&button(&["go-previous-symbolic", "go-jump-symbolic"], "Move to the left pane (F6)"), |l, i| l.pair_transfer(i, 1, "move"));
-        // Copy and move above; queue and bookmarks below. A new pair above or below and closing the
-        // pair are rarely needed: they are in the menu of a right click on the sash (and Ctrl+N,
-        // Ctrl+Shift+W).
+        // Copy and move, then a new pair above or below; queue and bookmarks below. Closing the
+        // pair is in the menu of a right click on the sash (and Ctrl+Shift+W).
+        wire(&button(&["list-add-symbolic", "go-up-symbolic"], PAIR_ABOVE), |l, i| l.pair_add(i, true));
+        wire(&button(&["list-add-symbolic", "go-down-symbolic"], PAIR_BELOW), |l, i| l.pair_add(i, false));
         strip.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let queue_button = button(&["view-list-symbolic"], "Task queue (Ctrl+Shift+Q)");
         wire(&queue_button, |l, i| l.pair_queue(i));
@@ -3314,8 +3504,8 @@ fn compare_by(a: &glib::Object, b: &glib::Object, column: usize, descending: boo
     else {
         return gtk::Ordering::Equal;
     };
-    let a_dir = a.file_type() == gio::FileType::Directory;
-    let b_dir = b.file_type() == gio::FileType::Directory;
+    let a_dir = is_folder_like(a);
+    let b_dir = is_folder_like(b);
     let by_name = |a: &gio::FileInfo, b: &gio::FileInfo| a.display_name().to_lowercase().cmp(&b.display_name().to_lowercase());
     let key = match column {
         // Folders have no size: they keep the name order.
@@ -3333,8 +3523,13 @@ fn compare_by(a: &glib::Object, b: &glib::Object, column: usize, descending: boo
 }
 
 
+/// A folder, or an entry that opens like one (a share in the list of a server).
+fn is_folder_like(info: &gio::FileInfo) -> bool {
+    matches!(info.file_type(), gio::FileType::Directory | gio::FileType::Mountable | gio::FileType::Shortcut)
+}
+
 fn size_text(info: &gio::FileInfo) -> String {
-    if info.file_type() == gio::FileType::Directory {
+    if is_folder_like(info) {
         String::new()
     } else {
         glib::format_size(info.size() as u64).to_string()
@@ -3351,6 +3546,24 @@ fn modified_text(info: &gio::FileInfo) -> String {
 /// Name of the row that goes one level up.
 const PARENT_ROW: &str = "..";
 
+/// The entries of `dir` on disk as name -> (is a folder, size, modified in seconds); the size and
+/// time of folders are left 0, like the list compares them.
+fn disk_listing(dir: &Path) -> Option<HashMap<String, (bool, i64, i64)>> {
+    let mut entries = HashMap::new();
+    for entry in std::fs::read_dir(core_tools::address::listing_path(dir)).ok()? {
+        let entry = entry.ok()?;
+        let Some(meta) = std::fs::metadata(entry.path()).ok().or_else(|| entry.metadata().ok()) else { continue };
+        let value = if meta.is_dir() {
+            (true, 0, 0)
+        } else {
+            let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+            (false, meta.len() as i64, modified)
+        };
+        entries.insert(entry.file_name().to_string_lossy().into_owned(), value);
+    }
+    Some(entries)
+}
+
 fn is_parent_row(info: &gio::FileInfo) -> bool {
     info.name().as_os_str() == PARENT_ROW
 }
@@ -3363,7 +3576,7 @@ fn icon_for(info: &gio::FileInfo) -> gio::Icon {
     if is_parent_row(info) {
         return gio::ThemedIcon::new("go-up-symbolic").upcast();
     }
-    if info.file_type() == gio::FileType::Directory {
+    if is_folder_like(info) {
         return gio::ThemedIcon::new("folder").upcast();
     }
     let Some(content_type) = info.attribute_string("standard::fast-content-type") else {

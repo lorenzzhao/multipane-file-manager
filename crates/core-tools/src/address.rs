@@ -150,6 +150,20 @@ fn gvfs_location(path: &Path) -> Option<(String, String, bool)> {
     Some((base, rest, kind == "smb-share"))
 }
 
+/// The path of an `smb://server/share/dir` address below GVfs' FUSE folder `gvfs_dir`
+/// (`<gvfs_dir>/smb-share:server=server,share=share/dir`), for when GIO itself has no local path
+/// for a mounted share. `None` for other addresses or an address without a share.
+pub fn smb_uri_fuse_path(uri: &str, gvfs_dir: &Path) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("smb://")?;
+    let mut parts = rest.split('/').filter(|p| !p.is_empty());
+    let (server, share) = (parts.next()?, parts.next()?);
+    let mut path = gvfs_dir.join(format!("smb-share:server={},share={}", percent_decode(server), percent_decode(share)));
+    for part in parts {
+        path.push(percent_decode(part));
+    }
+    Some(path)
+}
+
 /// How the address bar shows a folder: server locations that are mounted through GVfs appear as
 /// their URI (`smb://server/share/dir`) instead of the FUSE path; everything else as the path.
 pub fn display_address(path: &Path) -> String {
@@ -266,6 +280,17 @@ fn windows_prefix_at(text: &str, index: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn smb_address_maps_to_the_fuse_folder() {
+        use super::smb_uri_fuse_path;
+        use std::path::Path;
+        let g = Path::new("/run/user/1000/gvfs");
+        assert_eq!(smb_uri_fuse_path("smb://nas/archive", g).unwrap(), Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=archive"));
+        assert_eq!(smb_uri_fuse_path("smb://nas/lolle/a%20b/c", g).unwrap(), Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=lolle/a b/c"));
+        assert!(smb_uri_fuse_path("smb://nas/", g).is_none());
+        assert!(smb_uri_fuse_path("sftp://nas/x", g).is_none());
+    }
+
     use super::*;
     use crate::testutil::scratch;
 
