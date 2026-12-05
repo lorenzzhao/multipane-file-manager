@@ -745,6 +745,46 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         }));
     }
     {
+        // Switching tabs leaves the address bar's edit mode.
+        let layout = layout.clone();
+        let mut phase = 0;
+        let mut ticks = 0;
+        steps.push_back(step("address bar after a tab switch", 100, move |r| {
+            ticks += 1;
+            let pane = layout.panes()[0].clone();
+            match phase {
+                0 => {
+                    let here = pane.current().cwd.borrow().clone();
+                    pane.add_tab(here);
+                    pane.current().focus_address();
+                    pane.current().address.set_text("half typed");
+                    phase = 1;
+                    ticks = 0;
+                    false
+                }
+                1 => {
+                    if ticks < 3 { return false; }
+                    // What a click on another tab does: GTK moves the focus into the new page.
+                    pane.root.set_current_page(Some(0));
+                    pane.current().view.grab_focus();
+                    pane.root.set_current_page(Some(1));
+                    phase = 2;
+                    ticks = 0;
+                    false
+                }
+                _ => {
+                    if ticks < 5 { return false; }
+                    let tab = pane.current();
+                    r.check("after switching tabs the address bar is not in edit mode", !tab.address.is_focus() && tab.address.focus_child().is_none(), || "address bar has the focus".into());
+                    let other_ok = pane.tab_count() == 2;
+                    pane.close_tab();
+                    r.check("... (setup had two tabs)", other_ok, || "setup".into());
+                    true
+                }
+            }
+        }));
+    }
+    {
         // Tab captions (setting), status line, empty-folder text, compact rows, tab reordering and
         // the focus coming back after the task queue was closed.
         let (layout, state, dir, window) = (layout.clone(), state.clone(), dir.clone(), window.clone());
@@ -1494,14 +1534,15 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         let (layout, window) = (layout.clone(), window.clone());
         steps.push_back(step("tab routing", 1, move |r| {
             // The window-level key handler, called as GTK would for a key press.
-            let press = |pressed: gtk::gdk::Key| -> Option<bool> {
+            let press_with = |pressed: gtk::gdk::Key, mods: gtk::gdk::ModifierType| -> Option<bool> {
                 // GTK has internal key controllers too: find ours by its name.
                 let controllers = window.observe_controllers();
                 let ours = (0..controllers.n_items())
                     .filter_map(|i| controllers.item(i).and_then(|o| o.downcast::<gtk::EventControllerKey>().ok()))
                     .find(|k| k.name().is_some_and(|n| n == crate::SHORTCUTS_CONTROLLER))?;
-                Some(ours.emit_by_name::<bool>("key-pressed", &[&pressed, &0u32, &gtk::gdk::ModifierType::empty()]))
+                Some(ours.emit_by_name::<bool>("key-pressed", &[&pressed, &0u32, &mods]))
             };
+            let press = |pressed: gtk::gdk::Key| press_with(pressed, gtk::gdk::ModifierType::empty());
             let press_tab = || press(gtk::gdk::Key::Tab);
             let panes = layout.panes();
             panes[0].current().focus_address();
@@ -1512,12 +1553,41 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                 || format!("handled={in_bar:?} active={:?}", active_pane(&window, &panes)),
             );
             panes[0].current().view.grab_focus();
-            let in_list = press_tab();
+            let in_list = press_with(gtk::gdk::Key::Tab, gtk::gdk::ModifierType::CONTROL_MASK);
             r.check(
-                "Tab in the file list still cycles to the next pane",
+                "Ctrl+Tab in the file list goes to the next pane",
                 in_list == Some(true) && active_pane(&window, &panes) == Some(1),
                 || format!("handled={in_list:?} active={:?}", active_pane(&window, &panes)),
             );
+            let back = press_with(gtk::gdk::Key::ISO_Left_Tab, gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK);
+            r.check(
+                "Ctrl+Shift+Tab goes back to the previous pane",
+                back == Some(true) && active_pane(&window, &panes) == Some(0),
+                || format!("handled={back:?} active={:?}", active_pane(&window, &panes)),
+            );
+            // Tab / Shift+Tab switch the tabs of the pane (wrapping), Ctrl+PageDown too.
+            let tab_dir = panes[0].current().cwd.borrow().clone();
+            panes[0].add_tab(tab_dir.clone());
+            panes[0].add_tab(tab_dir.clone());
+            panes[0].current().view.grab_focus();
+            let index = || panes[0].current_tab_index();
+            let start = index();
+            press(gtk::gdk::Key::Tab);
+            let forward = index();
+            press_with(gtk::gdk::Key::ISO_Left_Tab, gtk::gdk::ModifierType::SHIFT_MASK);
+            let backward = index();
+            r.check(
+                "Tab / Shift+Tab switch to the next / previous tab of the pane",
+                start == 2 && forward == 0 && backward == 2,
+                || format!("start={start} forward={forward} backward={backward}"),
+            );
+            press_with(gtk::gdk::Key::Page_Up, gtk::gdk::ModifierType::CONTROL_MASK);
+            let up = index();
+            press_with(gtk::gdk::Key::Page_Down, gtk::gdk::ModifierType::CONTROL_MASK);
+            r.check("Ctrl+PageUp / Ctrl+PageDown still switch tabs", up == 1 && index() == 2, || format!("up={up}"));
+            panes[0].close_tab();
+            panes[0].close_tab();
+            panes[0].current().view.grab_focus();
 
             // Backspace = parent folder, but not while typing in a text field.
             let tab = panes[0].current();
@@ -1790,18 +1860,18 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             let session = Session {
                 pairs: vec![
                     PairSession {
-                        left: PaneSession { tabs: vec![s(dir.clone()), s(dir.join("sub"))], current: 1 },
-                        right: PaneSession { tabs: vec![s(dir.join("dest"))], current: 0 },
+                        left: PaneSession { tabs: vec![s(dir.clone()), s(dir.join("sub"))], current: 1, sorts: vec!["size:desc".into(), "modified".into()] },
+                        right: PaneSession { tabs: vec![s(dir.join("dest"))], current: 0, sorts: vec!["modified:desc".into()] },
                     },
                     PairSession {
-                        left: PaneSession { tabs: vec![s(dir.join("dest"))], current: 0 },
-                        right: PaneSession { tabs: vec![s(dir.clone())], current: 0 },
+                        left: PaneSession { tabs: vec![s(dir.join("dest"))], current: 0, sorts: vec!["name".into()] },
+                        right: PaneSession { tabs: vec![s(dir.clone())], current: 0, sorts: vec!["name".into()] },
                     },
                 ],
             };
             let restored = Layout::new(&state, &session);
             let snapshot = restored.snapshot();
-            r.check("a saved layout (pairs, tabs, current tab) is rebuilt exactly", snapshot == session, || format!("{snapshot:?}"));
+            r.check("a saved layout (pairs, tabs, current tab, sort order) is rebuilt exactly", snapshot == session, || format!("{snapshot:?}"));
             true
         }));
     }

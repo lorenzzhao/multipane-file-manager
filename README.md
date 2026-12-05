@@ -66,7 +66,8 @@ mount dialog; never put one in the address.
 |---|---|
 | Enter / double click | open folder, browse archive, open file |
 | Backspace | parent folder (leaves an archive) |
-| Tab / Shift+Tab | next / previous pane (left, right, next pair's left, right, ... wraps around); in the address bar they complete folders instead, Esc leaves the bar |
+| Tab / Shift+Tab | next / previous tab of the current pane (wraps around); in the address bar they complete folders instead, Esc leaves the bar |
+| Ctrl+Tab / Ctrl+Shift+Tab | next / previous pane (left, right, next pair's left, right, ... wraps around) |
 | Ctrl+N | new pair below the current one (same two folders) |
 | Ctrl+Shift+W | close the current pair (the last one stays) |
 | F1 | keyboard shortcuts (all actions with their keys) |

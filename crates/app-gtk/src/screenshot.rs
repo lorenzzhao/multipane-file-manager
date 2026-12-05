@@ -112,7 +112,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>, out_dir: &Path) {
     fs::create_dir_all(out_dir).expect("cannot create the screenshot folder");
     let dir = demo_tree();
     let s = |p: PathBuf| p.to_string_lossy().into_owned();
-    let pane = |tabs: Vec<PathBuf>, current: usize| PaneSession { tabs: tabs.into_iter().map(s).collect(), current };
+    let pane = |tabs: Vec<PathBuf>, current: usize| PaneSession { tabs: tabs.into_iter().map(s).collect(), current, ..Default::default() };
     let session = Session {
         pairs: vec![
             PairSession {

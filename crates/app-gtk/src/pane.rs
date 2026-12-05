@@ -460,6 +460,9 @@ pub struct Tab {
     fs_monitor: RefCell<Option<gio::FileMonitor>>,
     /// A comparison with the disk is already scheduled after a change.
     sync_queued: Cell<bool>,
+    /// Sort column (0 name, 1 size, 2 modified) and direction, as set by the column headers.
+    sort_by: Rc<Cell<(usize, bool)>>,
+    columns: Vec<gtk::ColumnViewColumn>,
 }
 
 impl Drop for Tab {
@@ -654,6 +657,8 @@ impl Tab {
             out_of_sync: Cell::new(false),
             fs_monitor: RefCell::new(None),
             sync_queued: Cell::new(false),
+            sort_by,
+            columns: columns.to_vec(),
         });
         tab.watch_folder();
         {
@@ -837,6 +842,21 @@ impl Tab {
         });
 
         tab
+    }
+
+    /// The sort order as stored in the session: "name", "size" or "modified", plus ":desc".
+    pub fn sort_key(&self) -> String {
+        let (column, descending) = self.sort_by.get();
+        let name = ["name", "size", "modified"].get(column).copied().unwrap_or("name");
+        if descending { format!("{name}:desc") } else { name.to_owned() }
+    }
+
+    /// Applies a sort order written by `sort_key`; anything unknown leaves it unchanged.
+    pub fn set_sort_key(&self, key: &str) {
+        let (name, descending) = key.strip_suffix(":desc").map_or((key, false), |n| (n, true));
+        let Some(column) = ["name", "size", "modified"].iter().position(|c| *c == name) else { return };
+        let order = if descending { gtk::SortType::Descending } else { gtk::SortType::Ascending };
+        self.view.sort_by_column(Some(&self.columns[column]), order);
     }
 
     /// Name of the item in row `position` (for tests).
@@ -1874,11 +1894,15 @@ impl Pane {
             pane.add_tab_with_focus(tab, false);
         }
         pane.root.set_current_page(Some(session.current as u32));
+        for (tab, key) in pane.tabs.borrow().iter().zip(&session.sorts) {
+            tab.set_sort_key(key);
+        }
         pane
     }
 
     pub fn snapshot(&self) -> PaneSession {
         PaneSession {
+            sorts: self.tabs.borrow().iter().map(|t| t.sort_key()).collect(),
             tabs: self.tabs.borrow().iter().map(|t| t.persistent_dir().to_string_lossy().into_owned()).collect(),
             current: self.current_index(),
         }
@@ -2007,10 +2031,26 @@ impl Pane {
             glib::idle_add_local_once(move || {
                 if let Some(pane) = weak.upgrade() {
                     pane.update_history_buttons();
+                    pane.leave_address_editing();
                 }
             });
         });
         self.update_history_buttons();
+    }
+
+    /// After a tab switch no address bar stays in edit mode: GTK moves the focus to the first
+    /// widget of the new page, which is the address bar; the file list gets it instead, and
+    /// half-typed addresses of the tabs that are not shown are dropped.
+    fn leave_address_editing(&self) {
+        let current = self.current();
+        for tab in self.tabs.borrow().iter() {
+            if !Rc::ptr_eq(tab, &current) && tab.address.text() != tab.shown_address() {
+                tab.address.set_text(&tab.shown_address());
+            }
+        }
+        if current.address.is_focus() || current.address.focus_child().is_some() {
+            current.cancel_address();
+        }
     }
 
     fn update_history_buttons(&self) {
@@ -2231,6 +2271,10 @@ impl Pane {
 
     pub fn tab_count(&self) -> usize {
         self.tabs.borrow().len()
+    }
+
+    pub fn current_tab_index(&self) -> usize {
+        self.current_index()
     }
 
     fn current_index(&self) -> usize {

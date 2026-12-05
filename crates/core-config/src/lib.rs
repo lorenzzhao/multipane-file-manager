@@ -134,7 +134,7 @@ impl Default for Config {
             ("paste", "<Control>v"),
             ("back", "<Alt>Left"),
             ("forward", "<Alt>Right"),
-            ("switch_pane", "Tab"),
+            ("switch_pane", "<Control>Tab"),
             ("copy", "F5"),
             ("move", "F6"),
             ("make_dir", "F7"),
@@ -143,8 +143,8 @@ impl Default for Config {
             ("rename", "F2"),
             ("new_tab", "<Control>t"),
             ("close_tab", "<Control>w"),
-            ("next_tab", "<Control>Page_Down"),
-            ("prev_tab", "<Control>Page_Up"),
+            ("next_tab", "Tab"),
+            ("prev_tab", "<Shift>Tab"),
             ("filter", "<Control>f"),
             ("view", "F3"),
             ("find", "<Alt>F7"),
@@ -162,7 +162,7 @@ impl Default for Config {
             ("pack", "<Control><Shift>p"),
             ("extract", "<Control><Shift>e"),
             ("add_to_archive", "<Control><Shift>a"),
-            ("prev_pane", "<Shift>Tab"),
+            ("prev_pane", "<Control><Shift>Tab"),
             ("new_pair", "<Control>n"),
             ("close_pair", "<Control><Shift>w"),
             ("focus_address", "<Control>l"),
@@ -343,6 +343,9 @@ pub const MAX_TABS: usize = 16;
 pub struct PaneSession {
     pub tabs: Vec<String>,
     pub current: usize,
+    /// Sort order of each tab: "name", "size" or "modified", with ":desc" for descending.
+    /// Missing entries mean name, ascending.
+    pub sorts: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -361,7 +364,7 @@ pub struct Session {
 
 impl Session {
     pub fn single_pair(left: &str, right: &str) -> Self {
-        let pane = |folder: &str| PaneSession { tabs: vec![folder.to_owned()], current: 0 };
+        let pane = |folder: &str| PaneSession { tabs: vec![folder.to_owned()], current: 0, ..Default::default() };
         Session { pairs: vec![PairSession { left: pane(left), right: pane(right) }] }
     }
 
@@ -708,8 +711,8 @@ mod tests {
         let session = Session {
             pairs: vec![
                 PairSession {
-                    left: PaneSession { tabs: vec!["/a".into(), "/b".into()], current: 1 },
-                    right: PaneSession { tabs: vec!["/c".into()], current: 0 },
+                    left: PaneSession { tabs: vec!["/a".into(), "/b".into()], current: 1, sorts: vec!["size:desc".into(), "name".into()] },
+                    right: PaneSession { tabs: vec!["/c".into()], current: 0, ..Default::default() },
                 },
                 PairSession::default(),
             ],
@@ -734,7 +737,7 @@ mod tests {
         let many = Session {
             pairs: (0..20)
                 .map(|_| PairSession {
-                    left: PaneSession { tabs: vec!["/t".into(); 40], current: 99 },
+                    left: PaneSession { tabs: vec!["/t".into(); 40], current: 99, ..Default::default() },
                     right: PaneSession::default(),
                 })
                 .collect(),

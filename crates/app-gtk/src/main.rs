@@ -660,6 +660,12 @@ fn install_keys(window: &gtk::ApplicationWindow, layout: &Rc<Layout>, state: &Rc
             accelerator(binding).map(|(k, m)| (entry.action, k, m))
         })
         .collect();
+    // Ctrl+PageDown / Ctrl+PageUp also switch tabs (as in browsers), unless the user bound them.
+    for (action, key) in [(Action::NextTab, gdk::Key::Page_Down), (Action::PrevTab, gdk::Key::Page_Up)] {
+        if !bindings.iter().any(|(_, k, m)| *k == key && *m == gdk::ModifierType::CONTROL_MASK) {
+            bindings.push((action, key, gdk::ModifierType::CONTROL_MASK));
+        }
+    }
     for (index, user_action) in state.config.actions.iter().enumerate() {
         match user_action.key.as_deref().and_then(accelerator) {
             Some((key, mods)) => bindings.push((Action::User(index), key, mods)),
