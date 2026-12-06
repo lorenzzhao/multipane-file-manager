@@ -174,9 +174,11 @@ fn wait_for_local_path(file: gio::File, address: String, window: gtk::Applicatio
         return tab.navigate(path);
     }
     if tries >= 30 {
+        let dir = std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("gvfs"));
+        let tried = dir.and_then(|d| core_tools::address::smb_uri_fuse_path(&address, &d)).map_or_else(String::new, |p| format!("\n(looked for {})", p.display()));
         return ops_ui::show_error(
             &window,
-            "Connected, but the location has no local path. Install gvfs-fuse and log in again.",
+            &format!("Connected, but the location has no local path. Install gvfs-fuse and log in again.{tried}"),
         );
     }
     glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {

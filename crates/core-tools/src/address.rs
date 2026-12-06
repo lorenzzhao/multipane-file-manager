@@ -157,11 +157,27 @@ pub fn smb_uri_fuse_path(uri: &str, gvfs_dir: &Path) -> Option<PathBuf> {
     let rest = uri.strip_prefix("smb://")?;
     let mut parts = rest.split('/').filter(|p| !p.is_empty());
     let (server, share) = (parts.next()?, parts.next()?);
-    let mut path = gvfs_dir.join(format!("smb-share:server={},share={}", percent_decode(server), percent_decode(share)));
+    // "user@server" and "server:port" name the same mount as "server".
+    let server = percent_decode(server);
+    let server = server.rsplit('@').next().unwrap_or(&server).split(':').next().unwrap_or(&server).to_owned();
+    let share = percent_decode(share);
+    let exact = gvfs_dir.join(format!("smb-share:server={server},share={share}"));
+    let mut path = if exact.exists() { exact } else { find_smb_mount_dir(gvfs_dir, &server, &share).unwrap_or(exact) };
     for part in parts {
         path.push(percent_decode(part));
     }
     Some(path)
+}
+
+/// The folder of the mount of `share` on `server` below `gvfs_dir`, whatever its case or extra
+/// fields (`,user=...`, `,domain=...`) are.
+fn find_smb_mount_dir(gvfs_dir: &Path, server: &str, share: &str) -> Option<PathBuf> {
+    std::fs::read_dir(gvfs_dir).ok()?.flatten().find_map(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let fields = name.strip_prefix("smb-share:")?;
+        let field = |key: &str| fields.split(',').find_map(|f| f.strip_prefix(key)).map(str::to_lowercase);
+        (field("server=")? == server.to_lowercase() && field("share=")? == share.to_lowercase()).then(|| entry.path())
+    })
 }
 
 /// How the address bar shows a folder: server locations that are mounted through GVfs appear as
@@ -289,6 +305,16 @@ mod tests {
         assert_eq!(smb_uri_fuse_path("smb://nas/lolle/a%20b/c", g).unwrap(), Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=lolle/a b/c"));
         assert!(smb_uri_fuse_path("smb://nas/", g).is_none());
         assert!(smb_uri_fuse_path("sftp://nas/x", g).is_none());
+    }
+
+    #[test]
+    fn smb_address_finds_a_mount_folder_with_user_and_other_case() {
+        let dir = std::env::temp_dir().join(format!("mpfm-gvfs-{}", std::process::id()));
+        let mount = dir.join("smb-share:server=NAS,share=Lolle,user=me");
+        std::fs::create_dir_all(&mount).unwrap();
+        let found = super::smb_uri_fuse_path("smb://me@nas/lolle/sub", &dir).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, mount.join("sub"));
     }
 
     use super::*;
