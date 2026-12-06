@@ -1089,7 +1089,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                     let texts: Vec<String> = items.iter().filter_map(|b| b.label().map(|l| l.to_string())).collect();
                     let same = texts.len() == 3 && texts[0].starts_with("New pair above") && texts[1].starts_with("New pair below") && texts[2].starts_with("Close this pair");
                     r.check("the sash menu has the three pair entries (new pair above, below, close)", same, || format!("{texts:?}"));
-                    r.check("the strip has the new pair buttons but not the close button", find_button(layout.root.upcast_ref(), "New pair above").is_some() && find_button(layout.root.upcast_ref(), "New pair below").is_some() && find_button(layout.root.upcast_ref(), "Close this pair").is_none(), || "wrong buttons".into());
+                    r.check("the strip has the new pair buttons and the close button", find_button(layout.root.upcast_ref(), "New pair above").is_some() && find_button(layout.root.upcast_ref(), "New pair below").is_some() && find_button(layout.root.upcast_ref(), "Close this pair").is_some(), || "wrong buttons".into());
                     r.check("all sash menu entries are enabled", items.iter().all(|b| b.is_sensitive()), || "insensitive".into());
                     if let Some(first) = items.first() {
                         first.emit_clicked();
@@ -1854,24 +1854,74 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         }));
     }
     {
+        // Thumbnails and the preview area of a tab.
+        let layout = layout.clone();
+        let mut phase = 0;
+        steps.push_back(step("photo thumbnails and preview", 100, move |r| {
+            let tab = layout.panes()[0].current();
+            let w = std::env::temp_dir().join(format!("mpfm-photo-{}", std::process::id()));
+            match phase {
+                0 => {
+                    let _ = fs::remove_dir_all(&w);
+                    fs::create_dir_all(&w).unwrap();
+                    let pixbuf = gtk::gdk_pixbuf::Pixbuf::new(gtk::gdk_pixbuf::Colorspace::Rgb, false, 8, 40, 20).unwrap();
+                    pixbuf.fill(0x3366ccff);
+                    pixbuf.savev(w.join("photo.png"), "png", &[]).unwrap();
+                    fs::write(w.join("note.txt"), "x").unwrap();
+                    tab.navigate(w.clone());
+                    phase = 1;
+                    false
+                }
+                1 => {
+                    if tab.list_size_of("photo.png").is_none() {
+                        return false;
+                    }
+                    tab.set_thumbs(true);
+                    tab.set_preview(true);
+                    r.check("thumbnails and preview are switched on per tab", tab.thumbs() && tab.preview() && !layout.panes()[1].current().preview(), || "flags wrong".into());
+                    tab.select_for_test("note.txt");
+                    phase = 2;
+                    false
+                }
+                2 => {
+                    r.check("a file that is not a picture has no preview", !tab.preview_shows_picture(), || "picture shown".into());
+                    tab.select_for_test("photo.png");
+                    phase = 3;
+                    false
+                }
+                _ => {
+                    if !tab.preview_shows_picture() {
+                        return false;
+                    }
+                    r.check("selecting a photo shows it in the preview", true, String::new);
+                    tab.set_thumbs(false);
+                    tab.set_preview(false);
+                    r.check("both can be switched off again", !tab.thumbs() && !tab.preview(), || "still on".into());
+                    let _ = fs::remove_dir_all(&w);
+                    true
+                }
+            }
+        }));
+    }
+    {
         let (state, dir) = (ctx.state.clone(), dir.clone());
         steps.push_back(step("session restore", 1, move |r| {
             let s = |p: PathBuf| p.to_string_lossy().into_owned();
             let session = Session {
                 pairs: vec![
                     PairSession {
-                        left: PaneSession { tabs: vec![s(dir.clone()), s(dir.join("sub"))], current: 1, sorts: vec!["size:desc".into(), "modified".into()] },
-                        right: PaneSession { tabs: vec![s(dir.join("dest"))], current: 0, sorts: vec!["modified:desc".into()] },
+                        left: PaneSession { tabs: vec![s(dir.clone()), s(dir.join("sub"))], current: 1, sorts: vec!["size:desc".into(), "modified".into()], thumbs: vec![true, false], previews: vec![false, true] },
+                        right: PaneSession { tabs: vec![s(dir.join("dest"))], current: 0, sorts: vec!["modified:desc".into()], thumbs: vec![false], previews: vec![true] },
                     },
                     PairSession {
-                        left: PaneSession { tabs: vec![s(dir.join("dest"))], current: 0, sorts: vec!["name".into()] },
-                        right: PaneSession { tabs: vec![s(dir.clone())], current: 0, sorts: vec!["name".into()] },
+                        left: PaneSession { tabs: vec![s(dir.join("dest"))], current: 0, sorts: vec!["name".into()], thumbs: vec![false], previews: vec![false] },
+                        right: PaneSession { tabs: vec![s(dir.clone())], current: 0, sorts: vec!["name".into()], thumbs: vec![false], previews: vec![false] },
                     },
                 ],
             };
             let restored = Layout::new(&state, &session);
             let snapshot = restored.snapshot();
-            r.check("a saved layout (pairs, tabs, current tab, sort order) is rebuilt exactly", snapshot == session, || format!("{snapshot:?}"));
+            r.check("a saved layout (pairs, tabs, current tab, sort order, thumbnails, preview) is rebuilt exactly", snapshot == session, || format!("{snapshot:?}"));
             true
         }));
     }

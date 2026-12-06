@@ -21,6 +21,7 @@ Panes come in left/right pairs; pairs are stacked vertically (up to 8).
   with background progress, cancel, skip / keep both / overwrite, and optional
   verify-after-copy (SHA-256)
 - Quick filter (Ctrl+F) and type-ahead (just type a name); a ".." row at the top of every folder goes one level up
+- Photos: per tab, thumbnails in the list and a resizable preview area under it (view icon in the top bar; right click for the options); both are saved with the session
 - A click anywhere in a pane (also on its empty area) focuses it
 - Status line under every pane (items, selection size, free space); empty folders explain themselves; compact or comfortable rows (Settings); tab captions show the folder name or, with the folder icon in the menu bar or the setting `tab_full_path`, the whole path, cut in the middle or at the beginning (`tab_caption_ellipsis = "middle" | "start"`) and wrapped onto up to 6 lines (`tab_caption_lines`); right click on the folder icon or the Settings window changes all of this; tabs can be dragged to reorder and close with a button on hover
 - Drag and drop between panes and from or to other programs: a plain drop moves on the same drive and copies across drives, Shift moves, Alt copies, Ctrl on release opens a Copy/Move menu; drops go into the folder under the pointer
@@ -77,6 +78,8 @@ mount dialog; never put one in the address.
 | Ctrl+C / Ctrl+X / Ctrl+V | copy / cut / paste files (desktop clipboard) |
 | Ctrl+H | toggle hidden files |
 | Ctrl+F | quick filter (Esc closes) |
+| Ctrl+E | thumbnails of photos in the current tab |
+| Ctrl+P | preview area for the selected photo in the current tab (drag its sash to resize) |
 | F5 / F6 | copy / move selection to the other pane of the same pair |
 | F7 | new folder |
 | Delete | move to trash |

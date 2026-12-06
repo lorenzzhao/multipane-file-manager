@@ -166,6 +166,8 @@ impl Default for Config {
             ("new_pair", "<Control>n"),
             ("close_pair", "<Control><Shift>w"),
             ("focus_address", "<Control>l"),
+            ("toggle_thumbs", "<Control>e"),
+            ("toggle_preview", "<Control>p"),
             ("quit", "<Control>q"),
             ("shortcuts", "F1"),
         ]
@@ -346,6 +348,10 @@ pub struct PaneSession {
     /// Sort order of each tab: "name", "size" or "modified", with ":desc" for descending.
     /// Missing entries mean name, ascending.
     pub sorts: Vec<String>,
+    /// Per tab: thumbnails in the list. Missing entries mean off.
+    pub thumbs: Vec<bool>,
+    /// Per tab: the preview area under the list. Missing entries mean off.
+    pub previews: Vec<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -711,7 +717,7 @@ mod tests {
         let session = Session {
             pairs: vec![
                 PairSession {
-                    left: PaneSession { tabs: vec!["/a".into(), "/b".into()], current: 1, sorts: vec!["size:desc".into(), "name".into()] },
+                    left: PaneSession { tabs: vec!["/a".into(), "/b".into()], current: 1, sorts: vec!["size:desc".into(), "name".into()], thumbs: vec![true, false], previews: vec![false, true] },
                     right: PaneSession { tabs: vec!["/c".into()], current: 0, ..Default::default() },
                 },
                 PairSession::default(),

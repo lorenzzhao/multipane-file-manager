@@ -43,6 +43,8 @@ const SHORTCUTS_CONTROLLER: &str = "mpfm-shortcuts";
 #[derive(Clone, Copy)]
 enum Action {
     ToggleHidden,
+    ToggleThumbs,
+    TogglePreview,
     ParentDir,
     Settings,
     ClipCopy,
@@ -134,7 +136,7 @@ const fn info(action: Action, name: &'static str, label: &'static str, menu: Men
     ActionInfo { action, name, label, menu, group }
 }
 
-const ACTIONS: [ActionInfo; 47] = [
+const ACTIONS: [ActionInfo; 49] = [
     // File
     info(Action::MakeDir, "make_dir", "New folder", Menu::File, 0),
     info(Action::Rename, "rename", "Rename", Menu::File, 0),
@@ -161,6 +163,8 @@ const ACTIONS: [ActionInfo; 47] = [
     // View
     info(Action::ToggleHidden, "toggle_hidden", "Show hidden files", Menu::View, 0),
     info(Action::Filter, "filter", "Filter names", Menu::View, 0),
+    info(Action::ToggleThumbs, "toggle_thumbs", "Thumbnails in this tab", Menu::View, 0),
+    info(Action::TogglePreview, "toggle_preview", "Preview of the selected photo in this tab", Menu::View, 0),
     info(Action::NewTab, "new_tab", "New tab", Menu::View, 1),
     info(Action::CloseTab, "close_tab", "Close tab", Menu::View, 1),
     info(Action::NextTab, "next_tab", "Next tab", Menu::View, 1),
@@ -428,6 +432,8 @@ fn perform(action: Action, ctx: &ActionCtx) {
         Action::NextTab => ctx.panes[ctx.active].cycle_tab(1),
         Action::PrevTab => ctx.panes[ctx.active].cycle_tab(-1),
         Action::Filter => src.toggle_filter(),
+        Action::ToggleThumbs => src.set_thumbs(!src.thumbs()),
+        Action::TogglePreview => src.set_preview(!src.preview()),
         Action::View => tools_ui::view_file(ctx),
         Action::Find => tools_ui::find_dialog(ctx),
         Action::MultiRename => tools_ui::multi_rename(ctx),
@@ -741,6 +747,14 @@ fn make_window(app: &gtk::Application, layout: &Rc<Layout>, state: &Rc<AppState>
         button
     };
     // Quick toggles for settings, right-aligned in the menu bar.
+    let view_options = gtk::Button::from_icon_name("view-grid-symbolic");
+    view_options.set_tooltip_text(Some("Thumbnails in the active tab (Ctrl+E). Right click: thumbnails and preview options."));
+    view_options.add_css_class("flat");
+    view_options.set_focusable(false);
+    view_options.set_focus_on_click(false);
+    view_options.set_valign(gtk::Align::Center);
+    view_options.set_margin_end(4);
+    bar.append(&view_options);
     let tab_path = toggle("folder-open-symbolic", "Tab captions: full path (off: folder name only). Right click for more options.", "tab_full_path");
     let hidden = toggle("view-reveal-symbolic", "Show hidden files (Ctrl+H)", "show_hidden");
     let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -845,6 +859,76 @@ fn make_window(app: &gtk::Application, layout: &Rc<Layout>, state: &Rc<AppState>
                 popover.popup();
             });
             tab_path.add_controller(right);
+        }
+        // The view options icon: click toggles thumbnails of the active tab; right click opens
+        // a menu with thumbnails and preview, which apply to that tab only.
+        {
+            let (weak_window, layout, state) = (window.downgrade(), layout.clone(), state.clone());
+            let active_tab = move || {
+                let window = weak_window.upgrade()?;
+                Some(ctx_for(&window, &layout, &state).src().clone())
+            };
+            let active_tab = Rc::new(active_tab);
+            let click_tab = active_tab.clone();
+            view_options.connect_clicked(move |_| {
+                if let Some(tab) = click_tab() {
+                    tab.set_thumbs(!tab.thumbs());
+                }
+            });
+            let popover = gtk::Popover::new();
+            popover.set_parent(&view_options);
+            let menu = gtk::Box::new(gtk::Orientation::Vertical, 2);
+            for margin in [6] {
+                menu.set_margin_top(margin);
+                menu.set_margin_bottom(margin);
+                menu.set_margin_start(margin);
+                menu.set_margin_end(margin);
+            }
+            let title = gtk::Label::new(Some("View of this tab"));
+            title.set_xalign(0.0);
+            title.add_css_class("heading");
+            menu.append(&title);
+            let thumbs = gtk::CheckButton::with_label("Thumbnails (Ctrl+E)");
+            let preview = gtk::CheckButton::with_label("Preview of the selected photo (Ctrl+P)");
+            menu.append(&thumbs);
+            menu.append(&preview);
+            popover.set_child(Some(&menu));
+            let syncing = Rc::new(std::cell::Cell::new(false));
+            for (check, is_thumbs) in [(&thumbs, true), (&preview, false)] {
+                let (tab_of, syncing, popover) = (active_tab.clone(), syncing.clone(), popover.clone());
+                check.connect_toggled(move |check| {
+                    if syncing.get() {
+                        return;
+                    }
+                    if let Some(tab) = tab_of() {
+                        if is_thumbs {
+                            tab.set_thumbs(check.is_active());
+                        } else {
+                            tab.set_preview(check.is_active());
+                        }
+                    }
+                    popover.popdown();
+                });
+            }
+            let (tab_of, syncing_show) = (active_tab.clone(), syncing.clone());
+            let (thumbs_show, preview_show) = (thumbs.clone(), preview.clone());
+            popover.connect_show(move |_| {
+                syncing_show.set(true);
+                if let Some(tab) = tab_of() {
+                    thumbs_show.set_active(tab.thumbs());
+                    preview_show.set_active(tab.preview());
+                }
+                syncing_show.set(false);
+            });
+            let owned = popover.clone();
+            view_options.connect_destroy(move |_| owned.unparent());
+            let right = gtk::GestureClick::new();
+            right.set_button(gdk::BUTTON_SECONDARY);
+            right.connect_pressed(move |gesture, _, _, _| {
+                gesture.set_state(gtk::EventSequenceState::Claimed);
+                popover.popup();
+            });
+            view_options.add_controller(right);
         }
         let weak_layout = Rc::downgrade(layout);
         state.on_setting_changed("compact_rows", move |on| {

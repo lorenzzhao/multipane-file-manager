@@ -463,6 +463,17 @@ pub struct Tab {
     /// Sort column (0 name, 1 size, 2 modified) and direction, as set by the column headers.
     sort_by: Rc<Cell<(usize, bool)>>,
     columns: Vec<gtk::ColumnViewColumn>,
+    /// Thumbnails instead of small icons for photos (read by the row factory).
+    thumbs: Rc<Cell<bool>>,
+    /// List above, preview below; the sash between them sets the relation.
+    split: gtk::Paned,
+    preview_box: gtk::Overlay,
+    preview_pic: gtk::Picture,
+    preview_note: gtk::Label,
+    /// Which preview request is the latest (older answers are dropped).
+    preview_gen: Cell<u32>,
+    /// The sash was placed once (later toggles keep what the user dragged).
+    split_placed: Cell<bool>,
 }
 
 impl Drop for Tab {
@@ -526,10 +537,11 @@ impl Tab {
                 }
             })
         };
+        let thumbs: Rc<Cell<bool>> = Rc::default();
         let columns = [
-            text_column("Name", true, true, None, false, |i| i.display_name().to_string(), on_context.clone(), tab_cell.clone()),
-            text_column("Size", false, false, Some("size-cell"), true, size_text, on_context.clone(), tab_cell.clone()),
-            text_column("Modified", false, false, Some("modified-cell"), false, modified_text, on_context.clone(), tab_cell.clone()),
+            text_column("Name", true, true, None, false, |i| i.display_name().to_string(), on_context.clone(), tab_cell.clone(), thumbs.clone()),
+            text_column("Size", false, false, Some("size-cell"), true, size_text, on_context.clone(), tab_cell.clone(), thumbs.clone()),
+            text_column("Modified", false, false, Some("modified-cell"), false, modified_text, on_context.clone(), tab_cell.clone(), thumbs.clone()),
         ];
         for column in &columns {
             // The header click and its arrow are the column view's; the real ordering (folders
@@ -612,10 +624,30 @@ impl Tab {
         status.add_css_class("pane-status");
         status.set_xalign(0.0);
         status.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        let preview_pic = gtk::Picture::new();
+        preview_pic.set_content_fit(gtk::ContentFit::Contain);
+        preview_pic.set_can_shrink(true);
+        let preview_note = gtk::Label::new(Some("No preview"));
+        preview_note.add_css_class("dim-label");
+        preview_note.set_can_target(false);
+        let preview_box = gtk::Overlay::new();
+        preview_box.set_child(Some(&preview_pic));
+        preview_box.add_overlay(&preview_note);
+        preview_box.set_size_request(-1, 80);
+        preview_box.add_css_class("preview-area");
+        preview_box.set_visible(false);
+        let split = gtk::Paned::new(gtk::Orientation::Vertical);
+        split.set_start_child(Some(&list_area));
+        split.set_end_child(Some(&preview_box));
+        split.set_resize_start_child(true);
+        split.set_resize_end_child(true);
+        split.set_shrink_start_child(false);
+        split.set_shrink_end_child(false);
+        split.set_vexpand(true);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&address);
         root.append(&filter_entry);
-        root.append(&list_area);
+        root.append(&split);
         root.append(&status);
         view.add_css_class(if state.compact_rows.get() { "compact" } else { "comfortable" });
 
@@ -659,6 +691,13 @@ impl Tab {
             sync_queued: Cell::new(false),
             sort_by,
             columns: columns.to_vec(),
+            thumbs,
+            split,
+            preview_box,
+            preview_pic,
+            preview_note,
+            preview_gen: Cell::new(0),
+            split_placed: Cell::new(false),
         });
         tab.watch_folder();
         {
@@ -683,6 +722,12 @@ impl Tab {
             };
             let again = update.clone();
             tab.selection.connect_selection_changed(move |_, _, _| again());
+            let weak = Rc::downgrade(&tab);
+            tab.selection.connect_selection_changed(move |_, _, _| {
+                if let Some(tab) = weak.upgrade() {
+                    tab.update_preview();
+                }
+            });
             let again = update.clone();
             tab.selection.connect_items_changed(move |_, _, _, _| again());
             let again = update.clone();
@@ -842,6 +887,113 @@ impl Tab {
         });
 
         tab
+    }
+
+    pub fn thumbs(&self) -> bool {
+        self.thumbs.get()
+    }
+
+    pub fn preview(&self) -> bool {
+        self.preview_box.is_visible()
+    }
+
+    /// Thumbnails of photos in the list (this tab only).
+    pub fn set_thumbs(self: &Rc<Self>, on: bool) {
+        if self.thumbs.get() == on {
+            return;
+        }
+        self.thumbs.set(on);
+        if on {
+            self.view.add_css_class("thumbs");
+        } else {
+            self.view.remove_css_class("thumbs");
+        }
+        // Rebuild the rows (they pick the icon size when they are bound), keeping selection and position.
+        let had_focus = self.list_has_focus();
+        let selected = self.selected_names();
+        let scroll = self.view.vadjustment().map_or(0.0, |a| a.value());
+        if let Some(model) = self.selection.model() {
+            let n = model.n_items();
+            model.items_changed(0, n, n);
+        }
+        self.select_names(&selected);
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(tab) = weak.upgrade() {
+                if let Some(adjustment) = tab.view.vadjustment() {
+                    adjustment.set_value(scroll);
+                }
+                if had_focus {
+                    tab.view.grab_focus();
+                }
+            }
+        });
+    }
+
+    /// The preview area under the list (this tab only).
+    pub fn set_preview(self: &Rc<Self>, on: bool) {
+        self.preview_box.set_visible(on);
+        if on {
+            self.place_split(40);
+            self.update_preview();
+        }
+    }
+
+    /// The first time the preview shows: list 55%, preview 45%. Waits for the first layout.
+    fn place_split(self: &Rc<Self>, tries: u32) {
+        if self.split_placed.get() {
+            return;
+        }
+        let height = self.split.height();
+        if height > 0 {
+            self.split.set_position(height * 55 / 100);
+            self.split_placed.set(true);
+        } else if tries > 0 {
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_local_once(Duration::from_millis(50), move || {
+                if let Some(tab) = weak.upgrade() {
+                    tab.place_split(tries - 1);
+                }
+            });
+        }
+    }
+
+    /// Shows the first selected photo in the preview area.
+    fn update_preview(self: &Rc<Self>) {
+        if !self.preview_box.is_visible() {
+            return;
+        }
+        let generation = self.preview_gen.get().wrapping_add(1);
+        self.preview_gen.set(generation);
+        let target = (0..self.selection.n_items())
+            .filter(|&i| self.selection.is_selected(i))
+            .filter_map(|i| self.selection.item(i).and_downcast::<gio::FileInfo>())
+            .find_map(|info| image_path(self, &info).map(|p| (p, info_mtime(&info))));
+        let Some((path, mtime)) = target else {
+            self.preview_pic.set_paintable(None::<&gdk::Paintable>);
+            self.preview_note.set_visible(true);
+            return;
+        };
+        let weak = Rc::downgrade(self);
+        load_texture(path, PREVIEW_SIZE, mtime, move |texture| {
+            let Some(tab) = weak.upgrade() else { return };
+            if tab.preview_gen.get() != generation {
+                return;
+            }
+            tab.preview_note.set_visible(texture.is_none());
+            tab.preview_pic.set_paintable(texture.as_ref());
+        });
+    }
+
+    /// Selects only the file `name` (for tests).
+    pub fn select_for_test(&self, name: &str) {
+        self.selection.unselect_all();
+        self.select_names(&HashSet::from([name.to_owned()]));
+    }
+
+    /// True once the preview area shows a picture (for tests).
+    pub fn preview_shows_picture(&self) -> bool {
+        self.preview_pic.paintable().is_some()
     }
 
     /// The sort order as stored in the session: "name", "size" or "modified", plus ":desc".
@@ -1897,12 +2049,18 @@ impl Pane {
         for (tab, key) in pane.tabs.borrow().iter().zip(&session.sorts) {
             tab.set_sort_key(key);
         }
+        for (i, tab) in pane.tabs.borrow().iter().enumerate() {
+            tab.set_thumbs(session.thumbs.get(i).copied().unwrap_or(false));
+            tab.set_preview(session.previews.get(i).copied().unwrap_or(false));
+        }
         pane
     }
 
     pub fn snapshot(&self) -> PaneSession {
         PaneSession {
             sorts: self.tabs.borrow().iter().map(|t| t.sort_key()).collect(),
+            thumbs: self.tabs.borrow().iter().map(|t| t.thumbs()).collect(),
+            previews: self.tabs.borrow().iter().map(|t| t.preview()).collect(),
             tabs: self.tabs.borrow().iter().map(|t| t.persistent_dir().to_string_lossy().into_owned()).collect(),
             current: self.current_index(),
         }
@@ -2766,10 +2924,12 @@ impl Layout {
         wire(&button(&["go-previous-symbolic", "edit-copy-symbolic"], "Copy to the left pane (F5)"), |l, i| l.pair_transfer(i, 1, "copy"));
         wire(&button(&["go-jump-symbolic", "go-next-symbolic"], "Move to the right pane (F6)"), |l, i| l.pair_transfer(i, 0, "move"));
         wire(&button(&["go-previous-symbolic", "go-jump-symbolic"], "Move to the left pane (F6)"), |l, i| l.pair_transfer(i, 1, "move"));
-        // Copy and move, then a new pair above or below; queue and bookmarks below. Closing the
-        // pair is in the menu of a right click on the sash (and Ctrl+Shift+W).
+        // Sections, each ended by a line: copy and move; the pair itself (new above/below, close);
+        // queue and bookmarks.
+        strip.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         wire(&button(&["list-add-symbolic", "go-up-symbolic"], PAIR_ABOVE), |l, i| l.pair_add(i, true));
         wire(&button(&["list-add-symbolic", "go-down-symbolic"], PAIR_BELOW), |l, i| l.pair_add(i, false));
+        wire(&button(&["window-close-symbolic"], PAIR_CLOSE), |l, i| l.pair_close(i));
         strip.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         let queue_button = button(&["view-list-symbolic"], "Task queue (Ctrl+Shift+Q)");
         wire(&queue_button, |l, i| l.pair_queue(i));
@@ -3612,6 +3772,62 @@ fn is_parent_row(info: &gio::FileInfo) -> bool {
     info.name().as_os_str() == PARENT_ROW
 }
 
+/// Edge of a thumbnail in the list and of the picture loaded for the preview.
+const THUMB_SIZE: i32 = 64;
+const PREVIEW_SIZE: i32 = 1600;
+
+fn info_mtime(info: &gio::FileInfo) -> i64 {
+    info.modification_date_time().map_or(0, |t| t.to_unix())
+}
+
+/// Full path of `info` when it is a picture the preview/thumbnails can load.
+fn image_path(tab: &Tab, info: &gio::FileInfo) -> Option<PathBuf> {
+    if tab.is_virtual() || is_parent_row(info) || is_folder_like(info) {
+        return None;
+    }
+    let content_type = info.attribute_string("standard::fast-content-type")?;
+    content_type.starts_with("image/").then(|| tab.cwd.borrow().join(info.name()))
+}
+
+type TextureKey = (PathBuf, i32, i64);
+
+/// Decodes `path` scaled to fit `size` in a worker thread and hands the texture to `done` (None if
+/// it cannot be decoded). Recent results are kept.
+fn load_texture(path: PathBuf, size: i32, mtime: i64, done: impl FnOnce(Option<gdk::Texture>) + 'static) {
+    thread_local! {
+        static CACHE: RefCell<HashMap<TextureKey, gdk::Texture>> = RefCell::default();
+    }
+    let key = (path.clone(), size, mtime);
+    if let Some(texture) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+        done(Some(texture));
+        return;
+    }
+    glib::spawn_future_local(async move {
+        let decoded = gio::spawn_blocking(move || {
+            let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_file_at_scale(&path, size, size, true).ok()?;
+            let pixbuf = pixbuf.apply_embedded_orientation().unwrap_or(pixbuf);
+            Some((pixbuf.width(), pixbuf.height(), pixbuf.rowstride() as usize, pixbuf.has_alpha(), pixbuf.read_pixel_bytes().to_vec()))
+        })
+        .await
+        .ok()
+        .flatten();
+        let texture = decoded.map(|(w, h, stride, alpha, bytes)| {
+            let format = if alpha { gdk::MemoryFormat::R8g8b8a8 } else { gdk::MemoryFormat::R8g8b8 };
+            gdk::MemoryTexture::new(w, h, format, &glib::Bytes::from_owned(bytes), stride).upcast::<gdk::Texture>()
+        });
+        if let Some(texture) = &texture {
+            CACHE.with(|c| {
+                let mut c = c.borrow_mut();
+                if c.len() >= 300 {
+                    c.clear();
+                }
+                c.insert(key, texture.clone());
+            });
+        }
+        done(texture);
+    });
+}
+
 /// The icon of a file: a folder, or the icon of its type (by file name; cached per type).
 fn icon_for(info: &gio::FileInfo) -> gio::Icon {
     thread_local! {
@@ -3640,7 +3856,9 @@ fn text_column(
     text: impl Fn(&gio::FileInfo) -> String + 'static,
     on_context: Rc<dyn Fn(Option<u32>, &gtk::Widget, f64, f64)>,
     tab: Rc<RefCell<Weak<Tab>>>,
+    thumbs: Rc<Cell<bool>>,
 ) -> gtk::ColumnViewColumn {
+    let tab_for_bind = tab.clone();
     let factory = gtk::SignalListItemFactory::new();
     factory.connect_setup(move |_, item| {
         let item = item.downcast_ref::<gtk::ListItem>().expect("ListItem");
@@ -3683,6 +3901,20 @@ fn text_column(
         let label = if with_icon {
             if let Some(image) = cell.first_child().and_downcast::<gtk::Image>() {
                 image.set_from_gicon(&icon_for(&info));
+                let tab = tab_for_bind.borrow().upgrade();
+                let photo = if thumbs.get() { tab.as_ref().and_then(|t| image_path(t, &info)) } else { None };
+                image.set_pixel_size(if thumbs.get() { THUMB_SIZE } else { 16 });
+                if let Some(path) = photo {
+                    let (weak_item, name) = (item.downgrade(), info.name());
+                    let weak_image = image.downgrade();
+                    load_texture(path, THUMB_SIZE, info_mtime(&info), move |texture| {
+                        let (Some(item), Some(image), Some(texture)) = (weak_item.upgrade(), weak_image.upgrade(), texture) else { return };
+                        // The row may have been bound to another file meanwhile.
+                        if item.item().and_downcast::<gio::FileInfo>().is_some_and(|i| i.name() == name) {
+                            image.set_paintable(Some(&texture));
+                        }
+                    });
+                }
             }
             cell.last_child().and_downcast::<gtk::Label>()
         } else {
