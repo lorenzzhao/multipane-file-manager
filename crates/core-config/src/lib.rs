@@ -147,6 +147,7 @@ impl Default for Config {
             ("prev_tab", "<Shift>Tab"),
             ("filter", "<Control>f"),
             ("view", "F3"),
+            ("edit", "F4"),
             ("find", "<Alt>F7"),
             ("multi_rename", "<Control>m"),
             ("compare", "<Control><Shift>d"),

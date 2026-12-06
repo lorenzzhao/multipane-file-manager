@@ -87,6 +87,7 @@ mount dialog; never put one in the address.
 | F2 | rename (single selection) |
 | Ctrl+M | multi-rename (no menu entry) |
 | F3 | view file |
+| F4 | edit the selected file in the text editor |
 | Ctrl+O | open with... |
 | Alt+F7 | find files |
 | Ctrl+Shift+D | compare the two folders of the current pair, then sync |

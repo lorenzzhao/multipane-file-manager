@@ -1854,6 +1854,44 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         }));
     }
     {
+        // "Extract here" unpacks next to the archive, in the same pane.
+        let (layout, make_ctx) = (layout.clone(), make_ctx.clone());
+        let mut phase = 0;
+        steps.push_back(step("extract here", 100, move |r| {
+            let tab = layout.panes()[0].current();
+            let w = std::env::temp_dir().join(format!("mpfm-extract-{}", std::process::id()));
+            match phase {
+                0 => {
+                    let _ = fs::remove_dir_all(&w);
+                    fs::create_dir_all(w.join("src")).unwrap();
+                    fs::write(w.join("src/a.txt"), "hello").unwrap();
+                    core_tools::archive::create_zip(&[w.join("src")], &w.join("pack.zip"), &std::sync::atomic::AtomicBool::new(false), &mut |_| {}).unwrap();
+                    fs::remove_dir_all(w.join("src")).unwrap();
+                    tab.navigate(w.clone());
+                    phase = 1;
+                    false
+                }
+                1 => {
+                    if tab.list_size_of("pack.zip").is_none() {
+                        return false;
+                    }
+                    tab.select_for_test("pack.zip");
+                    perform(Action::ExtractHere, &make_ctx(0));
+                    phase = 2;
+                    false
+                }
+                _ => {
+                    if !w.join("pack/src/a.txt").exists() && !w.join("pack/a.txt").exists() {
+                        return false;
+                    }
+                    r.check("Extract here puts the archive's content in a folder next to it", true, String::new);
+                    let _ = fs::remove_dir_all(&w);
+                    true
+                }
+            }
+        }));
+    }
+    {
         // Thumbnails and the preview area of a tab.
         let layout = layout.clone();
         let mut phase = 0;

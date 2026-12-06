@@ -327,6 +327,16 @@ impl ActionCtx {
     }
 }
 
+/// Opens a file in the default text editor (whatever the file's own type is); without one, as
+/// `open_with_default` does.
+pub fn open_in_text_editor(window: &gtk::ApplicationWindow, path: &Path) {
+    #[cfg(unix)]
+    if let Some(app) = gio::AppInfo::default_for_type("text/plain", false) {
+        return launch_application(window, &app, &gio::File::for_path(path));
+    }
+    open_with_default(window, path, false);
+}
+
 /// Opens a file with the default application (or asks which one).
 ///
 /// Not through `gtk::FileLauncher` on Linux: that goes through the desktop portal, which may answer
@@ -1079,6 +1089,7 @@ impl Tab {
         self.view.grab_focus();
         let single = self.selected_paths().len() == 1;
         let has_selection = position.is_some();
+        let archives = self.selected_paths().iter().any(|p| core_tools::archive::is_archive(p));
         // (label, action name or None for "Open"/"Select all", enabled)
         let entries: Vec<Option<(&str, &str, bool)>> = if on_parent_row {
             vec![Some(("Open", "open", true))]
@@ -1086,6 +1097,7 @@ impl Tab {
             vec![
                 Some(("Open", "open", true)),
                 Some(("Open with...", "open-with", single)),
+                Some(("Edit in text editor (F4)", "edit", single)),
                 None,
                 Some(("Cut", "clip-cut", true)),
                 Some(("Copy", "clip-copy", true)),
@@ -1102,6 +1114,12 @@ impl Tab {
         } else {
             vec![Some(("Paste", "paste", true)), Some(("New folder", "make-dir", true)), Some(("Select all", "select-all", true))]
         };
+        let mut entries = entries;
+        if archives && !on_parent_row {
+            // After "Open with...", "Edit": extract into this pane or into the other one.
+            let at = entries.iter().position(|e| matches!(e, Some(("Cut", _, _)))).unwrap_or(entries.len());
+            entries.splice(at..at, [Some(("Extract here", "extract-here", true)), Some(("Extract to the other pane", "extract", true)), None]);
+        }
         let popover = gtk::Popover::new();
         popover.set_parent(&self.root);
         popover.set_has_arrow(false);

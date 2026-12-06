@@ -42,6 +42,8 @@ const SHORTCUTS_CONTROLLER: &str = "mpfm-shortcuts";
 
 #[derive(Clone, Copy)]
 enum Action {
+    ExtractHere,
+    Edit,
     ToggleHidden,
     ToggleThumbs,
     TogglePreview,
@@ -136,7 +138,7 @@ const fn info(action: Action, name: &'static str, label: &'static str, menu: Men
     ActionInfo { action, name, label, menu, group }
 }
 
-const ACTIONS: [ActionInfo; 49] = [
+const ACTIONS: [ActionInfo; 51] = [
     // File
     info(Action::MakeDir, "make_dir", "New folder", Menu::File, 0),
     info(Action::Rename, "rename", "Rename", Menu::File, 0),
@@ -154,7 +156,9 @@ const ACTIONS: [ActionInfo; 49] = [
     info(Action::Trash, "delete", "Move to trash", Menu::File, 1),
     info(Action::Delete, "delete_permanent", "Delete permanently...", Menu::File, 1),
     info(Action::Pack, "pack", "Create zip archive...", Menu::File, 2),
-    info(Action::Extract, "extract", "Extract archive", Menu::File, 2),
+    info(Action::ExtractHere, "extract_here", "Extract here", Menu::File, 2),
+    info(Action::Edit, "edit", "Edit in text editor", Menu::File, 0),
+    info(Action::Extract, "extract", "Extract to the other pane", Menu::File, 2),
     info(Action::AddToArchive, "add_to_archive", "Add to zip archive...", Menu::File, 2),
     info(Action::Bookmarks, "bookmarks", "Bookmarks manager...", Menu::File, 3),
     info(Action::SessionManager, "session_manager", "Session manager...", Menu::File, 3),
@@ -349,6 +353,8 @@ fn perform(action: Action, ctx: &ActionCtx) {
             | Action::AddToArchive
             | Action::View
             | Action::OpenWith
+            | Action::Edit
+            | Action::ExtractHere
             | Action::Checksum
             | Action::Find
             | Action::Compare
@@ -452,9 +458,15 @@ fn perform(action: Action, ctx: &ActionCtx) {
         }
         Action::Extract => {
             if !refuse_in_archive_view(ctx, &dst, "Extracting there") {
-                tools_ui::extract(ctx)
+                tools_ui::extract(ctx, false)
             }
         }
+        Action::ExtractHere => {
+            if !refuse_in_archive_view(ctx, &src, "Extracting here") {
+                tools_ui::extract(ctx, true)
+            }
+        }
+        Action::Edit => tools_ui::edit_file(ctx),
         Action::Quit => {
             let running = ctx.layout.active_task_count();
             if running == 0 {

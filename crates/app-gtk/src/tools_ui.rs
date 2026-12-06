@@ -22,6 +22,12 @@ fn file_name_of(path: &Path) -> String {
 // ---------------------------------------------------------------- viewer
 
 /// F3: text, hex or image view of the first selected file.
+/// F4: opens the selected file in the text editor.
+pub fn edit_file(ctx: &ActionCtx) {
+    let Some(path) = ctx.src().selected_paths().into_iter().find(|p| p.is_file()) else { return };
+    crate::pane::open_in_text_editor(&ctx.window, &path);
+}
+
 pub fn view_file(ctx: &ActionCtx) {
     let Some(path) = ctx.src().selected_paths().into_iter().find(|p| p.is_file()) else { return };
     let title = file_name_of(&path);
@@ -736,12 +742,12 @@ pub fn add_to_archive(ctx: &ActionCtx) {
 }
 
 /// Ctrl+Shift+E: extract selected archives into new folders in the other pane.
-pub fn extract(ctx: &ActionCtx) {
+pub fn extract(ctx: &ActionCtx, same_pane: bool) {
     let archives: Vec<PathBuf> = ctx.src().selected_paths().into_iter().filter(|p| archive::is_archive(p)).collect();
     if archives.is_empty() {
         return;
     }
-    let dest_dir = ctx.dst().cwd.borrow().clone();
+    let dest_dir = if same_pane { ctx.src().cwd.borrow().clone() } else { ctx.dst().cwd.borrow().clone() };
     let job: Job = Box::new(move |cancel, report| {
         let mut total = Summary::default();
         for archive_path in &archives {
