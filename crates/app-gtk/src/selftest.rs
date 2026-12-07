@@ -101,7 +101,7 @@ fn find_button(root: &gtk::Widget, tip: &str) -> Option<gtk::Button> {
 }
 
 fn setup_tree() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("mpfm-t{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("mpfm-t{}", std::process::id() % 1000));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(dir.join("sub")).unwrap();
     fs::create_dir_all(dir.join("dest")).unwrap();
@@ -1895,6 +1895,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         // Thumbnails and the preview area of a tab.
         let layout = layout.clone();
         let mut phase = 0;
+        let mut ticks_thumb = 0;
         steps.push_back(step("photo thumbnails and preview", 100, move |r| {
             let tab = layout.panes()[0].current();
             let w = std::env::temp_dir().join(format!("mpfm-photo-{}", std::process::id()));
@@ -1918,6 +1919,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                     tab.set_preview(true);
                     r.check("thumbnails and preview are switched on per tab", tab.thumbs() && tab.preview() && !layout.panes()[1].current().preview(), || "flags wrong".into());
                     tab.select_for_test("note.txt");
+                    ticks_thumb = 0;
                     phase = 2;
                     false
                 }
@@ -1931,7 +1933,26 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                     if !tab.preview_shows_picture() {
                         return false;
                     }
+                    ticks_thumb += 1;
+                    fn thumbnail_images(w: &gtk::Widget, found: &mut u32) {
+                        if let Some(image) = w.downcast_ref::<gtk::Image>() {
+                            if image.paintable().is_some_and(|p| p.intrinsic_width() > 16 || p.intrinsic_width() == 40) && image.pixel_size() == 64 {
+                                *found += 1;
+                            }
+                        }
+                        let mut child = w.first_child();
+                        while let Some(c) = child {
+                            thumbnail_images(&c, found);
+                            child = c.next_sibling();
+                        }
+                    }
+                    let mut found = 0;
+                    thumbnail_images(tab.view.upcast_ref(), &mut found);
+                    if found == 0 && ticks_thumb < 40 {
+                        return false;
+                    }
                     r.check("selecting a photo shows it in the preview", true, String::new);
+                    r.check("the row of a photo shows its thumbnail", found > 0, || "no thumbnail image in the list".into());
                     tab.set_thumbs(false);
                     tab.set_preview(false);
                     r.check("both can be switched off again", !tab.thumbs() && !tab.preview(), || "still on".into());

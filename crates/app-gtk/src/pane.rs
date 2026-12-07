@@ -922,10 +922,10 @@ impl Tab {
         let had_focus = self.list_has_focus();
         let selected = self.selected_names();
         let scroll = self.view.vadjustment().map_or(0.0, |a| a.value());
-        if let Some(model) = self.selection.model() {
-            let n = model.n_items();
-            model.items_changed(0, n, n);
-        }
+        // Detaching and re-attaching the model makes the view create and bind every row again
+        // (emitting items_changed does not rebind rows).
+        self.view.set_model(None::<&gtk::SelectionModel>);
+        self.view.set_model(Some(&self.selection));
         self.select_names(&selected);
         let weak = Rc::downgrade(self);
         glib::idle_add_local_once(move || {
