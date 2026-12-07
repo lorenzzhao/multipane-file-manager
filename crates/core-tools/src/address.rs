@@ -150,6 +150,16 @@ fn gvfs_location(path: &Path) -> Option<(String, String, bool)> {
     Some((base, rest, kind == "smb-share"))
 }
 
+/// The address of share `name` on the server listed at `server` (`smb://server/`). Built by
+/// hand: GVfs' `File::child` on a server address answers `smb://server/._name`.
+pub fn smb_share_uri(server: &str, name: &str) -> String {
+    let encoded: String = name
+        .bytes()
+        .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+        .collect();
+    format!("{}/{}", server.trim_end_matches('/'), encoded)
+}
+
 /// The path of an `smb://server/share/dir` address below GVfs' FUSE folder `gvfs_dir`
 /// (`<gvfs_dir>/smb-share:server=server,share=share/dir`), for when GIO itself has no local path
 /// for a mounted share. `None` for other addresses or an address without a share.
@@ -305,6 +315,12 @@ mod tests {
         assert_eq!(smb_uri_fuse_path("smb://nas/lolle/a%20b/c", g).unwrap(), Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=lolle/a b/c"));
         assert!(smb_uri_fuse_path("smb://nas/", g).is_none());
         assert!(smb_uri_fuse_path("sftp://nas/x", g).is_none());
+    }
+
+    #[test]
+    fn share_address_is_server_plus_name() {
+        assert_eq!(super::smb_share_uri("smb://nas/", "photos"), "smb://nas/photos");
+        assert_eq!(super::smb_share_uri("smb://nas", "my share"), "smb://nas/my%20share");
     }
 
     #[test]

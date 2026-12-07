@@ -473,7 +473,6 @@ pub struct Tab {
     /// Sort column (0 name, 1 size, 2 modified) and direction, as set by the column headers.
     sort_by: Rc<Cell<(usize, bool)>>,
     columns: Vec<gtk::ColumnViewColumn>,
-    in_server_list: Rc<Cell<bool>>,
     /// Thumbnails instead of small icons for photos (read by the row factory).
     thumbs: Rc<Cell<bool>>,
     /// List above, preview below; the sash between them sets the relation.
@@ -505,18 +504,11 @@ impl Tab {
 
         // Lower-cased text of the quick filter.
         let filter_text: Rc<RefCell<String>> = Rc::default();
-        // True while the pane lists the shares of a server: macOS-style "._name" entries there are
-        // not shares (opening one only fails).
-        let in_server_list: Rc<Cell<bool>> = Rc::default();
         let filter = {
             let state = state.clone();
             let text = filter_text.clone();
-            let in_server_list = in_server_list.clone();
             gtk::CustomFilter::new(move |obj| {
                 let Some(info) = obj.downcast_ref::<gio::FileInfo>() else { return true };
-                if in_server_list.get() && info.display_name().starts_with("._") {
-                    return false;
-                }
                 if !state.show_hidden.get() && info.is_hidden() {
                     return false;
                 }
@@ -709,7 +701,6 @@ impl Tab {
             sync_queued: Cell::new(false),
             sort_by,
             columns: columns.to_vec(),
-            in_server_list,
             thumbs,
             split,
             preview_box,
@@ -1074,8 +1065,8 @@ impl Tab {
         let server = self.virtual_uri.borrow().clone();
         if let (Some(server), Some(window)) = (server, self.window()) {
             // A share of the server: mount it and show it like a folder.
-            let share = gio::File::for_uri(&server).child(info.name()).uri();
-            crate::places_ui::connect_to(&window, self.clone(), share.as_str());
+            let share = core_tools::address::smb_share_uri(&server, &info.name().to_string_lossy());
+            crate::places_ui::connect_to(&window, self.clone(), &share);
             return;
         }
         let path = self.cwd.borrow().join(info.name());
@@ -1702,8 +1693,6 @@ impl Tab {
             self.filter_entry.set_text("");
         }
         *self.virtual_uri.borrow_mut() = Some(uri.clone());
-        self.in_server_list.set(true);
-        self.filter.changed(gtk::FilterChange::Different);
         self.update_title();
         self.free_space.set(None);
         self.update_status();
@@ -1764,9 +1753,6 @@ impl Tab {
     pub fn navigate(self: &Rc<Self>, target: PathBuf) {
         let had_focus = self.list_has_focus();
         *self.virtual_uri.borrow_mut() = None;
-        if self.in_server_list.replace(false) {
-            self.filter.changed(gtk::FilterChange::Different);
-        }
         self.list.set_monitored(true);
         self.list.set_file(Some(&gio::File::for_path(core_tools::address::listing_path(&target))));
         self.address.set_text(&core_tools::address::display_address(&target));

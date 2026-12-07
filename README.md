@@ -184,7 +184,13 @@ cargo test --workspace            # unit tests plus the stress suites in crates/
 MPFM_SELFTEST=1 cargo run -p app-gtk          # scripted scenario on the real GTK widgets
 MPFM_STRESS=2500:42 cargo run -p app-gtk      # randomized "monkey" run: 2500 steps, seed 42
 MPFM_SCREENSHOT=/some/folder cargo run -p app-gtk   # render the window and dialogs to PNG
+scripts/headless.sh [command ...]             # the self-test (or any command) without touching the desktop
 ```
+
+- `scripts/headless.sh` runs GTK on a private Broadway display with a private
+  D-Bus session and private config, data (Trash), runtime (GVfs) and cache
+  folders. No window opens on the real screen and nothing of the user's is
+  touched. Use it for every GUI test (self-test, stress run, screenshots).
 
 - The stress suites cover very deep folder trees on a small worker stack, odd
   file names (newlines, non-UTF-8, 255 bytes), permissions, symlink loops,
