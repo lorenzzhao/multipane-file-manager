@@ -73,6 +73,7 @@ enum Action {
     Rename,
     NewTab,
     CloseTab,
+    ReopenTab,
     NextTab,
     PrevTab,
     Filter,
@@ -138,7 +139,7 @@ const fn info(action: Action, name: &'static str, label: &'static str, menu: Men
     ActionInfo { action, name, label, menu, group }
 }
 
-const ACTIONS: [ActionInfo; 51] = [
+const ACTIONS: [ActionInfo; 52] = [
     // File
     info(Action::MakeDir, "make_dir", "New folder", Menu::File, 0),
     info(Action::Rename, "rename", "Rename", Menu::File, 0),
@@ -171,6 +172,7 @@ const ACTIONS: [ActionInfo; 51] = [
     info(Action::TogglePreview, "toggle_preview", "Preview of the selected photo in this tab", Menu::View, 0),
     info(Action::NewTab, "new_tab", "New tab", Menu::View, 1),
     info(Action::CloseTab, "close_tab", "Close tab", Menu::View, 1),
+    info(Action::ReopenTab, "reopen_tab", "Reopen closed tab", Menu::View, 1),
     info(Action::NextTab, "next_tab", "Next tab", Menu::View, 1),
     info(Action::PrevTab, "prev_tab", "Previous tab", Menu::View, 1),
     info(Action::NextPane, "switch_pane", "Next pane", Menu::View, 2),
@@ -435,6 +437,9 @@ fn perform(action: Action, ctx: &ActionCtx) {
         Action::Move => transfer(ctx, OpKind::Move, &src, &dst),
         Action::NewTab => ctx.panes[ctx.active].add_tab(src.cwd.borrow().clone()),
         Action::CloseTab => ctx.panes[ctx.active].close_tab(),
+        Action::ReopenTab => {
+            ctx.panes[ctx.active].reopen_closed_tab();
+        }
         Action::NextTab => ctx.panes[ctx.active].cycle_tab(1),
         Action::PrevTab => ctx.panes[ctx.active].cycle_tab(-1),
         Action::Filter => src.toggle_filter(),

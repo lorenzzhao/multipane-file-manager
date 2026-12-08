@@ -143,6 +143,7 @@ impl Default for Config {
             ("rename", "F2"),
             ("new_tab", "<Control>t"),
             ("close_tab", "<Control>w"),
+            ("reopen_tab", "<Control><Shift>t"),
             ("next_tab", "Tab"),
             ("prev_tab", "<Shift>Tab"),
             ("filter", "<Control>f"),

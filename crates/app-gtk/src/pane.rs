@@ -1577,6 +1577,11 @@ impl Tab {
         self.title.set_tooltip_text(Some(&shown));
     }
 
+    /// The whole caption before it is shortened to the tab's width (for tests).
+    pub fn caption_text(&self) -> String {
+        self.caption.borrow().clone()
+    }
+
     /// Breaks the caption into the allowed number of lines for the width the tab gives it, and cuts
     /// a piece out of the whole text if it is still too long (see `caption.rs`). Called when the
     /// text, the settings or the size change.
@@ -1988,8 +1993,22 @@ pub struct Pane {
     /// Right end of the tab row: back, forward, favorites.
     end_box: gtk::Box,
     tabs: RefCell<Vec<Rc<Tab>>>,
+    /// Recently closed tabs of this pane, newest last (Ctrl+Shift+T brings them back).
+    closed: RefCell<Vec<ClosedTab>>,
     state: Rc<AppState>,
 }
+
+/// What is needed to bring back a closed tab.
+struct ClosedTab {
+    dir: PathBuf,
+    index: usize,
+    sort: String,
+    thumbs: bool,
+    preview: bool,
+}
+
+/// How many closed tabs a pane remembers.
+const CLOSED_TABS_KEPT: usize = 20;
 
 impl Pane {
     pub fn new(start: PathBuf, state: Rc<AppState>) -> Rc<Self> {
@@ -2035,7 +2054,7 @@ impl Pane {
         let back_button = flat_button("go-previous-symbolic", "Back in this tab (Alt+Left)");
         let forward_button = flat_button("go-next-symbolic", "Forward in this tab (Alt+Right)");
         let end_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        let pane = Rc::new(Pane { root, back_button, forward_button, end_box, tabs: RefCell::new(Vec::new()), state });
+        let pane = Rc::new(Pane { root, back_button, forward_button, end_box, tabs: RefCell::new(Vec::new()), closed: RefCell::new(Vec::new()), state });
         pane.add_tab_with_focus(start, false);
         {
             // Dragging a tab to another place keeps `tabs` in the order of the notebook pages.
@@ -2250,7 +2269,7 @@ impl Pane {
         popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let many = self.tabs.borrow().len() > 1;
-        let entries: [(&str, bool, fn(&Rc<Pane>, usize)); 3] = [
+        let entries: [(&str, bool, fn(&Rc<Pane>, usize)); 4] = [
             ("New tab here", true, |p, i| {
                 if let Some(tab) = p.tabs.borrow().get(i).cloned() {
                     p.add_tab(tab.persistent_dir());
@@ -2258,6 +2277,9 @@ impl Pane {
             }),
             ("Close tab", many, |p, i| p.close_tab_at(i)),
             ("Close other tabs", many, |p, i| p.close_other_tabs(i)),
+            ("Reopen closed tab (Ctrl+Shift+T)", self.can_reopen_tab(), |p, _| {
+                p.reopen_closed_tab();
+            }),
         ];
         for (title, enabled, action) in entries {
             let item = gtk::Button::with_label(title);
@@ -2458,6 +2480,10 @@ impl Pane {
         (self.root.current_page().unwrap_or(0) as usize).min(last)
     }
 
+    pub fn tab_at(&self, index: usize) -> Option<Rc<Tab>> {
+        self.tabs.borrow().get(index).cloned()
+    }
+
     pub fn current(&self) -> Rc<Tab> {
         self.tabs.borrow()[self.current_index()].clone()
     }
@@ -2473,11 +2499,49 @@ impl Pane {
             return;
         }
         let had_focus = self.root.focus_child().is_some();
+        {
+            let tab = self.tabs.borrow()[index].clone();
+            let mut closed = self.closed.borrow_mut();
+            closed.push(ClosedTab {
+                dir: tab.persistent_dir(),
+                index,
+                sort: tab.sort_key(),
+                thumbs: tab.thumbs(),
+                preview: tab.preview(),
+            });
+            if closed.len() > CLOSED_TABS_KEPT {
+                closed.remove(0);
+            }
+        }
         self.root.remove_page(Some(index as u32));
         self.tabs.borrow_mut().remove(index);
         if had_focus {
             self.current().view.grab_focus();
         }
+    }
+
+    /// Whether a closed tab can be brought back.
+    pub fn can_reopen_tab(&self) -> bool {
+        !self.closed.borrow().is_empty()
+    }
+
+    /// Brings back the most recently closed tab of this pane, at its old place, with its
+    /// sort order and view options. Returns false if there is none.
+    pub fn reopen_closed_tab(self: &Rc<Self>) -> bool {
+        let Some(closed) = self.closed.borrow_mut().pop() else { return false };
+        self.add_tab(closed.dir);
+        let tab = self.current();
+        let last = self.tabs.borrow().len() - 1;
+        let at = closed.index.min(last);
+        if at != last {
+            // Emits page-reordered, which moves the tab in `tabs` too.
+            self.root.reorder_child(&tab.root, Some(at as u32));
+            self.root.set_current_page(Some(at as u32));
+        }
+        tab.set_sort_key(&closed.sort);
+        tab.set_thumbs(closed.thumbs);
+        tab.set_preview(closed.preview);
+        true
     }
 
     /// Closes every tab except `keep`.

@@ -801,7 +801,10 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                     state.set_setting("tab_full_path", false).unwrap();
                     r.check("a tab shows only the folder name by default", tab.title.text() == "sub", || tab.title.text().to_string());
                     state.set_setting("tab_full_path", true).unwrap();
-                    r.check("with the setting on it shows the whole path", tab.title.text() == shown, || tab.title.text().to_string());
+                    // The label may still cut a piece out of the middle when the tab is narrow.
+                    let text = tab.title.text().to_string();
+                    let fits = text == shown || (text.contains('…') && text.ends_with("sub"));
+                    r.check("with the setting on it shows the whole path", tab.caption_text() == shown && fits, || format!("caption={} shown={text}", tab.caption_text()));
                     r.check("... and the tooltip has the full path in both cases", tab.title.tooltip_text().is_some_and(|t| t == shown), || format!("{:?}", tab.title.tooltip_text()));
                     state.set_setting("tab_full_path", false).unwrap();
                     r.check("switching it off again restores the folder name", tab.title.text() == "sub", || tab.title.text().to_string());
@@ -1585,6 +1588,29 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             let up = index();
             press_with(gtk::gdk::Key::Page_Down, gtk::gdk::ModifierType::CONTROL_MASK);
             r.check("Ctrl+PageUp / Ctrl+PageDown still switch tabs", up == 1 && index() == 2, || format!("up={up}"));
+
+            // Ctrl+Shift+T brings back the last closed tab at its place, with its sort order and view.
+            let middle = panes[0].tab_at(1).unwrap();
+            middle.set_sort_key("size:desc");
+            middle.set_thumbs(true);
+            let middle_dir = middle.persistent_dir();
+            drop(middle);
+            panes[0].close_tab_at(1);
+            let after_close = panes[0].tab_count();
+            press_with(gtk::gdk::Key::T, gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK);
+            let back = panes[0].current();
+            r.check(
+                "Ctrl+Shift+T reopens the closed tab at its place with its sort order and thumbnails",
+                after_close == 2
+                    && panes[0].tab_count() == 3
+                    && index() == 1
+                    && panes[0].tab_at(1).is_some_and(|t| Rc::ptr_eq(&t, &back))
+                    && back.persistent_dir() == middle_dir
+                    && back.sort_key() == "size:desc"
+                    && back.thumbs(),
+                || format!("after_close={after_close} count={} index={} dir={:?} sort={} thumbs={}", panes[0].tab_count(), index(), back.persistent_dir(), back.sort_key(), back.thumbs()),
+            );
+            back.set_thumbs(false);
             panes[0].close_tab();
             panes[0].close_tab();
             panes[0].current().view.grab_focus();

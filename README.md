@@ -96,6 +96,7 @@ mount dialog; never put one in the address.
 | Ctrl+Shift+E | extract selected archives (into the other pane) |
 | Ctrl+Shift+A | add the selection to the .zip selected in the other pane |
 | Ctrl+T / Ctrl+W | new tab / close tab |
+| Ctrl+Shift+T | reopen the last closed tab of the pane |
 | Ctrl+PageDown / Ctrl+PageUp | next / previous tab |
 | Ctrl+D / Ctrl+B | bookmark current folder / bookmarks manager |
 | Ctrl+Shift+M | places and devices |
