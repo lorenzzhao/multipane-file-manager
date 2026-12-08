@@ -102,9 +102,16 @@ pub fn mounts_dialog(ctx: &ActionCtx) {
     list.grab_focus();
 }
 
-/// True for addresses that need mounting first (sftp://, smb://, ftp://).
+/// True for addresses that need mounting through GVfs first: servers (sftp://, smb://, ftp://)
+/// and devices on USB (mtp:// for phones, gphoto2:// for cameras).
 pub fn is_server_address(address: &str) -> bool {
-    ["sftp://", "smb://", "ftp://"].iter().any(|scheme| address.starts_with(scheme))
+    ["sftp://", "smb://", "ftp://", "mtp://", "gphoto2://"].iter().any(|scheme| address.starts_with(scheme))
+}
+
+/// The address as a URI GIO accepts: spaces (as the address bar shows them, e.g. in
+/// "mtp://phone/Internal shared storage") become %20.
+fn as_uri(address: &str) -> String {
+    address.replace(' ', "%20")
 }
 
 /// True for `smb://host` and `smb://host/`: a server without a share. Such an address cannot be
@@ -132,9 +139,9 @@ fn browse_server(window: &gtk::ApplicationWindow, tab: Rc<crate::pane::Tab>, add
 
 /// Mounts the server location `address` through GVfs and shows it in `tab`.
 pub fn connect_to(window: &gtk::ApplicationWindow, tab: Rc<crate::pane::Tab>, address: &str) {
-    let address = address.trim().to_owned();
+    let address = as_uri(address.trim());
     if !is_server_address(&address) || address.contains(char::is_whitespace) {
-        return ops_ui::show_error(window, "Use an address starting with sftp://, smb:// or ftp://");
+        return ops_ui::show_error(window, "Use an address starting with sftp://, smb://, ftp://, mtp:// or gphoto2://");
     }
     if is_smb_server_root(&address) {
         return browse_server(window, tab, &address);
@@ -157,14 +164,13 @@ pub fn connect_to(window: &gtk::ApplicationWindow, tab: Rc<crate::pane::Tab>, ad
     });
 }
 
-/// The local path of a mounted server location: GIO's own, or for a share the folder GVfs-FUSE
-/// shows it in (GIO can lack the path for a while, or for good in a long-running program).
+/// The local path of a mounted server location: GIO's own, or the folder GVfs-FUSE shows it in (GIO can lack the path for a while, or for good in a long-running program).
 fn local_path(file: &gio::File, address: &str) -> Option<PathBuf> {
     if let Some(path) = file.path() {
         return Some(path);
     }
     let dir = std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("gvfs"))?;
-    core_tools::address::smb_uri_fuse_path(address, &dir).filter(|p| p.exists())
+    core_tools::address::gvfs_uri_fuse_path(address, &dir).filter(|p| p.exists())
 }
 
 /// Opens the mounted location in `tab` as soon as it has a local path; asks again for a few
@@ -175,7 +181,7 @@ fn wait_for_local_path(file: gio::File, address: String, window: gtk::Applicatio
     }
     if tries >= 30 {
         let dir = std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("gvfs"));
-        let tried = dir.and_then(|d| core_tools::address::smb_uri_fuse_path(&address, &d)).map_or_else(String::new, |p| format!("\n(looked for {})", p.display()));
+        let tried = dir.and_then(|d| core_tools::address::gvfs_uri_fuse_path(&address, &d)).map_or_else(String::new, |p| format!("\n(looked for {})", p.display()));
         return ops_ui::show_error(
             &window,
             &format!("Connected, but the location has no local path. Install gvfs-fuse and log in again.{tried}"),
@@ -202,7 +208,15 @@ pub fn connect_dialog(ctx: &ActionCtx) {
 
 #[cfg(test)]
 mod tests {
-    use super::is_smb_server_root;
+    use super::{as_uri, is_server_address, is_smb_server_root};
+
+    #[test]
+    fn phones_and_cameras_are_mounted_like_servers() {
+        assert!(is_server_address("mtp://Xiaomi_Redmi_Note_8_Pro_abc/"));
+        assert!(is_server_address("gphoto2://Canon_EOS/"));
+        assert!(!is_server_address("/home/user"));
+        assert_eq!(as_uri("mtp://phone/Internal shared storage/DCIM"), "mtp://phone/Internal%20shared%20storage/DCIM");
+    }
 
     #[test]
     fn smb_server_without_share_is_recognised() {

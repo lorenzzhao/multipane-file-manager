@@ -138,6 +138,8 @@ fn gvfs_location(path: &Path) -> Option<(String, String, bool)> {
     };
     let base = match kind {
         "smb-share" => format!("smb://{}/{}", field("server")?, field("share")?),
+        // Phones (MTP) and cameras (PTP) are mounted per device: `mtp:host=<device>`.
+        "mtp" | "gphoto2" => format!("{kind}://{}", field("host")?),
         "sftp" | "ftp" => {
             let user = field("user").map(|u| format!("{u}@")).unwrap_or_default();
             let port = field("port").map(|p| format!(":{p}")).unwrap_or_default();
@@ -173,6 +175,26 @@ pub fn smb_uri_fuse_path(uri: &str, gvfs_dir: &Path) -> Option<PathBuf> {
     let share = percent_decode(share);
     let exact = gvfs_dir.join(format!("smb-share:server={server},share={share}"));
     let mut path = if exact.exists() { exact } else { find_smb_mount_dir(gvfs_dir, &server, &share).unwrap_or(exact) };
+    for part in parts {
+        path.push(percent_decode(part));
+    }
+    Some(path)
+}
+
+/// The path of a GVfs address below the FUSE folder `gvfs_dir`, for when GIO itself has no local
+/// path: `smb://server/share/dir` (see `smb_uri_fuse_path`), and `mtp://device/dir` or
+/// `gphoto2://device/dir` (`<gvfs_dir>/mtp:host=device/dir`). `None` for other addresses.
+pub fn gvfs_uri_fuse_path(uri: &str, gvfs_dir: &Path) -> Option<PathBuf> {
+    if uri.starts_with("smb://") {
+        return smb_uri_fuse_path(uri, gvfs_dir);
+    }
+    let (kind, rest) = uri.split_once("://")?;
+    if kind != "mtp" && kind != "gphoto2" {
+        return None;
+    }
+    let mut parts = rest.split('/').filter(|p| !p.is_empty());
+    let host = percent_decode(parts.next()?);
+    let mut path = gvfs_dir.join(format!("{kind}:host={host}"));
     for part in parts {
         path.push(percent_decode(part));
     }
@@ -311,6 +333,13 @@ mod tests {
         use super::smb_uri_fuse_path;
         use std::path::Path;
         let g = Path::new("/run/user/1000/gvfs");
+        assert_eq!(
+            gvfs_uri_fuse_path("mtp://Phone_123/Internal%20shared%20storage/DCIM", g).unwrap(),
+            Path::new("/run/user/1000/gvfs/mtp:host=Phone_123/Internal shared storage/DCIM")
+        );
+        assert_eq!(gvfs_uri_fuse_path("gphoto2://Cam/", g).unwrap(), Path::new("/run/user/1000/gvfs/gphoto2:host=Cam"));
+        assert_eq!(gvfs_uri_fuse_path("smb://nas/archive", g), smb_uri_fuse_path("smb://nas/archive", g));
+        assert_eq!(gvfs_uri_fuse_path("sftp://host/x", g), None);
         assert_eq!(smb_uri_fuse_path("smb://nas/archive", g).unwrap(), Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=archive"));
         assert_eq!(smb_uri_fuse_path("smb://nas/lolle/a%20b/c", g).unwrap(), Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=lolle/a b/c"));
         assert!(smb_uri_fuse_path("smb://nas/", g).is_none());
@@ -521,6 +550,9 @@ mod tests {
         assert_eq!(smb_server_of_share_root(&root.join("docs")), None);
         assert_eq!(display_address(Path::new("/run/user/1000/gvfs/sftp:host=h.example,user=bob,port=2222/x")), "sftp://bob@h.example:2222/x");
         assert_eq!(display_address(Path::new("/run/user/1000/gvfs/smb-share:server=a%20b,share=c")), "smb://a b/c");
+        let phone = Path::new("/run/user/1000/gvfs/mtp:host=Xiaomi_Redmi_Note_8_Pro_abc/Internal shared storage/DCIM");
+        assert_eq!(display_address(phone), "mtp://Xiaomi_Redmi_Note_8_Pro_abc/Internal shared storage/DCIM");
+        assert_eq!(display_address(Path::new("/run/user/1000/gvfs/gphoto2:host=Canon_EOS")), "gphoto2://Canon_EOS");
         assert_eq!(display_address(Path::new("/home/me/gvfs/docs")), "/home/me/gvfs/docs");
         assert_eq!(display_address(Path::new("/tmp/x")), "/tmp/x");
     }
