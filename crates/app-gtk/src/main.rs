@@ -39,164 +39,7 @@ const APP_ID: &str = "io.github.lorenzzhao.MultipaneFileManager";
 /// Name of the window-level shortcut controller, so tests can find it.
 const SHORTCUTS_CONTROLLER: &str = "mpfm-shortcuts";
 
-#[derive(Clone, Copy)]
-enum Action {
-    ExtractHere,
-    Edit,
-    ToggleHidden,
-    ToggleThumbs,
-    TogglePreview,
-    ParentDir,
-    Settings,
-    ClipCopy,
-    ClipCut,
-    Paste,
-    CopyPath,
-    CopyParentPath,
-    TaskQueue,
-    PairBookmarks,
-    SessionManager,
-    SelectAll,
-    Back,
-    Forward,
-    FocusAddress,
-    NextPane,
-    PrevPane,
-    NewPair,
-    ClosePair,
-    Copy,
-    Move,
-    MakeDir,
-    Trash,
-    Delete,
-    Rename,
-    NewTab,
-    CloseTab,
-    ReopenTab,
-    NextTab,
-    PrevTab,
-    Filter,
-    View,
-    Find,
-    MultiRename,
-    Compare,
-    Checksum,
-    BookmarkAdd,
-    Bookmarks,
-    Mounts,
-    Connect,
-    OpenWith,
-    UserActions,
-    Pack,
-    Extract,
-    AddToArchive,
-    Quit,
-    Shortcuts,
-    About,
-    /// Index into `Config::actions`.
-    User(usize),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Menu {
-    File,
-    View,
-    Go,
-    Tools,
-    Help,
-    /// Actions with a key binding but no entry in the menu bar.
-    Hidden,
-}
-
-impl Menu {
-    const ALL: [Menu; 5] = [Menu::File, Menu::View, Menu::Go, Menu::Tools, Menu::Help];
-
-    fn title(self) -> &'static str {
-        match self {
-            Menu::File => "_File",
-            Menu::View => "_View",
-            Menu::Go => "_Go",
-            Menu::Tools => "_Tools",
-            Menu::Help => "_Help",
-            Menu::Hidden => "",
-        }
-    }
-}
-
-/// One row per action: the single source for key bindings, menu entries and
-/// the shortcuts window. `name` is the key in the `[keybindings]` config
-/// table; `group` splits a menu into sections (consecutive equal values).
-struct ActionInfo {
-    action: Action,
-    name: &'static str,
-    label: &'static str,
-    menu: Menu,
-    group: u8,
-}
-
-const fn info(action: Action, name: &'static str, label: &'static str, menu: Menu, group: u8) -> ActionInfo {
-    ActionInfo { action, name, label, menu, group }
-}
-
-const ACTIONS: [ActionInfo; 52] = [
-    // File
-    info(Action::MakeDir, "make_dir", "New folder", Menu::File, 0),
-    info(Action::Rename, "rename", "Rename", Menu::File, 0),
-    info(Action::MultiRename, "multi_rename", "Multi-rename...", Menu::Hidden, 0),
-    info(Action::View, "view", "View file", Menu::File, 0),
-    info(Action::OpenWith, "open_with", "Open with...", Menu::File, 0),
-    info(Action::ClipCut, "clip_cut", "Cut", Menu::File, 5),
-    info(Action::ClipCopy, "clip_copy", "Copy", Menu::File, 5),
-    info(Action::Paste, "paste", "Paste", Menu::File, 5),
-    info(Action::CopyPath, "copy_path", "Copy path", Menu::File, 5),
-    info(Action::CopyParentPath, "copy_parent_path", "Copy parent path", Menu::File, 5),
-    info(Action::SelectAll, "select_all", "Select all", Menu::File, 5),
-    info(Action::Copy, "copy", "Copy to other pane", Menu::File, 1),
-    info(Action::Move, "move", "Move to other pane", Menu::File, 1),
-    info(Action::Trash, "delete", "Move to trash", Menu::File, 1),
-    info(Action::Delete, "delete_permanent", "Delete permanently...", Menu::File, 1),
-    info(Action::Pack, "pack", "Create zip archive...", Menu::File, 2),
-    info(Action::ExtractHere, "extract_here", "Extract here", Menu::File, 2),
-    info(Action::Edit, "edit", "Edit in text editor", Menu::File, 0),
-    info(Action::Extract, "extract", "Extract to the other pane", Menu::File, 2),
-    info(Action::AddToArchive, "add_to_archive", "Add to zip archive...", Menu::File, 2),
-    info(Action::Bookmarks, "bookmarks", "Bookmarks manager...", Menu::File, 3),
-    info(Action::SessionManager, "session_manager", "Session manager...", Menu::File, 3),
-    info(Action::Settings, "settings", "Settings...", Menu::File, 3),
-    info(Action::Quit, "quit", "Quit", Menu::File, 3),
-    // View
-    info(Action::ToggleHidden, "toggle_hidden", "Show hidden files", Menu::View, 0),
-    info(Action::Filter, "filter", "Filter names", Menu::View, 0),
-    info(Action::ToggleThumbs, "toggle_thumbs", "Thumbnails in this tab", Menu::View, 0),
-    info(Action::TogglePreview, "toggle_preview", "Preview of the selected photo in this tab", Menu::View, 0),
-    info(Action::NewTab, "new_tab", "New tab", Menu::View, 1),
-    info(Action::CloseTab, "close_tab", "Close tab", Menu::View, 1),
-    info(Action::ReopenTab, "reopen_tab", "Reopen closed tab", Menu::View, 1),
-    info(Action::NextTab, "next_tab", "Next tab", Menu::View, 1),
-    info(Action::PrevTab, "prev_tab", "Previous tab", Menu::View, 1),
-    info(Action::NextPane, "switch_pane", "Next pane", Menu::View, 2),
-    info(Action::PrevPane, "prev_pane", "Previous pane", Menu::View, 2),
-    info(Action::TaskQueue, "task_queue", "Task queue", Menu::View, 2),
-    info(Action::NewPair, "new_pair", "New pair of panes", Menu::View, 2),
-    info(Action::ClosePair, "close_pair", "Close pair of panes", Menu::View, 2),
-    // Go
-    info(Action::ParentDir, "parent_dir", "Parent folder", Menu::Go, 0),
-    info(Action::Back, "back", "Back", Menu::Go, 0),
-    info(Action::Forward, "forward", "Forward", Menu::Go, 0),
-    info(Action::FocusAddress, "focus_address", "Edit address", Menu::Go, 0),
-    info(Action::BookmarkAdd, "bookmark_add", "Bookmark this folder", Menu::Go, 1),
-    info(Action::PairBookmarks, "pair_bookmarks", "Pane pair bookmarks", Menu::Go, 1),
-    info(Action::Mounts, "mounts", "Places and devices...", Menu::Go, 2),
-    info(Action::Connect, "connect", "Connect to server...", Menu::Go, 2),
-    // Tools
-    info(Action::Find, "find", "Find files...", Menu::Tools, 0),
-    info(Action::Compare, "compare", "Compare folders...", Menu::Tools, 0),
-    info(Action::Checksum, "checksum", "Checksums...", Menu::Tools, 0),
-    info(Action::UserActions, "user_actions", "Custom actions...", Menu::Tools, 1),
-    // Help
-    info(Action::Shortcuts, "shortcuts", "Keyboard shortcuts", Menu::Help, 0),
-    info(Action::About, "about", "About", Menu::Help, 0),
-];
+use core_app::commands::{Action, Menu, ACTIONS};
 
 /// GAction names allow letters, digits, '-' and '.', not '_'.
 fn gaction_name(config_name: &str) -> String {
@@ -308,31 +151,7 @@ fn refuse_in_archive_view(ctx: &ActionCtx, tab: &Tab, what: &str) -> bool {
     true
 }
 
-/// Renames `path` to `new_name` (a file name in the same folder).
-///
-/// `shown` is the name the dialog was opened with. A name that is not valid
-/// UTF-8 is shown with replacement characters, so confirming it untouched
-/// must do nothing rather than rename the file to the mangled text.
-fn rename_to(path: &std::path::Path, shown: &str, new_name: &str) -> Result<(), String> {
-    if new_name == shown {
-        return Ok(());
-    }
-    if !valid_name(new_name) {
-        return Err("That is not a valid name.".into());
-    }
-    let target = path.with_file_name(new_name);
-    if target == path {
-        return Ok(());
-    }
-    if target.symlink_metadata().is_ok() {
-        return Err(format!("{new_name} already exists."));
-    }
-    std::fs::rename(path, &target).map_err(|e| e.to_string())
-}
-
-fn valid_name(name: &str) -> bool {
-    core_tools::rename::is_valid_file_name(name)
-}
+use core_app::dialogs::rename_to;
 
 fn perform(action: Action, ctx: &ActionCtx) {
     let window = &ctx.window;
@@ -499,7 +318,7 @@ fn perform(action: Action, ctx: &ActionCtx) {
             let cwd = src.cwd.borrow().clone();
             let win = window.clone();
             ops_ui::ask_text(window, "New folder", "Folder name:", "", move |name| {
-                if !valid_name(&name) {
+                if !core_app::dialogs::valid_name(&name) {
                     ops_ui::show_error(&win, "That is not a valid folder name.");
                 } else if let Err(e) = std::fs::create_dir(cwd.join(&name)) {
                     ops_ui::show_error(&win, &e.to_string());
@@ -555,21 +374,12 @@ fn on_gvfs_mount(path: &std::path::Path) -> bool {
 /// Asks before deleting `sources` permanently; `why` says why this is not the trash.
 fn confirm_delete(ctx: &ActionCtx, sources: Vec<PathBuf>, cwd: PathBuf, why: Option<&str>) {
     let window = &ctx.window;
-    let mut detail: Vec<String> = sources
-        .iter()
-        .take(8)
-        .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
-        .collect();
-    if sources.len() > 8 {
-        detail.push(format!("... and {} more", sources.len() - 8));
-    }
-    let why = why.map(|w| format!("{w} ")).unwrap_or_default();
-    let detail = format!("{}\n\n{why}This cannot be undone.", detail.join("\n"));
+    let (title, detail) = core_app::dialogs::delete_prompt(&sources, why);
     let win = window.clone();
     let queue = ctx.queue();
     ops_ui::confirm(
         window,
-        &format!("Permanently delete {} item(s)?", sources.len()),
+        &title,
         &detail,
         "Delete",
         move || ops_ui::run(&win, &queue, OpKind::Delete, sources, cwd, Conflict::Skip, false),
@@ -664,12 +474,7 @@ fn transfer(ctx: &ActionCtx, kind: OpKind, src: &Tab, dst: &Tab) {
 
 /// Copies or moves `sources` into `dest`, asking what to do about files that exist there.
 fn transfer_paths(ctx: &ActionCtx, kind: OpKind, sources: Vec<PathBuf>, dest: PathBuf) {
-    let conflicts: Vec<String> = sources
-        .iter()
-        .filter_map(|s| s.file_name())
-        .filter(|name| dest.join(name).symlink_metadata().is_ok())
-        .map(|name| name.to_string_lossy().into_owned())
-        .collect();
+    let conflicts = core_app::dialogs::find_conflicts(&sources, &dest);
     let win = ctx.window.clone();
     let verify = ctx.state.verify_after_copy.get();
     let queue = ctx.queue();
@@ -1092,35 +897,5 @@ mod tests {
         assert!(!binding_allowed_while_typing(gdk::Key::V, ctrl | gdk::ModifierType::SHIFT_MASK));
         assert!(binding_allowed_while_typing(gdk::Key::n, ctrl));
         assert!(binding_allowed_while_typing(gdk::Key::F8, gdk::ModifierType::SHIFT_MASK));
-    }
-
-    #[test]
-    fn renaming_handles_unchanged_invalid_and_non_utf8_names() {
-        use std::os::unix::ffi::OsStringExt;
-        let dir = std::env::temp_dir().join(format!("mpfm-rename-fn-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        // A file whose name is not valid UTF-8: the dialog shows it lossily.
-        let raw = dir.join(std::ffi::OsString::from_vec(b"bad-\xff-name".to_vec()));
-        std::fs::write(&raw, "x").unwrap();
-        let shown = raw.file_name().unwrap().to_string_lossy().into_owned();
-        assert!(shown.contains('\u{fffd}'));
-        // Pressing OK without editing must leave the file alone.
-        assert_eq!(rename_to(&raw, &shown, &shown), Ok(()));
-        assert!(raw.exists(), "an untouched name must not rename the file");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-
-        // Real renames, and the refusals.
-        std::fs::write(dir.join("a.txt"), "a").unwrap();
-        std::fs::write(dir.join("taken.txt"), "t").unwrap();
-        assert_eq!(rename_to(&dir.join("a.txt"), "a.txt", "b.txt"), Ok(()));
-        assert!(dir.join("b.txt").exists() && !dir.join("a.txt").exists());
-        assert!(rename_to(&dir.join("b.txt"), "b.txt", "taken.txt").is_err());
-        for bad in ["", ".", "..", "x/y", "x\0y"] {
-            assert!(rename_to(&dir.join("b.txt"), "b.txt", bad).is_err(), "{bad:?}");
-        }
-        assert_eq!(std::fs::read_to_string(dir.join("taken.txt")).unwrap(), "t");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

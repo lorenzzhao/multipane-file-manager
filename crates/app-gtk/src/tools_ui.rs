@@ -15,9 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
-fn file_name_of(path: &Path) -> String {
-    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-}
+use core_app::dialogs::file_name_of;
 
 // ---------------------------------------------------------------- viewer
 
@@ -394,15 +392,7 @@ pub fn multi_rename(ctx: &ActionCtx) {
 
 // --------------------------------------------------------------- compare
 
-fn kind_text(kind: compare::DiffKind) -> &'static str {
-    match kind {
-        compare::DiffKind::OnlyLeft => "only left",
-        compare::DiffKind::OnlyRight => "only right",
-        compare::DiffKind::LeftNewer => "left newer",
-        compare::DiffKind::RightNewer => "right newer",
-        compare::DiffKind::Different => "differs",
-    }
-}
+use core_app::dialogs::kind_text;
 
 /// Ctrl+Shift+D: compare the folders of the active pair, then optionally sync.
 pub fn compare_panes(ctx: &ActionCtx) {
@@ -653,23 +643,7 @@ fn verify_sums(ctx: &ActionCtx, sums: PathBuf) {
 // -------------------------------------------------------------- archives
 
 /// "name.tar.gz" -> "name"
-fn archive_stem(name: &str) -> String {
-    let lower = name.to_lowercase();
-    for suffix in [".tar.gz", ".tgz", ".tar", ".zip", ".jar", ".7z"] {
-        if lower.ends_with(suffix) {
-            return name[..name.len() - suffix.len()].to_owned();
-        }
-    }
-    name.to_owned()
-}
-
-/// First of `name`, `name (1)`, `name (2)`, ... that does not exist in `dir`.
-fn unique_dir_name(dir: &Path, name: &str) -> PathBuf {
-    (0u32..)
-        .map(|n| if n == 0 { dir.join(name) } else { dir.join(format!("{name} ({n})")) })
-        .find(|p| std::fs::symlink_metadata(p).is_err())
-        .expect("u32 range exhausted")
-}
+use core_app::dialogs::{archive_stem, unique_dir_name};
 
 /// Ctrl+Shift+P: zip the selection into the other pane's folder.
 pub fn pack(ctx: &ActionCtx) {
@@ -845,23 +819,4 @@ pub fn run_user_action(ctx: &ActionCtx, action: &UserAction) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn archive_stems() {
-        assert_eq!(archive_stem("photos.tar.gz"), "photos");
-        assert_eq!(archive_stem("Photos.TGZ"), "Photos");
-        assert_eq!(archive_stem("a.b.zip"), "a.b");
-        assert_eq!(archive_stem("Backup.7Z"), "Backup");
-        assert_eq!(archive_stem("plain"), "plain");
-    }
-
-    #[test]
-    fn unique_dir_names_skip_existing() {
-        let dir = std::env::temp_dir().join(format!("mpfm-ui-uniq-{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("x")).unwrap();
-        std::fs::create_dir_all(dir.join("x (1)")).unwrap();
-        assert_eq!(unique_dir_name(&dir, "x"), dir.join("x (2)"));
-        assert_eq!(unique_dir_name(&dir, "y"), dir.join("y"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

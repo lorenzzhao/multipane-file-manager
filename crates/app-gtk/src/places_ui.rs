@@ -102,26 +102,7 @@ pub fn mounts_dialog(ctx: &ActionCtx) {
     list.grab_focus();
 }
 
-/// True for addresses that need mounting through GVfs first: servers (sftp://, smb://, ftp://)
-/// and devices on USB (mtp:// for phones, gphoto2:// for cameras).
-pub fn is_server_address(address: &str) -> bool {
-    ["sftp://", "smb://", "ftp://", "mtp://", "gphoto2://"].iter().any(|scheme| address.starts_with(scheme))
-}
-
-/// The address as a URI GIO accepts: spaces (as the address bar shows them, e.g. in
-/// "mtp://phone/Internal shared storage") become %20.
-fn as_uri(address: &str) -> String {
-    address.replace(' ', "%20")
-}
-
-/// True for `smb://host` and `smb://host/`: a server without a share. Such an address cannot be
-/// mounted (and has no local path); it can only be browsed for the list of shares.
-pub fn is_smb_server_root(address: &str) -> bool {
-    address.trim().strip_prefix("smb://").is_some_and(|rest| {
-        let rest = rest.trim_end_matches('/');
-        !rest.is_empty() && !rest.contains('/')
-    })
-}
+use core_app::dialogs::{as_uri, is_server_address, is_smb_server_root};
 
 /// Shows the shares of the SMB server at `address` in the pane, like a folder. Servers that need
 /// a login ask for it first.
@@ -204,26 +185,4 @@ pub fn connect_dialog(ctx: &ActionCtx) {
         "sftp://",
         move |address| connect_to(&window, tab.clone(), &address),
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{as_uri, is_server_address, is_smb_server_root};
-
-    #[test]
-    fn phones_and_cameras_are_mounted_like_servers() {
-        assert!(is_server_address("mtp://Xiaomi_Redmi_Note_8_Pro_abc/"));
-        assert!(is_server_address("gphoto2://Canon_EOS/"));
-        assert!(!is_server_address("/home/user"));
-        assert_eq!(as_uri("mtp://phone/Internal shared storage/DCIM"), "mtp://phone/Internal%20shared%20storage/DCIM");
-    }
-
-    #[test]
-    fn smb_server_without_share_is_recognised() {
-        assert!(is_smb_server_root("smb://server.example"));
-        assert!(is_smb_server_root("smb://server.example/"));
-        assert!(!is_smb_server_root("smb://server.example/share"));
-        assert!(!is_smb_server_root("smb://"));
-        assert!(!is_smb_server_root("sftp://host"));
-    }
 }

@@ -1270,7 +1270,7 @@ impl Tab {
     pub fn open_text(self: &Rc<Self>, text: &str) {
         let Some(window) = self.window() else { return };
         let text = text.to_owned();
-        if crate::places_ui::is_server_address(text.trim()) {
+        if core_app::dialogs::is_server_address(text.trim()) {
             crate::places_ui::connect_to(&window, self.clone(), &text);
             self.view.grab_focus();
             return;

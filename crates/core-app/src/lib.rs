@@ -6,3 +6,5 @@ pub mod history;
 pub mod listing;
 pub mod tabs;
 pub mod tasks;
+pub mod commands;
+pub mod dialogs;
