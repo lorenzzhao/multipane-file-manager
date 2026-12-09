@@ -1,0 +1,12 @@
+[package]
+name = "core-app"
+description = "Toolkit-independent application logic (tabs, history, tasks, commands) for multipane-file-manager front ends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+core-config = { path = "../core-config" }
+core-ops = { path = "../core-ops" }
+core-tools = { path = "../core-tools" }

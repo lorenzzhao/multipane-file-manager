@@ -413,7 +413,7 @@ struct CompletionCycle {
 }
 
 /// A place a tab has shown: a folder, or the share list of a server.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Location {
     Path(PathBuf),
     Server(String),
@@ -440,8 +440,7 @@ pub struct Tab {
     /// `cwd` then still holds the folder shown before and file operations are refused.
     virtual_uri: RefCell<Option<String>>,
     /// Folders visited in this tab (for Back/Forward) and the position in that list.
-    history: RefCell<Vec<Location>>,
-    history_pos: Cell<usize>,
+    history: RefCell<core_app::history::History<Location>>,
     /// True while Back/Forward itself navigates, so that it does not add history entries.
     walking: Cell<bool>,
     /// Called when the history changed (updates the Back/Forward buttons).
@@ -685,8 +684,7 @@ impl Tab {
             parent_row,
             cwd: RefCell::new(start.clone()),
             virtual_uri: RefCell::new(None),
-            history: RefCell::new(vec![Location::Path(start.clone())]),
-            history_pos: Cell::new(0),
+            history: RefCell::new(core_app::history::History::new(Location::Path(start.clone()))),
             walking: Cell::new(false),
             history_changed: RefCell::new(None),
             refocus: Cell::new(false),
@@ -1013,14 +1011,12 @@ impl Tab {
     /// The sort order as stored in the session: "name", "size" or "modified", plus ":desc".
     pub fn sort_key(&self) -> String {
         let (column, descending) = self.sort_by.get();
-        let name = ["name", "size", "modified"].get(column).copied().unwrap_or("name");
-        if descending { format!("{name}:desc") } else { name.to_owned() }
+        core_app::listing::sort_key(column, descending)
     }
 
     /// Applies a sort order written by `sort_key`; anything unknown leaves it unchanged.
     pub fn set_sort_key(&self, key: &str) {
-        let (name, descending) = key.strip_suffix(":desc").map_or((key, false), |n| (n, true));
-        let Some(column) = ["name", "size", "modified"].iter().position(|c| *c == name) else { return };
+        let Some((column, descending)) = core_app::listing::parse_sort_key(key) else { return };
         let order = if descending { gtk::SortType::Descending } else { gtk::SortType::Ascending };
         self.view.sort_by_column(Some(&self.columns[column]), order);
     }
@@ -1613,8 +1609,8 @@ impl Tab {
         let width = self.title.width();
         let lines = self.state.tab_caption_lines.get().max(1);
         let cut = match (self.state.tab_full_path.get(), self.state.tab_caption_ellipsis.get()) {
-            (true, CaptionEllipsis::Start) => crate::caption::Cut::Start,
-            _ => crate::caption::Cut::Middle,
+            (true, CaptionEllipsis::Start) => core_app::caption::Cut::Start,
+            _ => core_app::caption::Cut::Middle,
         };
         let key = (width, self.title.state_flags().bits(), lines, cut as u8);
         if key == self.caption_key.get() {
@@ -1632,7 +1628,7 @@ impl Tab {
             layout.set_text(text);
             layout.pixel_size().0
         };
-        let fitted = crate::caption::fit(&measure, &caption, width - 1, lines as usize, cut);
+        let fitted = core_app::caption::fit(&measure, &caption, width - 1, lines as usize, cut);
         if self.title.text() != fitted {
             self.title.set_text(&fitted);
         }
@@ -1736,18 +1732,7 @@ impl Tab {
         if self.walking.get() {
             return;
         }
-        {
-            let mut history = self.history.borrow_mut();
-            let pos = self.history_pos.get();
-            history.truncate(pos + 1);
-            if history.last() != Some(&place) {
-                history.push(place);
-                if history.len() > 200 {
-                    history.remove(0);
-                }
-            }
-            self.history_pos.set(history.len() - 1);
-        }
+        self.history.borrow_mut().record(place);
         self.notify_history();
     }
 
@@ -1758,19 +1743,17 @@ impl Tab {
     }
 
     pub fn can_go_back(&self) -> bool {
-        self.history_pos.get() > 0
+        self.history.borrow().can_go_back()
     }
 
     pub fn can_go_forward(&self) -> bool {
-        self.history_pos.get() + 1 < self.history.borrow().len()
+        self.history.borrow().can_go_forward()
     }
 
     /// Back (-1) or forward (+1) through the folders this tab has shown.
     pub fn go_history(self: &Rc<Self>, step: isize) {
-        let target = self.history_pos.get() as isize + step;
-        let place = usize::try_from(target).ok().and_then(|i| self.history.borrow().get(i).cloned());
+        let place = self.history.borrow_mut().step(step);
         let Some(place) = place else { return };
-        self.history_pos.set(target as usize);
         self.walking.set(true);
         match place {
             Location::Path(path) => self.navigate(path),
@@ -1938,22 +1921,7 @@ fn style_caption(label: &gtk::Label, state: &AppState) {
     label.set_wrap(false);
 }
 
-/// The text of a tab: the whole address if `full`, else the folder name.
-fn tab_caption(shown: &str, full: bool, windows: bool) -> String {
-    if full { shown.to_owned() } else { folder_name_of(shown, windows) }
-}
-
-/// The last folder name of a shown address (`/a/b` gives `b`, `smb://srv/share` gives `share`;
-/// on Windows also `C:\a\b` gives `b`, `C:\` stays `C:\`).
-fn folder_name_of(shown: &str, windows: bool) -> String {
-    let sep = |c: char| c == '/' || (windows && c == '\\');
-    let trimmed = shown.trim_end_matches(sep);
-    let name = trimmed.rsplit(sep).next().unwrap_or("");
-    if windows && trimmed.len() == 2 && trimmed.ends_with(':') {
-        return format!("{trimmed}\\");
-    }
-    if name.is_empty() || trimmed.ends_with(':') { "/".to_owned() } else { name.to_owned() }
-}
+use core_app::listing::{folder_name_of, tab_caption};
 
 fn tab_title_of(shown: &str) -> String {
     folder_name_of(shown, cfg!(windows))
@@ -1993,22 +1961,8 @@ fn align_header_right(widget: &gtk::Widget, title: &str) {
     }
 }
 
-/// "42 items, 86 GB free" or "3 of 42 selected, 12.4 MB, 86 GB free".
 fn status_text(items: u32, selected: u32, bytes: u64, free: Option<u64>) -> String {
-    let mut parts = Vec::new();
-    if selected > 0 {
-        let mut text = format!("{selected} of {items} selected");
-        if bytes > 0 {
-            text.push_str(&format!(", {}", glib::format_size(bytes)));
-        }
-        parts.push(text);
-    } else {
-        parts.push(format!("{items} item{}", if items == 1 { "" } else { "s" }));
-    }
-    if let Some(free) = free {
-        parts.push(format!("{} free", glib::format_size(free)));
-    }
-    parts.join(", ")
+    core_app::listing::status_text(items, selected, bytes, free, &|n| glib::format_size(n).to_string())
 }
 
 /// A pane: a notebook of tabs. Notebook page index == index in `tabs`.
@@ -2020,21 +1974,11 @@ pub struct Pane {
     end_box: gtk::Box,
     tabs: RefCell<Vec<Rc<Tab>>>,
     /// Recently closed tabs of this pane, newest last (Ctrl+Shift+T brings them back).
-    closed: RefCell<Vec<ClosedTab>>,
+    closed: RefCell<core_app::tabs::ClosedTabs<PathBuf>>,
     state: Rc<AppState>,
 }
 
-/// What is needed to bring back a closed tab.
-struct ClosedTab {
-    dir: PathBuf,
-    index: usize,
-    sort: String,
-    thumbs: bool,
-    preview: bool,
-}
-
-/// How many closed tabs a pane remembers.
-const CLOSED_TABS_KEPT: usize = 20;
+use core_app::tabs::ClosedTab;
 
 impl Pane {
     pub fn new(start: PathBuf, state: Rc<AppState>) -> Rc<Self> {
@@ -2080,7 +2024,7 @@ impl Pane {
         let back_button = flat_button("go-previous-symbolic", "Back in this tab (Alt+Left)");
         let forward_button = flat_button("go-next-symbolic", "Forward in this tab (Alt+Right)");
         let end_box = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        let pane = Rc::new(Pane { root, back_button, forward_button, end_box, tabs: RefCell::new(Vec::new()), closed: RefCell::new(Vec::new()), state });
+        let pane = Rc::new(Pane { root, back_button, forward_button, end_box, tabs: RefCell::new(Vec::new()), closed: RefCell::default(), state });
         pane.add_tab_with_focus(start, false);
         {
             // Dragging a tab to another place keeps `tabs` in the order of the notebook pages.
@@ -2521,23 +2465,19 @@ impl Pane {
 
     /// Closes tab `index` (the last remaining tab is never closed).
     pub fn close_tab_at(&self, index: usize) {
-        if self.tabs.borrow().len() <= 1 || index >= self.tabs.borrow().len() {
+        if !core_app::tabs::can_close_tab(self.tabs.borrow().len(), index) {
             return;
         }
         let had_focus = self.root.focus_child().is_some();
         {
             let tab = self.tabs.borrow()[index].clone();
-            let mut closed = self.closed.borrow_mut();
-            closed.push(ClosedTab {
+            self.closed.borrow_mut().push(ClosedTab {
                 dir: tab.persistent_dir(),
                 index,
                 sort: tab.sort_key(),
                 thumbs: tab.thumbs(),
                 preview: tab.preview(),
             });
-            if closed.len() > CLOSED_TABS_KEPT {
-                closed.remove(0);
-            }
         }
         self.root.remove_page(Some(index as u32));
         self.tabs.borrow_mut().remove(index);
@@ -2580,8 +2520,7 @@ impl Pane {
 
     /// Switches tab by `step` (wraps around).
     pub fn cycle_tab(&self, step: isize) {
-        let len = self.tabs.borrow().len() as isize;
-        let next = (self.current_index() as isize + step).rem_euclid(len);
+        let next = core_app::tabs::cycle_index(self.current_index(), step, self.tabs.borrow().len());
         self.root.set_current_page(Some(next as u32));
         self.current().view.grab_focus();
     }
@@ -4044,24 +3983,14 @@ fn compare_by(a: &glib::Object, b: &glib::Object, column: usize, descending: boo
     else {
         return gtk::Ordering::Equal;
     };
-    let a_dir = is_folder_like(a);
-    let b_dir = is_folder_like(b);
-    let by_name = |a: &gio::FileInfo, b: &gio::FileInfo| a.display_name().to_lowercase().cmp(&b.display_name().to_lowercase());
-    let key = match column {
-        // Folders have no size: they keep the name order.
-        1 if !a_dir && !b_dir => Some(a.size().cmp(&b.size())),
-        2 => Some(a.modification_date_time().map(|t| t.to_unix()).cmp(&b.modification_date_time().map(|t| t.to_unix()))),
-        _ => None,
+    let row = |info: &gio::FileInfo| core_app::listing::Row {
+        folder: is_folder_like(info),
+        name: info.display_name().to_string(),
+        size: info.size(),
+        modified: info.modification_date_time().map(|t| t.to_unix()),
     };
-    let key = match key {
-        Some(order) if descending => order.reverse(),
-        Some(order) => order,
-        None if column == 0 && descending => by_name(a, b).reverse(),
-        None => std::cmp::Ordering::Equal,
-    };
-    b_dir.cmp(&a_dir).then(key).then_with(|| by_name(a, b)).into()
+    core_app::listing::compare_rows(&row(a), &row(b), column, descending).into()
 }
-
 
 /// A folder, or an entry that opens like one (a share in the list of a server).
 fn is_folder_like(info: &gio::FileInfo) -> bool {

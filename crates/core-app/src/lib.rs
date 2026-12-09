@@ -1,0 +1,7 @@
+//! Application logic that does not depend on a GUI toolkit, shared by the front ends
+//! (GTK on the desktop, others later). Nothing here may use gtk, gio or glib.
+
+pub mod caption;
+pub mod history;
+pub mod listing;
+pub mod tabs;
