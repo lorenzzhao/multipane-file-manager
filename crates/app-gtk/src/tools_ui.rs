@@ -7,7 +7,7 @@ use core_config::{expand_command, UserAction};
 use core_ops::{OpError, Progress, Summary};
 use core_tools::{archive, checksum, compare, find, preview, rename};
 use gtk::prelude::*;
-use gtk::{gdk, gio, glib};
+use gtk::{gdk, glib};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -411,17 +411,11 @@ pub fn compare_panes(ctx: &ActionCtx) {
     let right = right_pane.current().cwd.borrow().clone();
     let window = ctx.window.clone();
 
-    let dialog = gtk::AlertDialog::builder()
-        .message("Compare folders")
-        .detail(format!("Left:  {}\nRight: {}", left.display(), right.display()))
-        .build();
-    dialog.set_buttons(&["Cancel", "Size and date", "Content (slow)"]);
-    dialog.set_cancel_button(0);
-    dialog.set_default_button(1);
-    dialog.choose(Some(&ctx.window), gio::Cancellable::NONE, move |answer| {
+    let detail = format!("Left:  {}\nRight: {}", left.display(), right.display());
+    ops_ui::message_dialog(&ctx.window, "Compare folders", &detail, &["Cancel", "Size and date", "Content (slow)"], 1, move |answer| {
         let by_content = match answer {
-            Ok(1) => false,
-            Ok(2) => true,
+            Some(1) => false,
+            Some(2) => true,
             _ => return,
         };
         let found: Arc<Mutex<Vec<compare::Diff>>> = Arc::default();

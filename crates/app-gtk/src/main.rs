@@ -529,6 +529,10 @@ fn perform(action: Action, ctx: &ActionCtx) {
                 return;
             }
             let cwd = src.cwd.borrow().clone();
+            if sources.iter().any(|p| on_gvfs_mount(p)) {
+                // Network shares, phones and cameras have no trash: offer deleting instead.
+                return confirm_delete(ctx, sources, cwd, Some("Network locations have no trash."));
+            }
             ops_ui::run(window, &ctx.queue(), OpKind::Trash, sources, cwd, Conflict::Skip, false);
         }
         Action::Delete => {
@@ -537,26 +541,40 @@ fn perform(action: Action, ctx: &ActionCtx) {
                 return;
             }
             let cwd = src.cwd.borrow().clone();
-            let mut detail: Vec<String> = sources
-                .iter()
-                .take(8)
-                .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
-                .collect();
-            if sources.len() > 8 {
-                detail.push(format!("... and {} more", sources.len() - 8));
-            }
-            let detail = format!("{}\n\nThis cannot be undone.", detail.join("\n"));
-            let win = window.clone();
-            let queue = ctx.queue();
-            ops_ui::confirm(
-                window,
-                &format!("Permanently delete {} item(s)?", sources.len()),
-                &detail,
-                "Delete",
-                move || ops_ui::run(&win, &queue, OpKind::Delete, sources, cwd, Conflict::Skip, false),
-            );
+            confirm_delete(ctx, sources, cwd, None);
         }
     }
+}
+
+/// True for files GVfs shows through its FUSE folder (network shares, phones, cameras).
+fn on_gvfs_mount(path: &std::path::Path) -> bool {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(|dir| PathBuf::from(dir).join("gvfs"))
+        .is_some_and(|gvfs| core_tools::address::is_on_gvfs_mount(path, &gvfs))
+}
+
+/// Asks before deleting `sources` permanently; `why` says why this is not the trash.
+fn confirm_delete(ctx: &ActionCtx, sources: Vec<PathBuf>, cwd: PathBuf, why: Option<&str>) {
+    let window = &ctx.window;
+    let mut detail: Vec<String> = sources
+        .iter()
+        .take(8)
+        .map(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())
+        .collect();
+    if sources.len() > 8 {
+        detail.push(format!("... and {} more", sources.len() - 8));
+    }
+    let why = why.map(|w| format!("{w} ")).unwrap_or_default();
+    let detail = format!("{}\n\n{why}This cannot be undone.", detail.join("\n"));
+    let win = window.clone();
+    let queue = ctx.queue();
+    ops_ui::confirm(
+        window,
+        &format!("Permanently delete {} item(s)?", sources.len()),
+        &detail,
+        "Delete",
+        move || ops_ui::run(&win, &queue, OpKind::Delete, sources, cwd, Conflict::Skip, false),
+    );
 }
 
 fn show_about(window: &gtk::ApplicationWindow) {

@@ -9,6 +9,7 @@ use core_config::{PairSession, PaneSession, Session};
 use core_ops::Conflict;
 use gtk::glib;
 use gtk::prelude::*;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -424,7 +425,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
     {
         // "Copy parent path": the folder of a file, the parent of a folder.
         let (layout, make_ctx, dir) = (layout.clone(), make_ctx.clone(), dir.clone());
-        let text: Rc<std::cell::RefCell<Option<String>>> = Rc::default();
+        let text: Rc<RefCell<Option<String>>> = Rc::default();
         let mut phase = 0;
         let mut ticks = 0;
         steps.push_back(step("copy parent path", 60, move |r| {
@@ -1112,6 +1113,244 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         }));
     }
     {
+        // Many pairs make the rows low: the strip buttons that do not fit go into a "more" menu
+        // instead of spilling over the neighbouring rows.
+        let (layout, dir, window) = (layout.clone(), dir.clone(), window.clone());
+        let mut phase = 0;
+        let mut ticks = 0;
+        let mut start = 0;
+        steps.push_back(step("strip fits low rows", 120, move |r| {
+            ticks += 1;
+            // The headless display draws frames only now and then: lay the window out by hand
+            // (as a frame would), so the rows have their real heights.
+            if let Some(content) = window.child() {
+                let (w, h) = (window.width().max(800), window.height().max(600));
+                content.allocate(w, h, -1, None);
+            }
+            // (overlay height, height the strip needs at least, "more" shown) per pair.
+            let strips = || {
+                (0..layout.pair_count())
+                    .filter_map(|i| {
+                        let outer = layout.row_paned(i)?.parent()?;
+                        let mut child = outer.first_child();
+                        while let Some(c) = child {
+                            child = c.next_sibling();
+                            if c.has_css_class("pair-strip") {
+                                let (min, _, _, _) = c.measure(gtk::Orientation::Vertical, -1);
+                                let more = find_button(&c, "More actions").is_some_and(|b| b.is_visible());
+                                return Some((outer.height(), min, more));
+                            }
+                        }
+                        None
+                    })
+                    .collect::<Vec<_>>()
+            };
+            match phase {
+                0 => {
+                    start = layout.pair_count();
+                    while layout.add_pair_at(layout.pair_count(), dir.clone(), dir.clone()) {}
+                    phase = 1;
+                    ticks = 0;
+                    false
+                }
+                1 => {
+                    // The new rows get their size a little later; folding follows one frame after.
+                    if ticks < 4 {
+                        return false;
+                    }
+                    let shown = strips();
+                    r.check(
+                        "with many pairs every strip fits into its row",
+                        shown.len() > start && shown.iter().all(|&(h, min, _)| min <= h),
+                        || format!("{shown:?}"),
+                    );
+                    r.check("buttons that do not fit are in a \"more\" menu", shown.iter().any(|&(_, _, more)| more), || format!("{shown:?}"));
+                    // The "more" menu offers what was folded away.
+                    let more = (0..layout.pair_count())
+                        .filter_map(|i| layout.row_paned(i)?.parent())
+                        .find_map(|outer| find_button(&outer, "More actions").filter(|b| b.is_visible()));
+                    let mut texts = Vec::new();
+                    if let Some(more) = more {
+                        more.emit_clicked();
+                        let mut child = layout.root.first_child();
+                        while let Some(c) = child {
+                            child = c.next_sibling();
+                            let Ok(p) = c.downcast::<gtk::Popover>() else { continue };
+                            if !p.is_visible() {
+                                continue;
+                            }
+                            let mut item = p.child().and_then(|b| b.first_child());
+                            while let Some(i) = item {
+                                item = i.next_sibling();
+                                if let Ok(b) = i.downcast::<gtk::Button>() {
+                                    texts.push(b.label().unwrap_or_default().to_string());
+                                }
+                            }
+                            p.popdown();
+                        }
+                    }
+                    r.check("the \"more\" menu lists the folded actions", texts.iter().any(|t| t.starts_with("New pair above")), || format!("{texts:?}"));
+                    while layout.pair_count() > start {
+                        layout.close_pair(layout.pair_count() - 1);
+                    }
+                    phase = 2;
+                    ticks = 0;
+                    false
+                }
+                2 => {
+                    // Equal heights again (what a double click on the divider does).
+                    if ticks < 3 {
+                        return false;
+                    }
+                    layout.equalize_now();
+                    phase = 3;
+                    ticks = 0;
+                    false
+                }
+                _ => {
+                    let shown = strips();
+                    if ticks < 4 {
+                        return false;
+                    }
+                    r.check(
+                        "with enough room every strip shows all its buttons again",
+                        shown.iter().all(|&(h, min, more)| !more && min <= h),
+                        || format!("{shown:?}"),
+                    );
+                    true
+                }
+            }
+        }));
+    }
+    {
+        // Right click on the strip: its empty part opens the pair menu, a button opens its own menu.
+        let (layout, state) = (layout.clone(), state.clone());
+        steps.push_back(step("strip button menus", 20, move |r| {
+            let root: gtk::Widget = layout.root.clone().upcast();
+            // Visible menus on the layout, with the texts of their entries.
+            let open_menus = || {
+                let mut out = Vec::new();
+                let mut child = root.first_child();
+                while let Some(c) = child {
+                    child = c.next_sibling();
+                    let Ok(p) = c.downcast::<gtk::Popover>() else { continue };
+                    if !p.is_visible() {
+                        continue;
+                    }
+                    let mut texts = Vec::new();
+                    let mut item = p.child().and_then(|b| b.first_child());
+                    while let Some(i) = item {
+                        item = i.next_sibling();
+                        if let Ok(b) = i.clone().downcast::<gtk::CheckButton>() {
+                            texts.push(format!("[{}] {}", if b.is_active() { "x" } else { " " }, b.label().unwrap_or_default()));
+                        } else if let Ok(b) = i.downcast::<gtk::Button>() {
+                            texts.push(b.label().unwrap_or_default().to_string());
+                        }
+                    }
+                    out.push((p, texts));
+                }
+                out
+            };
+            let close_menus = || {
+                for (p, _) in open_menus() {
+                    p.popdown();
+                }
+            };
+            let secondary = |w: &gtk::Widget, phase: gtk::PropagationPhase| {
+                let controllers = w.observe_controllers();
+                (0..controllers.n_items())
+                    .filter_map(|i| controllers.item(i).and_then(|o| o.downcast::<gtk::GestureClick>().ok()))
+                    .find(|c| c.button() == gtk::gdk::BUTTON_SECONDARY && c.propagation_phase() == phase)
+            };
+            let Some(queue_button) = find_button(&root, "Task queue") else {
+                r.check("the strip has a task queue button", false, String::new);
+                return true;
+            };
+            let strip = queue_button.parent().expect("strip");
+            let Some(strip_click) = secondary(&strip, gtk::PropagationPhase::Capture) else {
+                r.check("the strip has a right-click menu", false, String::new);
+                return true;
+            };
+            let center = |w: &gtk::Widget| w.compute_bounds(&strip).map(|b| ((b.x() + b.width() / 2.0) as f64, (b.y() + b.height() / 2.0) as f64)).unwrap_or_default();
+
+            // On a button: the strip's menu stays closed.
+            let (x, y) = center(queue_button.upcast_ref());
+            strip_click.emit_by_name::<()>("pressed", &[&1i32, &x, &y]);
+            let on_button = open_menus();
+            r.check("right click on a strip button does not open the pair menu", on_button.is_empty(), || format!("{:?}", on_button.iter().map(|m| &m.1).collect::<Vec<_>>()));
+            close_menus();
+
+            // On the empty part (a separator line): the pair menu.
+            let mut child = strip.first_child();
+            let mut separator = None;
+            while let Some(c) = child {
+                child = c.next_sibling();
+                if c.is::<gtk::Separator>() {
+                    separator = Some(c);
+                    break;
+                }
+            }
+            let (x, y) = separator.map(|s| center(&s)).unwrap_or_default();
+            strip_click.emit_by_name::<()>("pressed", &[&1i32, &x, &y]);
+            let menus = open_menus();
+            r.check(
+                "right click on the empty part of the strip opens the pair menu",
+                menus.len() == 1 && menus[0].1.first().is_some_and(|t| t.starts_with("New pair above")),
+                || format!("{:?}", menus.iter().map(|m| &m.1).collect::<Vec<_>>()),
+            );
+            close_menus();
+
+            // The queue button's own menu, with the two settings.
+            let Some(queue_click) = secondary(queue_button.upcast_ref(), gtk::PropagationPhase::Bubble) else {
+                r.check("the task queue button has a right-click menu", false, String::new);
+                return true;
+            };
+            queue_click.emit_by_name::<()>("pressed", &[&1i32, &5.0f64, &5.0f64]);
+            let menus = open_menus();
+            let texts = menus.first().map(|m| m.1.clone()).unwrap_or_default();
+            r.check(
+                "the task queue button's menu shows the queue and its two automatic settings",
+                texts.len() == 3
+                    && texts[0].starts_with("Show the task queue")
+                    && texts[1].ends_with("Hide progress windows automatically")
+                    && texts[2].ends_with("Clear finished tasks automatically"),
+                || format!("{texts:?}"),
+            );
+            // Its check box changes the setting.
+            let before = state.auto_clear_finished.get();
+            if let Some((popover, _)) = menus.first() {
+                let mut item = popover.child().and_then(|b| b.first_child());
+                while let Some(i) = item {
+                    item = i.next_sibling();
+                    if let Ok(check) = i.downcast::<gtk::CheckButton>() {
+                        if check.label().is_some_and(|l| l.starts_with("Clear finished")) {
+                            check.set_active(!check.is_active());
+                        }
+                    }
+                }
+            }
+            let changed = state.auto_clear_finished.get() != before;
+            let _ = state.set_setting("auto_clear_finished", before);
+            r.check("the check box in the queue button's menu changes the setting", changed, String::new);
+            close_menus();
+
+            // The copy buttons offer to verify copies.
+            if let Some(copy) = find_button(&root, "Copy to the right pane") {
+                if let Some(click) = secondary(copy.upcast_ref(), gtk::PropagationPhase::Bubble) {
+                    click.emit_by_name::<()>("pressed", &[&1i32, &5.0f64, &5.0f64]);
+                }
+            }
+            let texts = open_menus().first().map(|m| m.1.clone()).unwrap_or_default();
+            r.check(
+                "a copy button's menu has its copy action and the verify setting",
+                texts.len() == 2 && texts[0].starts_with("Copy to the right pane") && texts[1].contains("Verify copies"),
+                || format!("{texts:?}"),
+            );
+            close_menus();
+            true
+        }));
+    }
+    {
         // Navigating keeps the keyboard focus in the same pane, and a lone tab is still shown as a tab.
         let (layout, window, dir) = (layout.clone(), window.clone(), dir.clone());
         let mut phase = 0;
@@ -1693,6 +1932,177 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             let before = count();
             perform(Action::Copy, &make_ctx(0));
             r.check("copying between two panes showing the same folder says so instead of doing nothing", count() > before, || format!("{before} -> {}", count()));
+            true
+        }));
+    }
+    {
+        // A file renamed (moved) by someone else makes the pane list the folder again; the rows
+        // must not disappear in between (that made the pane blink).
+        let (layout, dir) = (layout.clone(), dir.clone());
+        let mut phase = 0;
+        let fewest: Rc<Cell<u32>> = Rc::new(Cell::new(u32::MAX));
+        let handler: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::default();
+        steps.push_back(step("relisting without blinking", 100, move |r| {
+            let folder = dir.join("blink");
+            let tab = layout.panes()[0].current();
+            let model = tab.view_model();
+            let shows = |name: &str| (0..model.n_items()).any(|i| tab.selection_item_name(i).as_deref() == Some(name));
+            match phase {
+                0 => {
+                    let _ = std::fs::remove_dir_all(&folder);
+                    std::fs::create_dir_all(&folder).unwrap();
+                    for name in ["a.txt", "b.txt", "c.txt"] {
+                        std::fs::write(folder.join(name), name).unwrap();
+                    }
+                    tab.navigate(folder.clone());
+                    phase = 1;
+                    false
+                }
+                1 => {
+                    if !shows("c.txt") {
+                        return false;
+                    }
+                    let fewest = fewest.clone();
+                    *handler.borrow_mut() = Some(model.connect_items_changed(move |m, _, _, _| fewest.set(fewest.get().min(m.n_items()))));
+                    std::fs::rename(folder.join("c.txt"), folder.join("moved.txt")).unwrap();
+                    phase = 2;
+                    false
+                }
+                _ => {
+                    if !shows("moved.txt") || shows("c.txt") {
+                        return false;
+                    }
+                    if let Some(id) = handler.borrow_mut().take() {
+                        model.disconnect(id);
+                    }
+                    // ".." and three files: never fewer than the three files' worth of rows.
+                    r.check("listing a folder again never shows it empty in between", fewest.get() >= 3, || format!("fewest rows: {}", fewest.get()));
+                    tab.go_parent();
+                    let _ = std::fs::remove_dir_all(&folder);
+                    true
+                }
+            }
+        }));
+    }
+    {
+        // Network shares (GVfs) have no trash: "Move to trash" there asks to delete permanently
+        // instead of failing with "No such file or directory". A plain folder where GVfs shows a
+        // share stands in for one (the test's runtime folder is private).
+        let (layout, make_ctx) = (layout.clone(), make_ctx.clone());
+        let mut phase = 0;
+        let share = std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("gvfs").join("smb-share:server=test,share=files"));
+        steps.push_back(step("trash on a network share", 80, move |r| {
+            let Some(share) = share.clone() else {
+                r.check("XDG_RUNTIME_DIR is set for the network share test", false, String::new);
+                return true;
+            };
+            let tab = layout.panes()[0].current();
+            let file = share.join("old.txt");
+            let dialog = || {
+                gtk::Window::list_toplevels()
+                    .into_iter()
+                    .filter_map(|w| w.downcast::<gtk::Window>().ok())
+                    .find(|w| w.title().is_some_and(|t| t.starts_with("Permanently delete")))
+            };
+            match phase {
+                0 => {
+                    let _ = fs::create_dir_all(&share);
+                    fs::write(&file, "x").unwrap();
+                    tab.navigate(share.clone());
+                    phase = 1;
+                    false
+                }
+                1 => {
+                    // The listing arrives asynchronously.
+                    tab.select_for_test("old.txt");
+                    if tab.selected_paths() != vec![file.clone()] {
+                        return false;
+                    }
+                    perform(Action::Trash, &make_ctx(0));
+                    phase = 2;
+                    false
+                }
+                2 => {
+                    let Some(dialog) = dialog() else { return false };
+                    let mut texts = Vec::new();
+                    let mut delete = None;
+                    let mut queue: VecDeque<gtk::Widget> = dialog.child().into_iter().collect();
+                    while let Some(w) = queue.pop_front() {
+                        if let Ok(label) = w.clone().downcast::<gtk::Label>() {
+                            texts.push(label.text().to_string());
+                        }
+                        if let Ok(button) = w.clone().downcast::<gtk::Button>() {
+                            if button.label().is_some_and(|l| l == "Delete") {
+                                delete = Some(button);
+                            }
+                        }
+                        let mut child = w.first_child();
+                        while let Some(c) = child {
+                            child = c.next_sibling();
+                            queue.push_back(c);
+                        }
+                    }
+                    r.check(
+                        "'Move to trash' on a network share asks to delete permanently and says why",
+                        texts.iter().any(|t| t.contains("old.txt") && t.contains("no trash")) && file.exists(),
+                        || format!("{texts:?} file still there: {}", file.exists()),
+                    );
+                    match delete {
+                        Some(delete) => delete.emit_clicked(),
+                        None => dialog.destroy(),
+                    }
+                    phase = 3;
+                    false
+                }
+                _ => {
+                    if file.exists() {
+                        return false;
+                    }
+                    r.check("after confirming, the file on the share is deleted", true, String::new);
+                    tab.go_parent();
+                    let _ = fs::remove_dir_all(&share);
+                    true
+                }
+            }
+        }));
+    }
+    {
+        // The text of a message can be selected (and so copied).
+        let window = window.clone();
+        let mut opened = false;
+        steps.push_back(step("selectable messages", 60, move |r| {
+            fn widgets(root: &gtk::Widget, out: &mut Vec<gtk::Widget>) {
+                let mut child = root.first_child();
+                while let Some(w) = child {
+                    out.push(w.clone());
+                    widgets(&w, out);
+                    child = w.next_sibling();
+                }
+            }
+            let detail = "Error opening mtp://phone/: copy me";
+            if !opened {
+                crate::ops_ui::show_error(&window, detail);
+                opened = true;
+                return false;
+            }
+            let dialog = gtk::Window::list_toplevels()
+                .into_iter()
+                .filter_map(|w| w.downcast::<gtk::Window>().ok())
+                .find(|w| w.title().is_some_and(|t| t == "Operation failed"));
+            let Some(dialog) = dialog else { return false };
+            // The content only, not the title bar.
+            let mut all = Vec::new();
+            if let Some(content) = dialog.child() {
+                widgets(&content, &mut all);
+            }
+            let labels: Vec<gtk::Label> = all.iter().filter_map(|w| w.clone().downcast::<gtk::Label>().ok()).filter(|l| !l.parent().is_some_and(|p| p.is::<gtk::Button>())).collect();
+            let texts_ok = labels.iter().any(|l| l.text() == detail) && labels.iter().all(|l| l.is_selectable());
+            r.check("the text of an error message can be selected", texts_ok, || {
+                labels.iter().map(|l| format!("{:?} selectable={}", l.text(), l.is_selectable())).collect::<Vec<_>>().join(", ")
+            });
+            let copy = all.iter().filter_map(|w| w.clone().downcast::<gtk::Button>().ok()).any(|b| b.label().is_some_and(|l| l == "Copy"));
+            r.check("an error message has no Copy button", !copy, String::new);
+            dialog.destroy();
             true
         }));
     }

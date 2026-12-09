@@ -5,7 +5,7 @@
 
 use core_ops::{Conflict, OpError, Options, Progress, Summary};
 use gtk::prelude::*;
-use gtk::{gio, glib};
+use gtk::glib;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::rc::Rc;
@@ -254,14 +254,83 @@ pub fn close_on_escape(window: &gtk::Window) {
     window.add_controller(keys);
 }
 
+/// A message with buttons; its text can be selected and copied (Ctrl+C or the right-click menu).
+/// `on_answer` gets the index of the button that was clicked, or `None` if the window was closed
+/// (Escape, the close button). The window title is `message`.
+pub fn message_dialog(
+    window: &gtk::ApplicationWindow,
+    message: &str,
+    detail: &str,
+    buttons: &[&str],
+    default: usize,
+    on_answer: impl FnOnce(Option<usize>) + 'static,
+) {
+    let dialog = dialog_window(window, message, 420, 0, true);
+    dialog.set_resizable(false);
+    let vbox = padded_box(10);
+    let heading = gtk::Label::new(Some(message));
+    heading.add_css_class("title-4");
+    heading.set_wrap(true);
+    heading.set_max_width_chars(60);
+    heading.set_xalign(0.0);
+    heading.set_selectable(true);
+    vbox.append(&heading);
+    if !detail.is_empty() {
+        let body = gtk::Label::new(Some(detail));
+        body.set_wrap(true);
+        body.set_wrap_mode(gtk::pango::WrapMode::WordChar);
+        body.set_max_width_chars(60);
+        body.set_xalign(0.0);
+        body.set_selectable(true);
+        vbox.append(&body);
+    }
+    let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    row.set_margin_top(6);
+    row.set_halign(gtk::Align::End);
+    let answer: Rc<std::cell::RefCell<Option<Box<dyn FnOnce(Option<usize>)>>>> = Rc::new(std::cell::RefCell::new(Some(Box::new(on_answer))));
+    let mut default_button = None;
+    for (index, title) in buttons.iter().enumerate() {
+        let button = gtk::Button::with_label(title);
+        if index == default {
+            default_button = Some(button.clone());
+        }
+        let (dialog, answer) = (dialog.clone(), answer.clone());
+        button.connect_clicked(move |_| {
+            let callback = answer.borrow_mut().take();
+            dialog.destroy();
+            if let Some(callback) = callback {
+                callback(Some(index));
+            }
+        });
+        row.append(&button);
+    }
+    vbox.append(&row);
+    dialog.set_child(Some(&vbox));
+    {
+        // Closed without a button (Escape, window close, parent gone): no answer.
+        let answer = answer.clone();
+        dialog.connect_destroy(move |_| {
+            let callback = answer.borrow_mut().take();
+            if let Some(callback) = callback {
+                callback(None);
+            }
+        });
+    }
+    close_on_escape(&dialog);
+    dialog.set_default_widget(default_button.as_ref());
+    dialog.present();
+    // The focus starts on a button, not in a text (which would select all of it).
+    if let Some(button) = default_button {
+        button.grab_focus();
+    }
+}
+
 pub fn show_error(window: &gtk::ApplicationWindow, detail: &str) {
-    let dialog = gtk::AlertDialog::builder().message("Operation failed").detail(detail).build();
-    dialog.show(Some(window));
+    message_dialog(window, "Operation failed", detail, &["Close"], 0, |_| {});
 }
 
 pub fn show_info(window: &gtk::ApplicationWindow, message: &str, detail: &str) {
-    let dialog = gtk::AlertDialog::builder().message(message).detail(detail).build();
-    dialog.show(Some(window));
+    message_dialog(window, message, detail, &["Close"], 0, |_| {});
 }
 
 /// Asks for confirmation; `on_ok` runs only if the user picks `ok_label`.
@@ -272,12 +341,8 @@ pub fn confirm(
     ok_label: &str,
     on_ok: impl FnOnce() + 'static,
 ) {
-    let dialog = gtk::AlertDialog::builder().message(message).detail(detail).build();
-    dialog.set_buttons(&["Cancel", ok_label]);
-    dialog.set_cancel_button(0);
-    dialog.set_default_button(0);
-    dialog.choose(Some(window), gio::Cancellable::NONE, move |answer| {
-        if let Ok(1) = answer {
+    message_dialog(window, message, detail, &["Cancel", ok_label], 0, move |answer| {
+        if answer == Some(1) {
             on_ok();
         }
     });
@@ -294,17 +359,11 @@ pub fn choose_conflict(
     if names.len() > shown.len() {
         detail.push_str(&format!("\n... and {} more", names.len() - shown.len()));
     }
-    let dialog = gtk::AlertDialog::builder()
-        .message(format!("{} item(s) already exist in the destination", names.len()))
-        .detail(detail)
-        .build();
-    dialog.set_buttons(&["Cancel", "Skip", "Keep both", "Overwrite"]);
-    dialog.set_cancel_button(0);
-    dialog.set_default_button(1);
-    dialog.choose(Some(window), gio::Cancellable::NONE, move |answer| match answer {
-        Ok(1) => on_choice(Conflict::Skip),
-        Ok(2) => on_choice(Conflict::KeepBoth),
-        Ok(3) => on_choice(Conflict::Overwrite),
+    let message = format!("{} item(s) already exist in the destination", names.len());
+    message_dialog(window, &message, &detail, &["Cancel", "Skip", "Keep both", "Overwrite"], 1, move |answer| match answer {
+        Some(1) => on_choice(Conflict::Skip),
+        Some(2) => on_choice(Conflict::KeepBoth),
+        Some(3) => on_choice(Conflict::Overwrite),
         _ => {}
     });
 }

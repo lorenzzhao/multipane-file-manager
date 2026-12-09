@@ -152,6 +152,13 @@ fn gvfs_location(path: &Path) -> Option<(String, String, bool)> {
     Some((base, rest, kind == "smb-share"))
 }
 
+/// True if `path` is inside a location GVfs shows through its FUSE folder `gvfs_dir` (network
+/// shares, phones, cameras). Such locations have no trash: GVfs offers none, and the FUSE folder
+/// cannot hold a `.Trash-<uid>` folder.
+pub fn is_on_gvfs_mount(path: &Path, gvfs_dir: &Path) -> bool {
+    path.strip_prefix(gvfs_dir).is_ok_and(|rest| rest.components().next().is_some())
+}
+
 /// The address of share `name` on the server listed at `server` (`smb://server/`). Built by
 /// hand: GVfs' `File::child` on a server address answers `smb://server/._name`.
 pub fn smb_share_uri(server: &str, name: &str) -> String {
@@ -340,6 +347,11 @@ mod tests {
         assert_eq!(gvfs_uri_fuse_path("gphoto2://Cam/", g).unwrap(), Path::new("/run/user/1000/gvfs/gphoto2:host=Cam"));
         assert_eq!(gvfs_uri_fuse_path("smb://nas/archive", g), smb_uri_fuse_path("smb://nas/archive", g));
         assert_eq!(gvfs_uri_fuse_path("sftp://host/x", g), None);
+        assert!(is_on_gvfs_mount(Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=lolle/a.txt"), g));
+        assert!(is_on_gvfs_mount(Path::new("/run/user/1000/gvfs/mtp:host=Phone/DCIM"), g));
+        assert!(!is_on_gvfs_mount(g, g));
+        assert!(!is_on_gvfs_mount(Path::new("/home/user/a.txt"), g));
+        assert!(!is_on_gvfs_mount(Path::new("/run/user/1000/gvfsx/a"), g));
         assert_eq!(smb_uri_fuse_path("smb://nas/archive", g).unwrap(), Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=archive"));
         assert_eq!(smb_uri_fuse_path("smb://nas/lolle/a%20b/c", g).unwrap(), Path::new("/run/user/1000/gvfs/smb-share:server=nas,share=lolle/a b/c"));
         assert!(smb_uri_fuse_path("smb://nas/", g).is_none());

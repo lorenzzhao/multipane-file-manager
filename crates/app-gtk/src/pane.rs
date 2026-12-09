@@ -427,6 +427,9 @@ pub struct Tab {
     /// Editable path bar: Enter opens the typed folder, Esc restores it.
     pub address: gtk::Entry,
     list: gtk::DirectoryList,
+    /// Filters `list`; while the folder is listed again it filters a copy of the old rows
+    /// instead, so the view never shows an empty list in between (see `reload_listing`).
+    filtered: gtk::FilterListModel,
     filter: gtk::CustomFilter,
     filter_entry: gtk::SearchEntry,
     selection: gtk::MultiSelection,
@@ -526,7 +529,7 @@ impl Tab {
                 compare_by(a, b, column, descending)
             })
         };
-        let sorted = gtk::SortListModel::new(Some(filtered), Some(sorter.clone()));
+        let sorted = gtk::SortListModel::new(Some(filtered.clone()), Some(sorter.clone()));
         let parent_row = gio::ListStore::new::<gio::FileInfo>();
         let parts = gio::ListStore::new::<gio::ListModel>();
         parts.append(&parent_row);
@@ -675,6 +678,7 @@ impl Tab {
             view,
             address,
             list,
+            filtered,
             filter,
             filter_entry,
             selection,
@@ -1485,6 +1489,11 @@ impl Tab {
         self.select_names(&selected);
     }
 
+    /// The model the view shows (for tests).
+    pub fn view_model(&self) -> gtk::MultiSelection {
+        self.selection.clone()
+    }
+
     /// Names of the selected rows, to select them again after the list was rebuilt.
     fn selected_names(&self) -> HashSet<String> {
         (0..self.selection.n_items())
@@ -1507,11 +1516,24 @@ impl Tab {
         }
     }
 
-    /// Lists the folder again and selects what was selected before.
+    /// Lists the folder again and selects what was selected before. Until the new listing is
+    /// complete the view shows a copy of the old rows, then it switches over in one step (an
+    /// empty list in between would make the pane blink).
     fn reload_listing(self: &Rc<Self>) {
         let had_focus = self.list_has_focus();
         let selected = self.selected_names();
         let scroll = self.view.vadjustment().map_or(0.0, |a| a.value());
+        let snapshot = gio::ListStore::new::<gio::FileInfo>();
+        {
+            let model = self.list.upcast_ref::<gio::ListModel>();
+            let rows: Vec<glib::Object> = (0..model.n_items()).filter_map(|i| model.item(i)).collect();
+            snapshot.splice(0, 0, &rows);
+        }
+        self.filtered.set_model(Some(&snapshot));
+        self.select_names(&selected);
+        if let Some(adjustment) = self.view.vadjustment() {
+            adjustment.set_value(scroll);
+        }
         let file = gio::File::for_path(core_tools::address::listing_path(&self.cwd.borrow()));
         self.list.set_file(None::<&gio::File>);
         self.list.set_file(Some(&file));
@@ -1524,6 +1546,8 @@ impl Tab {
                 return;
             }
             if let Some(tab) = weak.upgrade() {
+                // Back to the live listing, in one step.
+                tab.filtered.set_model(Some(&tab.list));
                 tab.select_names(&selected);
                 // The rows exist after the next layout pass.
                 let weak = Rc::downgrade(&tab);
@@ -1691,6 +1715,7 @@ impl Tab {
         let had_focus = self.list_has_focus();
         self.list.set_monitored(false);
         *self.fs_monitor.borrow_mut() = None;
+        self.filtered.set_model(Some(&self.list));
         self.list.set_file(Some(&gio::File::for_uri(&uri)));
         self.address.set_text(&uri);
         self.address.set_position(-1);
@@ -1759,6 +1784,7 @@ impl Tab {
         let had_focus = self.list_has_focus();
         *self.virtual_uri.borrow_mut() = None;
         self.list.set_monitored(true);
+        self.filtered.set_model(Some(&self.list));
         self.list.set_file(Some(&gio::File::for_path(core_tools::address::listing_path(&target))));
         self.address.set_text(&core_tools::address::display_address(&target));
         self.address.set_position(-1);
@@ -2613,6 +2639,104 @@ impl PairOpen {
     }
 }
 
+/// An entry of a right-click menu on the sash strip.
+#[derive(Clone)]
+enum MenuEntry {
+    /// Runs on the pair of the strip.
+    Action(&'static str, fn(&Rc<Layout>, usize)),
+    /// "Close this pair of panes", unavailable for the last pair.
+    ClosePair,
+    /// A check box for a yes/no setting (by its key in settings.toml).
+    Setting(&'static str, &'static str),
+    /// Marks a separator line of the strip (never shown in a menu).
+    Separator,
+}
+
+/// Fits the button strip of a pair into the height of its row: what does not fit goes into a
+/// "more" menu, the least used buttons first (see `pair_strip`).
+struct StripFit {
+    /// The strip's buttons and lines, the order of folding (lines: 0, fold with the first) and
+    /// their entry in the "more" menu.
+    items: Vec<(gtk::Widget, u8, MenuEntry)>,
+    more: gtk::Button,
+    /// Natural height of each item, measured while it was shown.
+    heights: RefCell<Vec<i32>>,
+    /// The row height the strip was last fitted for.
+    height: Cell<i32>,
+    spacing: i32,
+}
+
+impl StripFit {
+    /// Called on every allocation of the row: refits after it if the height changed.
+    fn request(self: &Rc<Self>, overlay: &gtk::Overlay) {
+        let height = overlay.height();
+        if height <= 1 || self.height.replace(height) == height {
+            return;
+        }
+        // Default priority: an idle callback can wait a long time while frames keep coming.
+        let (fit, overlay) = (self.clone(), overlay.downgrade());
+        glib::timeout_add_local_once(Duration::ZERO, move || {
+            if fit.height.get() == height {
+                fit.apply(height);
+                if let Some(overlay) = overlay.upgrade() {
+                    overlay.queue_allocate();
+                }
+            }
+        });
+    }
+
+    fn natural(widget: &gtk::Widget) -> i32 {
+        widget.measure(gtk::Orientation::Vertical, -1).1
+    }
+
+    /// Shows the items that fit into `available` pixels, and "more" if any had to go.
+    fn apply(&self, available: i32) {
+        {
+            let mut heights = self.heights.borrow_mut();
+            heights.resize(self.items.len(), 0);
+            for (i, (widget, _, _)) in self.items.iter().enumerate() {
+                if widget.is_visible() {
+                    heights[i] = heights[i].max(Self::natural(widget));
+                }
+            }
+        }
+        let heights = self.heights.borrow();
+        let button_height = heights.iter().copied().max().unwrap_or(0);
+        let total = |shown: &dyn Fn(usize) -> bool, more: bool| {
+            let mut sum = 0;
+            let mut count = 0;
+            for i in (0..self.items.len()).filter(|&i| shown(i)) {
+                sum += heights[i];
+                count += 1;
+            }
+            if more {
+                sum += button_height;
+                count += 1;
+            }
+            sum + self.spacing * (count - 1).max(0)
+        };
+        // Everything, if it fits.
+        let mut limit = 0u8;
+        let mut folding = false;
+        if total(&|_| true, false) > available {
+            folding = true;
+            // Lines go first, then the buttons, the least used first.
+            limit = 1;
+            while limit < u8::MAX {
+                let shown = |i: usize| self.items[i].1 > limit;
+                if total(&shown, true) <= available || !self.items.iter().any(|item| item.1 > limit) {
+                    break;
+                }
+                limit += 1;
+            }
+        }
+        for (widget, fold, _) in &self.items {
+            widget.set_visible(!folding || *fold > limit);
+        }
+        self.more.set_visible(folding);
+    }
+}
+
 const PAIR_ABOVE: &str = "New pair above (copies these folders)";
 const PAIR_BELOW: &str = "New pair below (copies these folders)";
 const PAIR_CLOSE: &str = "Close this pair of panes";
@@ -2935,7 +3059,7 @@ impl Layout {
         row.set_vexpand(true);
         // Double click on the sash: back to 50:50.
         add_sash_reset(&row, |paned| paned.set_position(half_position(paned.width())));
-        let (strip, queue_button, bookmarks_button) = self.pair_strip(&row);
+        let (strip, queue_button, bookmarks_button, fit) = self.pair_strip(&row);
         let queue = TaskQueue::new(self.state.clone());
         {
             // The button shows when tasks are active.
@@ -2971,6 +3095,9 @@ impl Layout {
             let (a, b) = (paned.start_child()?.compute_bounds(overlay)?, paned.end_child()?.compute_bounds(overlay)?);
             let gap_x = (a.x() + a.width()) as i32;
             let gap = ((b.x() as i32) - gap_x).max(0);
+            // Too low for every button: some fold into the "more" menu (applied after this
+            // allocation, which then runs again).
+            fit.request(overlay);
             let (_, natural, _, _) = widget.measure(gtk::Orientation::Vertical, gap.max(1));
             let height = natural.min(overlay.height()).max(1);
             Some(gdk::Rectangle::new(gap_x, (overlay.height() - height) / 2, gap, height))
@@ -2980,7 +3107,7 @@ impl Layout {
 
     /// The buttons on the sash of a pair: copy and move in both directions, a new pair above or
     /// below, and closing the pair. They never take the keyboard focus, so Tab keeps cycling panes.
-    fn pair_strip(self: &Rc<Self>, row: &gtk::Paned) -> (gtk::Box, gtk::Button, gtk::MenuButton) {
+    fn pair_strip(self: &Rc<Self>, row: &gtk::Paned) -> (gtk::Box, gtk::Button, gtk::MenuButton, Rc<StripFit>) {
         let strip = gtk::Box::new(gtk::Orientation::Vertical, 2);
         strip.add_css_class("pair-strip");
         strip.set_valign(gtk::Align::Center);
@@ -3001,25 +3128,99 @@ impl Layout {
             strip.append(&b);
             b
         };
-        let wire = |b: &gtk::Button, f: fn(&Rc<Layout>, usize)| self.connect_pair_action(row, b, f);
-        wire(&button(&["edit-copy-symbolic", "go-next-symbolic"], "Copy to the right pane (F5)"), |l, i| l.pair_transfer(i, 0, "copy"));
-        wire(&button(&["go-previous-symbolic", "edit-copy-symbolic"], "Copy to the left pane (F5)"), |l, i| l.pair_transfer(i, 1, "copy"));
-        wire(&button(&["go-jump-symbolic", "go-next-symbolic"], "Move to the right pane (F6)"), |l, i| l.pair_transfer(i, 0, "move"));
-        wire(&button(&["go-previous-symbolic", "go-jump-symbolic"], "Move to the left pane (F6)"), |l, i| l.pair_transfer(i, 1, "move"));
+        // Click: the action. Right click: a menu with the action and what belongs to it.
+        // `items`: what folds into the "more" menu when the row is too low for the whole strip,
+        // with the order of folding (lowest first) and the entry it gets in that menu.
+        let items: RefCell<Vec<(gtk::Widget, u8, MenuEntry)>> = RefCell::default();
+        let wire = |b: &gtk::Button, f: fn(&Rc<Layout>, usize), menu: Vec<MenuEntry>, fold: u8| {
+            self.connect_pair_action(row, b, f);
+            if let Some(first) = menu.first() {
+                items.borrow_mut().push((b.clone().upcast(), fold, first.clone()));
+            }
+            self.add_button_menu(row, b.upcast_ref(), menu);
+        };
+        let separator = || {
+            let line = gtk::Separator::new(gtk::Orientation::Horizontal);
+            strip.append(&line);
+            items.borrow_mut().push((line.upcast(), 0, MenuEntry::Separator));
+        };
+        let verify = || MenuEntry::Setting("Verify copies (read every copied file again)", "verify_after_copy");
+        wire(
+            &button(&["edit-copy-symbolic", "go-next-symbolic"], "Copy to the right pane (F5)"),
+            |l, i| l.pair_transfer(i, 0, "copy"),
+            vec![MenuEntry::Action("Copy to the right pane (F5)", |l, i| l.pair_transfer(i, 0, "copy")), verify()],
+            4,
+        );
+        wire(
+            &button(&["go-previous-symbolic", "edit-copy-symbolic"], "Copy to the left pane (F5)"),
+            |l, i| l.pair_transfer(i, 1, "copy"),
+            vec![MenuEntry::Action("Copy to the left pane (F5)", |l, i| l.pair_transfer(i, 1, "copy")), verify()],
+            4,
+        );
+        wire(
+            &button(&["go-jump-symbolic", "go-next-symbolic"], "Move to the right pane (F6)"),
+            |l, i| l.pair_transfer(i, 0, "move"),
+            vec![MenuEntry::Action("Move to the right pane (F6)", |l, i| l.pair_transfer(i, 0, "move"))],
+            3,
+        );
+        wire(
+            &button(&["go-previous-symbolic", "go-jump-symbolic"], "Move to the left pane (F6)"),
+            |l, i| l.pair_transfer(i, 1, "move"),
+            vec![MenuEntry::Action("Move to the left pane (F6)", |l, i| l.pair_transfer(i, 1, "move"))],
+            3,
+        );
         // Sections, each ended by a line: copy and move; the pair itself (new above/below, close);
         // queue and bookmarks.
-        strip.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        wire(&button(&["list-add-symbolic", "go-up-symbolic"], PAIR_ABOVE), |l, i| l.pair_add(i, true));
-        wire(&button(&["list-add-symbolic", "go-down-symbolic"], PAIR_BELOW), |l, i| l.pair_add(i, false));
-        wire(&button(&["window-close-symbolic"], PAIR_CLOSE), |l, i| l.pair_close(i));
-        strip.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+        separator();
+        wire(&button(&["list-add-symbolic", "go-up-symbolic"], PAIR_ABOVE), |l, i| l.pair_add(i, true), vec![MenuEntry::Action(PAIR_ABOVE, |l, i| l.pair_add(i, true))], 1);
+        wire(&button(&["list-add-symbolic", "go-down-symbolic"], PAIR_BELOW), |l, i| l.pair_add(i, false), vec![MenuEntry::Action(PAIR_BELOW, |l, i| l.pair_add(i, false))], 1);
+        wire(&button(&["window-close-symbolic"], PAIR_CLOSE), |l, i| l.pair_close(i), vec![MenuEntry::ClosePair], 1);
+        separator();
         let queue_button = button(&["view-list-symbolic"], "Task queue (Ctrl+Shift+Q)");
-        wire(&queue_button, |l, i| l.pair_queue(i));
+        wire(
+            &queue_button,
+            |l, i| l.pair_queue(i),
+            vec![
+                MenuEntry::Action("Show the task queue (Ctrl+Shift+Q)", |l, i| l.pair_queue(i)),
+                MenuEntry::Setting("Hide progress windows automatically", "auto_hide_progress"),
+                MenuEntry::Setting("Clear finished tasks automatically", "auto_clear_finished"),
+            ],
+            5,
+        );
         let bookmarks_button = self.pair_bookmarks_button(row);
         strip.append(&bookmarks_button);
-        // Right click on the strip: the same pair actions as a menu.
+        let bookmark_entries = vec![
+            MenuEntry::Action("Show pane pair bookmarks (Ctrl+Shift+B)", |l, i| l.show_pair_bookmarks(i)),
+            MenuEntry::Action("Bookmark these two folders...", |l, i| {
+                let row = l.rows.borrow().get(i).map(|p| p.row.clone());
+                if let Some(row) = row {
+                    l.bookmark_pair(&row);
+                }
+            }),
+            MenuEntry::Action("Manage bookmarks...", |l, i| {
+                if let Some(window) = l.window() {
+                    crate::bookmarks_ui::manager(&ActionCtx::new(window, l, &l.state, i * 2));
+                }
+            }),
+        ];
+        items.borrow_mut().push((bookmarks_button.clone().upcast(), 2, bookmark_entries[0].clone()));
+        self.add_button_menu(row, bookmarks_button.upcast_ref(), bookmark_entries);
+        // Shown instead of the buttons that do not fit.
+        let more = button(&["view-more-symbolic"], "More actions of this pair");
+        more.set_visible(false);
+        {
+            let (weak_layout, weak_row, fold) = (Rc::downgrade(self), row.downgrade(), Rc::new(items.borrow().clone()));
+            more.connect_clicked(move |button| {
+                let (Some(layout), Some(row)) = (weak_layout.upgrade(), weak_row.upgrade()) else { return };
+                let entries: Vec<MenuEntry> = fold.iter().filter(|(w, _, e)| !w.is_visible() && !matches!(e, MenuEntry::Separator)).map(|(_, _, e)| e.clone()).collect();
+                let (x, y) = (button.width() as f64 / 2.0, button.height() as f64 / 2.0);
+                layout.popup_menu(&row, button.upcast_ref(), x, y, &entries);
+            });
+        }
+        // Right click on the empty part of the strip: the pair menu (the buttons have their own).
         self.add_pair_menu_gesture(row, strip.upcast_ref(), false);
-        (strip, queue_button, bookmarks_button)
+        let fit = Rc::new(StripFit { items: items.into_inner(), more, heights: RefCell::default(), height: Cell::new(-1), spacing: strip.spacing() });
+        (strip, queue_button, bookmarks_button, fit)
     }
 
     /// The star on the sash: a menu of the pane pair bookmarks.
@@ -3280,6 +3481,13 @@ impl Layout {
             if check_sash && !is_on_sash(&row, x, y) {
                 return;
             }
+            // A button of the strip opens its own menu.
+            let on_button = anchor
+                .pick(x, y, gtk::PickFlags::DEFAULT)
+                .is_some_and(|w| w.is::<gtk::Button>() || w.is::<gtk::MenuButton>() || w.ancestor(gtk::Button::static_type()).is_some_and(|b| b.is_ancestor(&anchor)));
+            if !check_sash && on_button {
+                return;
+            }
             gesture.set_state(gtk::EventSequenceState::Claimed);
             layout.pair_menu(&row, &anchor, x, y);
         });
@@ -3288,6 +3496,26 @@ impl Layout {
 
     /// The menu for the pair of `row`, opened at (x, y) of `anchor`.
     pub fn pair_menu(self: &Rc<Self>, row: &gtk::Paned, anchor: &gtk::Widget, x: f64, y: f64) {
+        let entries = vec![MenuEntry::Action(PAIR_ABOVE, |l, i| l.pair_add(i, true)), MenuEntry::Action(PAIR_BELOW, |l, i| l.pair_add(i, false)), MenuEntry::ClosePair];
+        self.popup_menu(row, anchor, x, y, &entries);
+    }
+
+    /// Right click on `widget` (a button of the strip of `row`) opens a menu of `entries`.
+    fn add_button_menu(self: &Rc<Self>, row: &gtk::Paned, widget: &gtk::Widget, entries: Vec<MenuEntry>) {
+        let click = gtk::GestureClick::new();
+        click.set_button(gdk::BUTTON_SECONDARY);
+        let (weak_layout, weak_row) = (Rc::downgrade(self), row.downgrade());
+        click.connect_pressed(move |gesture, _, x, y| {
+            let (Some(layout), Some(row), Some(anchor)) = (weak_layout.upgrade(), weak_row.upgrade(), gesture.widget()) else { return };
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+            layout.popup_menu(&row, &anchor, x, y, &entries);
+        });
+        widget.add_controller(click);
+    }
+
+    /// A menu for the pair of `row` at (x, y) of `anchor`: actions run on that pair, settings are
+    /// check boxes that change the setting at once.
+    fn popup_menu(self: &Rc<Self>, row: &gtk::Paned, anchor: &gtk::Widget, x: f64, y: f64, entries: &[MenuEntry]) {
         // Parented to the layout, which outlives every pair (a pair may be closed by the menu).
         let popover = gtk::Popover::new();
         popover.set_parent(&self.root);
@@ -3296,22 +3524,35 @@ impl Layout {
         let at = at.map_or((x as i32, y as i32), |p| (p.x() as i32, p.y() as i32));
         popover.set_pointing_to(Some(&gdk::Rectangle::new(at.0, at.1, 1, 1)));
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        let entries: [(&str, bool, fn(&Rc<Layout>, usize)); 3] = [
-            (PAIR_ABOVE, true, |l, i| l.pair_add(i, true)),
-            (PAIR_BELOW, true, |l, i| l.pair_add(i, false)),
-            (PAIR_CLOSE, self.rows.borrow().len() > 1, |l, i| l.pair_close(i)),
-        ];
-        for (title, enabled, action) in entries {
-            let item = gtk::Button::with_label(title);
-            item.add_css_class("flat");
-            item.set_sensitive(enabled);
-            if let Some(label) = item.child().and_downcast::<gtk::Label>() {
-                label.set_xalign(0.0);
+        let mut had_setting = false;
+        for entry in entries {
+            match *entry {
+                MenuEntry::Action(title, action) => menu.append(&self.menu_item(row, &popover, title, true, action)),
+                MenuEntry::ClosePair => {
+                    let enabled = self.rows.borrow().len() > 1;
+                    menu.append(&self.menu_item(row, &popover, PAIR_CLOSE, enabled, |l, i| l.pair_close(i)));
+                }
+                MenuEntry::Setting(title, key) => {
+                    if !had_setting {
+                        menu.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+                        had_setting = true;
+                    }
+                    let check = gtk::CheckButton::with_label(title);
+                    check.set_active(self.state.setting(key));
+                    check.set_margin_start(6);
+                    check.set_margin_end(6);
+                    let (state, weak) = (self.state.clone(), Rc::downgrade(self));
+                    check.connect_toggled(move |check| {
+                        if let Err(message) = state.set_setting(key, check.is_active()) {
+                            if let Some(window) = weak.upgrade().and_then(|l| l.window()) {
+                                ops_ui::show_error(&window, &message);
+                            }
+                        }
+                    });
+                    menu.append(&check);
+                }
+                MenuEntry::Separator => {}
             }
-            self.connect_pair_action(row, &item, action);
-            let popover = popover.clone();
-            item.connect_clicked(move |_| popover.popdown());
-            menu.append(&item);
         }
         popover.set_child(Some(&menu));
         popover.connect_closed(|popover| {
@@ -3320,6 +3561,19 @@ impl Layout {
         });
         self.restore_focus_when_closed(&popover);
         popover.popup();
+    }
+
+    fn menu_item(self: &Rc<Self>, row: &gtk::Paned, popover: &gtk::Popover, title: &str, enabled: bool, action: fn(&Rc<Layout>, usize)) -> gtk::Button {
+        let item = gtk::Button::with_label(title);
+        item.add_css_class("flat");
+        item.set_sensitive(enabled);
+        if let Some(label) = item.child().and_downcast::<gtk::Label>() {
+            label.set_xalign(0.0);
+        }
+        self.connect_pair_action(row, &item, action);
+        let popover = popover.clone();
+        item.connect_clicked(move |_| popover.popdown());
+        item
     }
 
     /// Strip button: the task queue of pair `index`.
