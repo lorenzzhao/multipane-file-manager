@@ -815,8 +815,3 @@ pub fn run_user_action(ctx: &ActionCtx, action: &UserAction) {
         Err(e) => ops_ui::show_error(&ctx.window, &format!("{}: {e}", action.name)),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

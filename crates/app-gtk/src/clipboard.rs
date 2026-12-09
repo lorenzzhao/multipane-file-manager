@@ -47,24 +47,7 @@ pub fn clear() {
     }
 }
 
-/// Parses clipboard text in the GNOME format (`copy` or `cut`, then one URI per line) or as a plain
-/// `text/uri-list` (`#` lines are comments). Returns the local files and whether they were cut.
-pub fn parse_file_list(text: &str, gnome_format: bool) -> (Vec<PathBuf>, bool) {
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-    let mut cut = false;
-    let mut items: Vec<&str> = Vec::new();
-    if gnome_format {
-        match lines.next() {
-            Some("cut") => cut = true,
-            Some("copy") => {}
-            Some(first) => items.push(first), // no action word: treat as a URI
-            None => {}
-        }
-    }
-    items.extend(lines.filter(|l| !l.starts_with('#')));
-    let files = items.into_iter().filter_map(|uri| gio::File::for_uri(uri).path()).collect();
-    (files, cut)
-}
+pub use core_app::clipboard::parse_file_list;
 
 /// Reads the files on the clipboard and calls `done(files, cut)` (never called when there are none).
 pub fn read_files(done: impl FnOnce(Vec<PathBuf>, bool) + 'static) {
@@ -90,27 +73,4 @@ pub fn read_files(done: impl FnOnce(Vec<PathBuf>, bool) + 'static) {
             done(files, cut);
         }
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_file_list;
-    use std::path::PathBuf;
-
-    #[test]
-    fn gnome_format_says_copy_or_cut() {
-        let (files, cut) = parse_file_list("cut\nfile:///tmp/a%20b\nfile:///tmp/c\n", true);
-        assert!(cut);
-        assert_eq!(files, [PathBuf::from("/tmp/a b"), PathBuf::from("/tmp/c")]);
-        let (files, cut) = parse_file_list("copy\nfile:///tmp/x\n", true);
-        assert!(!cut);
-        assert_eq!(files, [PathBuf::from("/tmp/x")]);
-    }
-
-    #[test]
-    fn uri_list_skips_comments_and_remote_locations() {
-        let (files, cut) = parse_file_list("# list\nfile:///tmp/a\nsmb://host/share/file\n\nfile:///tmp/b\n", false);
-        assert!(!cut);
-        assert_eq!(files, [PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]);
-    }
 }

@@ -130,7 +130,6 @@ dependencies = [
 name = "core-app"
 version = "0.9.4"
 dependencies = [
- "core-config",
  "core-ops",
  "core-tools",
 ]

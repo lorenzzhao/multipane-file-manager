@@ -1446,19 +1446,15 @@ impl Tab {
 
     fn apply_disk_listing(self: &Rc<Self>, disk: HashMap<String, (bool, i64, i64)>) {
         let model = self.list.upcast_ref::<gio::ListModel>();
-        let mut shown = HashMap::new();
-        let mut stale = Vec::new();
+        let mut shown = Vec::new();
         for pos in 0..model.n_items() {
             let Some(info) = model.item(pos).and_downcast::<gio::FileInfo>() else { continue };
             let name = info.name().to_string_lossy().into_owned();
             let is_dir = info.file_type() == gio::FileType::Directory;
             let key = if is_dir { (true, 0, 0) } else { (false, info.size(), info.modification_date_time().map_or(0, |t| t.to_unix())) };
-            if disk.get(&name).is_some_and(|d| *d != key && d.0 == key.0) {
-                stale.push((pos, disk[&name]));
-            }
-            shown.insert(name, key);
+            shown.push((pos as usize, name, key));
         }
-        let same_names = shown.len() == disk.len() && shown.keys().all(|n| disk.get(n).is_some_and(|d| d.0 == shown[n].0));
+        let core_app::listing::Diff { same_names, stale } = diff_listing(&shown, &disk);
         if !same_names {
             if self.out_of_sync.replace(true) {
                 self.out_of_sync.set(false);
@@ -1474,6 +1470,7 @@ impl Tab {
         }
         let selected = self.selected_names();
         for (pos, (_, size, modified)) in stale {
+            let pos = pos as u32;
             if let Some(info) = model.item(pos).and_downcast::<gio::FileInfo>() {
                 info.set_size(size);
                 if let Ok(time) = glib::DateTime::from_unix_utc(modified) {
@@ -3969,23 +3966,7 @@ fn modified_text(info: &gio::FileInfo) -> String {
 /// Name of the row that goes one level up.
 const PARENT_ROW: &str = "..";
 
-/// The entries of `dir` on disk as name -> (is a folder, size, modified in seconds); the size and
-/// time of folders are left 0, like the list compares them.
-fn disk_listing(dir: &Path) -> Option<HashMap<String, (bool, i64, i64)>> {
-    let mut entries = HashMap::new();
-    for entry in std::fs::read_dir(core_tools::address::listing_path(dir)).ok()? {
-        let entry = entry.ok()?;
-        let Some(meta) = std::fs::metadata(entry.path()).ok().or_else(|| entry.metadata().ok()) else { continue };
-        let value = if meta.is_dir() {
-            (true, 0, 0)
-        } else {
-            let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
-            (false, meta.len() as i64, modified)
-        };
-        entries.insert(entry.file_name().to_string_lossy().into_owned(), value);
-    }
-    Some(entries)
-}
+use core_app::listing::{diff_listing, disk_listing};
 
 fn is_parent_row(info: &gio::FileInfo) -> bool {
     info.name().as_os_str() == PARENT_ROW

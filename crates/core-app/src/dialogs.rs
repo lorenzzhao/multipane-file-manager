@@ -147,6 +147,7 @@ mod tests {
         assert!(!is_smb_server_root("sftp://host"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn renaming_handles_unchanged_invalid_and_non_utf8_names() {
         use std::os::unix::ffi::OsStringExt;

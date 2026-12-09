@@ -1,6 +1,8 @@
 //! Sorting and wording of a folder listing, independent of the toolkit that shows it.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::path::Path;
 
 /// Sortable columns in the order they are shown; the names are the ones stored in the session.
 pub const SORT_COLUMNS: [&str; 3] = ["name", "size", "modified"];
@@ -45,6 +47,51 @@ pub fn compare_rows(a: &Row, b: &Row, column: usize, descending: bool) -> Orderi
         None => Ordering::Equal,
     };
     b.folder.cmp(&a.folder).then(key).then_with(|| by_name(a, b))
+}
+
+/// What the listing compares about an entry: (is a folder, size, modified in seconds). The size
+/// and time of folders are left 0.
+pub type EntryKey = (bool, i64, i64);
+
+/// The entries of `dir` on disk as name -> (is a folder, size, modified in seconds); the size and
+/// time of folders are left 0, like the list compares them.
+pub fn disk_listing(dir: &Path) -> Option<HashMap<String, EntryKey>> {
+    let mut entries = HashMap::new();
+    for entry in std::fs::read_dir(core_tools::address::listing_path(dir)).ok()? {
+        let entry = entry.ok()?;
+        let Some(meta) = std::fs::metadata(entry.path()).ok().or_else(|| entry.metadata().ok()) else { continue };
+        let value = if meta.is_dir() {
+            (true, 0, 0)
+        } else {
+            let modified = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs() as i64);
+            (false, meta.len() as i64, modified)
+        };
+        entries.insert(entry.file_name().to_string_lossy().into_owned(), value);
+    }
+    Some(entries)
+}
+
+/// How the rows shown differ from what is on disk.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Diff {
+    /// The same names, each of the same kind (folder or not).
+    pub same_names: bool,
+    /// Rows (by position) whose size or time changed, with the values now on disk.
+    pub stale: Vec<(usize, EntryKey)>,
+}
+
+/// Compares the rows `shown` (position, name, key) with `disk`.
+pub fn diff_listing(shown: &[(usize, String, EntryKey)], disk: &HashMap<String, EntryKey>) -> Diff {
+    let mut stale = Vec::new();
+    let mut names: HashMap<&str, EntryKey> = HashMap::new();
+    for (pos, name, key) in shown {
+        if disk.get(name).is_some_and(|d| d != key && d.0 == key.0) {
+            stale.push((*pos, disk[name]));
+        }
+        names.insert(name, *key);
+    }
+    let same_names = names.len() == disk.len() && names.iter().all(|(n, k)| disk.get(*n).is_some_and(|d| d.0 == k.0));
+    Diff { same_names, stale }
 }
 
 /// The text of a tab: the whole address if `full`, else the folder name.
@@ -175,5 +222,32 @@ mod tests {
         assert_eq!(format_size(999), "999 bytes");
         assert_eq!(format_size(1000), "1.0 kB");
         assert_eq!(format_size(1_500_000), "1.5 MB");
+    }
+
+    #[test]
+    fn a_listing_diff_finds_changed_rows_and_changed_names() {
+        let shown = vec![(0, "a".to_owned(), (false, 10, 100)), (1, "d".to_owned(), (true, 0, 0))];
+        let mut disk: HashMap<String, EntryKey> = HashMap::from([("a".into(), (false, 10, 100)), ("d".into(), (true, 0, 0))]);
+        assert_eq!(diff_listing(&shown, &disk), Diff { same_names: true, stale: vec![] });
+        disk.insert("a".into(), (false, 20, 200));
+        assert_eq!(diff_listing(&shown, &disk), Diff { same_names: true, stale: vec![(0, (false, 20, 200))] });
+        disk.insert("new".into(), (false, 1, 1));
+        assert!(!diff_listing(&shown, &disk).same_names);
+        disk.remove("new");
+        disk.insert("d".into(), (false, 5, 5));
+        assert!(!diff_listing(&shown, &disk).same_names, "a folder became a file");
+    }
+
+    #[test]
+    fn the_disk_listing_reads_names_kinds_and_sizes() {
+        let dir = std::env::temp_dir().join(format!("mpfm-disk-listing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("f.txt"), "12345").unwrap();
+        let listing = disk_listing(&dir).unwrap();
+        assert_eq!(listing["sub"], (true, 0, 0));
+        assert!(listing["f.txt"].0 == false && listing["f.txt"].1 == 5);
+        assert!(disk_listing(&dir.join("missing")).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

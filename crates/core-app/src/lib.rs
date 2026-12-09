@@ -10,3 +10,4 @@ pub mod commands;
 pub mod dialogs;
 pub mod layout;
 pub mod transfer;
+pub mod clipboard;

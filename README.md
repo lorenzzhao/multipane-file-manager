@@ -45,6 +45,7 @@ Panes come in left/right pairs; pairs are stacked vertically (up to 8).
 | `crates/core-config` | TOML settings, bookmarks, user-action expansion |
 | `crates/core-ops` | Copy, move, delete, trash with progress, cancel, conflict policy, hashing |
 | `crates/core-tools` | Find, multi-rename, compare/sync, checksums, archives, preview |
+| `crates/core-app` | Toolkit-independent application logic: tabs, history, task queue, commands, dialog texts, layout rules (shared by any front end) |
 | `crates/app-gtk` | GTK4 front end, binary `mpfm` |
 
 ## Build (Debian/Ubuntu)
