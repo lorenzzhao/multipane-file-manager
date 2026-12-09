@@ -6,8 +6,14 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+# The system trash (freedesktop / Recycle Bin). Off for targets without one, e.g. Android: trash_items
+# then fails with an error and the caller deletes permanently or refuses.
+default = ["trash"]
+trash = ["dep:trash"]
+
 [dependencies]
-trash = "5"
+trash = { version = "5", optional = true }
 sha2 = "0.10"
 
 [dev-dependencies]

@@ -571,11 +571,20 @@ pub fn trash_items(
     for path in paths {
         ctx.check()?;
         ctx.progress.current = path.clone();
-        trash::delete(path)
-            .map_err(|e| OpError::Invalid(format!("cannot move {} to the trash: {e}", path.display())))?;
+        move_to_system_trash(path)?;
         ctx.item_done();
     }
     Ok(ctx.summary)
+}
+
+#[cfg(feature = "trash")]
+fn move_to_system_trash(path: &Path) -> Result<(), OpError> {
+    trash::delete(path).map_err(|e| OpError::Invalid(format!("cannot move {} to the trash: {e}", path.display())))
+}
+
+#[cfg(not(feature = "trash"))]
+fn move_to_system_trash(_path: &Path) -> Result<(), OpError> {
+    Err(OpError::Invalid("This system has no trash.".into()))
 }
 
 fn delete_tree(ctx: &mut Ctx, path: &Path) -> Result<(), OpError> {
@@ -843,6 +852,17 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[cfg(not(feature = "trash"))]
+    #[test]
+    fn without_a_system_trash_the_error_is_clear() {
+        let root = scratch("no-trash");
+        fs::write(root.join("a"), "x").unwrap();
+        let r = trash_items(&[root.join("a")], &no_cancel(), &mut |_| {});
+        assert!(matches!(r, Err(OpError::Invalid(ref m)) if m.contains("no trash")));
+        assert!(exists(&root.join("a")), "nothing was removed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn trash_respects_cancel_before_touching_anything() {
         let root = scratch("trash-cancel");
@@ -856,6 +876,7 @@ mod tests {
 
     /// Touches the real user trash, so it only runs on request:
     /// `cargo test -p core-ops -- --ignored`
+    #[cfg(feature = "trash")]
     #[test]
     #[ignore]
     fn trash_moves_a_real_file_out_of_place() {

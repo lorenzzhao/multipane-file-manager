@@ -7,5 +7,5 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-core-ops = { path = "../core-ops" }
+core-ops = { path = "../core-ops", default-features = false }
 core-tools = { path = "../core-tools" }
