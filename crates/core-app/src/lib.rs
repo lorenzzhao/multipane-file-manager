@@ -8,3 +8,5 @@ pub mod tabs;
 pub mod tasks;
 pub mod commands;
 pub mod dialogs;
+pub mod layout;
+pub mod transfer;

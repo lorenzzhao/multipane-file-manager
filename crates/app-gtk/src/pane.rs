@@ -2640,35 +2640,8 @@ impl StripFit {
             }
         }
         let heights = self.heights.borrow();
-        let button_height = heights.iter().copied().max().unwrap_or(0);
-        let total = |shown: &dyn Fn(usize) -> bool, more: bool| {
-            let mut sum = 0;
-            let mut count = 0;
-            for i in (0..self.items.len()).filter(|&i| shown(i)) {
-                sum += heights[i];
-                count += 1;
-            }
-            if more {
-                sum += button_height;
-                count += 1;
-            }
-            sum + self.spacing * (count - 1).max(0)
-        };
-        // Everything, if it fits.
-        let mut limit = 0u8;
-        let mut folding = false;
-        if total(&|_| true, false) > available {
-            folding = true;
-            // Lines go first, then the buttons, the least used first.
-            limit = 1;
-            while limit < u8::MAX {
-                let shown = |i: usize| self.items[i].1 > limit;
-                if total(&shown, true) <= available || !self.items.iter().any(|item| item.1 > limit) {
-                    break;
-                }
-                limit += 1;
-            }
-        }
+        let folds: Vec<u8> = self.items.iter().map(|item| item.1).collect();
+        let (folding, limit) = core_app::layout::fit_strip(&heights, &folds, self.spacing, available);
         for (widget, fold, _) in &self.items {
             widget.set_visible(!folding || *fold > limit);
         }
@@ -2680,13 +2653,8 @@ const PAIR_ABOVE: &str = "New pair above (copies these folders)";
 const PAIR_BELOW: &str = "New pair below (copies these folders)";
 const PAIR_CLOSE: &str = "Close this pair of panes";
 
-/// Width of the sash between the panes of a pair: it carries the button strip (see `pair_strip`).
-pub const PAIR_SASH: i32 = 44;
-
-/// 50:50 position of the sash of a pair that is `width` wide.
-fn half_position(width: i32) -> i32 {
-    ((width - PAIR_SASH) / 2).max(0)
-}
+use core_app::layout::{half_position, is_double_press, sash_hit};
+pub use core_app::layout::PAIR_SASH;
 
 /// Which rows get their left/right split reset to 50:50.
 #[derive(Clone, Copy)]
@@ -2864,13 +2832,6 @@ fn install_css(widget: &gtk::Widget) {
     gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
 }
 
-/// True if `pos` lies on the sash between the two children (a few pixels of
-/// slack, so it is easy to hit).
-fn sash_hit(start_end: f64, end_start: f64, pos: f64) -> bool {
-    const SLACK: f64 = 3.0;
-    pos >= start_end - SLACK && pos <= end_start + SLACK
-}
-
 fn is_on_sash(paned: &gtk::Paned, x: f64, y: f64) -> bool {
     let (Some(start), Some(end)) = (paned.start_child(), paned.end_child()) else { return false };
     let (Some(a), Some(b)) = (start.compute_bounds(paned), end.compute_bounds(paned)) else { return false };
@@ -2879,13 +2840,6 @@ fn is_on_sash(paned: &gtk::Paned, x: f64, y: f64) -> bool {
     } else {
         sash_hit((a.y() + a.height()) as f64, b.y() as f64, y)
     }
-}
-
-/// Two presses this close in time and place count as a double click.
-fn is_double_press(previous: Option<(std::time::Instant, f64, f64)>, now: std::time::Instant, x: f64, y: f64, max_ms: u64) -> bool {
-    previous.is_some_and(|(t, px, py)| {
-        now.duration_since(t).as_millis() as u64 <= max_ms && (x - px).abs() <= 8.0 && (y - py).abs() <= 8.0
-    })
 }
 
 /// Double click on the sash of `paned` calls `reset`.
@@ -4197,8 +4151,6 @@ fn text_column(
 
 #[cfg(test)]
 mod tests {
-    use super::{is_double_press, sash_hit};
-
     #[test]
     fn pair_bookmark_modifiers_pick_the_way_to_open() {
         use super::PairOpen;
@@ -4233,25 +4185,5 @@ mod tests {
         assert_eq!(tab_title_of("/"), "/");
         assert_eq!(tab_title_of("smb://srv/share"), "share");
         assert_eq!(tab_title_of("smb://srv/"), "srv");
-    }
-
-    #[test]
-    fn double_press_needs_time_and_place_to_match() {
-        use std::time::{Duration, Instant};
-        let t0 = Instant::now();
-        assert!(is_double_press(Some((t0, 10.0, 10.0)), t0 + Duration::from_millis(200), 12.0, 9.0, 400));
-        assert!(!is_double_press(Some((t0, 10.0, 10.0)), t0 + Duration::from_millis(900), 10.0, 10.0, 400));
-        assert!(!is_double_press(Some((t0, 10.0, 10.0)), t0 + Duration::from_millis(100), 40.0, 10.0, 400));
-        assert!(!is_double_press(None, t0, 0.0, 0.0, 400));
-    }
-
-    #[test]
-    fn sash_hit_has_a_little_slack_but_not_much() {
-        // Children end at 100 and start at 106 (a 6 px sash).
-        assert!(sash_hit(100.0, 106.0, 103.0));
-        assert!(sash_hit(100.0, 106.0, 98.0));
-        assert!(sash_hit(100.0, 106.0, 109.0));
-        assert!(!sash_hit(100.0, 106.0, 90.0));
-        assert!(!sash_hit(100.0, 106.0, 120.0));
     }
 }
