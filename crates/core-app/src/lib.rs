@@ -5,3 +5,4 @@ pub mod caption;
 pub mod history;
 pub mod listing;
 pub mod tabs;
+pub mod tasks;

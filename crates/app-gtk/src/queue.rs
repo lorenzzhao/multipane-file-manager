@@ -5,54 +5,16 @@
 //! with the setting on, no window opens. The button on the sash opens the queue: all tasks of the
 //! pair with progress, Cancel and Show.
 
-use crate::ops_ui::{self, Job, Msg};
+use crate::ops_ui::{self, Job};
 use crate::pane::AppState;
+use core_app::tasks::{Cancel, Msg, TaskList};
+pub use core_app::tasks::{TaskState, TaskView};
 use core_ops::{OpError, Summary};
 use gtk::glib;
 use gtk::prelude::*;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
-
-/// Finished tasks stay in the list (newest last) up to this many.
-const KEEP_FINISHED: usize = 20;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum TaskState {
-    Waiting,
-    Running,
-    Done,
-    Failed,
-    Cancelled,
-}
-
-impl TaskState {
-    pub fn is_active(self) -> bool {
-        matches!(self, TaskState::Waiting | TaskState::Running)
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            TaskState::Waiting => "Waiting",
-            TaskState::Running => "Running",
-            TaskState::Done => "Done",
-            TaskState::Failed => "Failed",
-            TaskState::Cancelled => "Cancelled",
-        }
-    }
-}
-
-/// What the queue view shows about a task.
-#[derive(Clone, Debug, PartialEq)]
-pub struct TaskView {
-    pub id: u64,
-    pub title: String,
-    pub state: TaskState,
-    pub fraction: f64,
-    pub text: String,
-}
 
 struct ProgressWindow {
     win: gtk::Window,
@@ -60,30 +22,22 @@ struct ProgressWindow {
     bar: gtk::ProgressBar,
 }
 
-struct Task {
-    id: u64,
-    title: String,
-    state: Cell<TaskState>,
-    fraction: Cell<f64>,
-    text: RefCell<String>,
-    current: RefCell<String>,
-    cancel: Arc<AtomicBool>,
-    job: RefCell<Option<Job>>,
-    on_done: RefCell<Option<Box<dyn FnOnce(Result<Summary, OpError>)>>>,
+/// What the queue keeps next to each task of the shared task list.
+struct Extra {
+    on_done: Option<Box<dyn FnOnce(Result<Summary, OpError>)>>,
     parent: gtk::ApplicationWindow,
-    progress: RefCell<Option<ProgressWindow>>,
+    progress: Option<ProgressWindow>,
 }
 
 pub struct TaskQueue {
     state: Rc<AppState>,
-    tasks: RefCell<Vec<Rc<Task>>>,
-    next_id: Cell<u64>,
+    tasks: RefCell<TaskList<Extra>>,
     changed: RefCell<Vec<Rc<dyn Fn()>>>,
 }
 
 impl TaskQueue {
     pub fn new(state: Rc<AppState>) -> Rc<Self> {
-        Rc::new(TaskQueue { state, tasks: RefCell::default(), next_id: Cell::new(1), changed: RefCell::default() })
+        Rc::new(TaskQueue { state, tasks: RefCell::default(), changed: RefCell::default() })
     }
 
     /// Called when a task is added, starts, ends or is removed (not for every progress step).
@@ -100,15 +54,11 @@ impl TaskQueue {
 
     /// Waiting and running tasks.
     pub fn active_count(&self) -> usize {
-        self.tasks.borrow().iter().filter(|t| t.state.get().is_active()).count()
+        self.tasks.borrow().active_count()
     }
 
     pub fn views(&self) -> Vec<TaskView> {
-        self.tasks
-            .borrow()
-            .iter()
-            .map(|t| TaskView { id: t.id, title: t.title.clone(), state: t.state.get(), fraction: t.fraction.get(), text: t.text.borrow().clone() })
-            .collect()
+        self.tasks.borrow().views()
     }
 
     /// Adds a task: it starts at once when nothing else of this pair runs, otherwise it waits.
@@ -120,22 +70,7 @@ impl TaskQueue {
         job: Job,
         on_done: impl FnOnce(Result<Summary, OpError>) + 'static,
     ) -> u64 {
-        let id = self.next_id.get();
-        self.next_id.set(id + 1);
-        let task = Rc::new(Task {
-            id,
-            title: title.to_owned(),
-            state: Cell::new(TaskState::Waiting),
-            fraction: Cell::new(0.0),
-            text: RefCell::default(),
-            current: RefCell::default(),
-            cancel: Arc::new(AtomicBool::new(false)),
-            job: RefCell::new(Some(job)),
-            on_done: RefCell::new(Some(Box::new(on_done))),
-            parent: parent.clone(),
-            progress: RefCell::new(None),
-        });
-        self.tasks.borrow_mut().push(task);
+        let id = self.tasks.borrow_mut().submit(title, job, Extra { on_done: Some(Box::new(on_done)), parent: parent.clone(), progress: None });
         self.notify();
         self.start_next();
         id
@@ -143,80 +78,56 @@ impl TaskQueue {
 
     /// Cancels a task: a waiting one is dropped, a running one is asked to stop.
     pub fn cancel(self: &Rc<Self>, id: u64) {
-        let task = self.tasks.borrow().iter().find(|t| t.id == id).cloned();
-        let Some(task) = task else { return };
-        match task.state.get() {
-            TaskState::Waiting => {
-                task.state.set(TaskState::Cancelled);
-                task.job.borrow_mut().take();
-                task.on_done.borrow_mut().take();
-                self.notify();
+        let outcome = self.tasks.borrow_mut().cancel(id);
+        if outcome == Cancel::Dropped {
+            if let Some(task) = self.tasks.borrow_mut().get_mut(id) {
+                task.payload.on_done = None;
             }
-            TaskState::Running => task.cancel.store(true, Ordering::Relaxed),
-            _ => {}
+            self.notify();
         }
     }
 
     /// Opens the progress window of a running task again.
     pub fn show_progress(self: &Rc<Self>, id: u64) {
-        let task = self.tasks.borrow().iter().find(|t| t.id == id).cloned();
-        if let Some(task) = task {
-            if task.state.get() == TaskState::Running && task.progress.borrow().is_none() {
-                self.open_progress(&task);
-            }
+        let shown = self.tasks.borrow().get(id).map(|t| t.state == TaskState::Running && t.payload.progress.is_none());
+        if shown == Some(true) {
+            self.open_progress(id);
         }
     }
 
     /// Removes the tasks that finished successfully (failed and cancelled ones stay).
     fn clear_done(&self) {
-        self.tasks.borrow_mut().retain(|t| t.state.get() != TaskState::Done);
+        self.tasks.borrow_mut().clear_done();
         self.notify();
     }
 
     /// Removes finished tasks from the list.
     pub fn clear_finished(&self) {
-        self.tasks.borrow_mut().retain(|t| t.state.get().is_active());
+        self.tasks.borrow_mut().clear_finished();
         self.notify();
     }
 
     fn start_next(self: &Rc<Self>) {
-        if self.tasks.borrow().iter().any(|t| t.state.get() == TaskState::Running) {
-            return;
-        }
-        let next = self.tasks.borrow().iter().find(|t| t.state.get() == TaskState::Waiting).cloned();
-        let Some(task) = next else { return };
-        let Some(job) = task.job.borrow_mut().take() else { return };
-        task.state.set(TaskState::Running);
+        let next = self.tasks.borrow_mut().take_next();
+        let Some((id, job, cancel)) = next else { return };
         if !self.state.auto_hide_progress.get() {
-            self.open_progress(&task);
+            self.open_progress(id);
         }
-        let rx = ops_ui::spawn_worker(job, task.cancel.clone());
+        let rx = core_app::tasks::spawn_worker(job, cancel);
         let queue = self.clone();
         glib::timeout_add_local(Duration::from_millis(50), move || loop {
             match rx.try_recv() {
                 Ok(Msg::Progress(p)) => {
-                    if p.bytes_total > 0 {
-                        task.fraction.set((p.bytes_done as f64 / p.bytes_total as f64).clamp(0.0, 1.0));
-                    } else if p.items_total > 0 {
-                        task.fraction.set((p.items_done as f64 / p.items_total as f64).clamp(0.0, 1.0));
-                    }
-                    if p.items_total > 0 {
-                        *task.text.borrow_mut() = format!("{} / {} items", p.items_done, p.items_total);
-                    } else if p.items_done > 0 {
-                        *task.text.borrow_mut() = format!("{} items", p.items_done);
-                    }
-                    if !p.current.as_os_str().is_empty() {
-                        *task.current.borrow_mut() = p.current.to_string_lossy().into_owned();
-                    }
-                    queue.update_progress_window(&task);
+                    queue.tasks.borrow_mut().apply_progress(id, &p);
+                    queue.update_progress_window(id);
                 }
                 Ok(Msg::Done(result)) => {
-                    queue.finish(&task, result);
+                    queue.finish(id, result);
                     return glib::ControlFlow::Break;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    queue.finish(&task, Err(OpError::Invalid("The operation stopped unexpectedly.".into())));
+                    queue.finish(id, Err(OpError::Invalid("The operation stopped unexpectedly.".into())));
                     return glib::ControlFlow::Break;
                 }
             }
@@ -224,60 +135,40 @@ impl TaskQueue {
         self.notify();
     }
 
-    fn finish(self: &Rc<Self>, task: &Rc<Task>, result: Result<Summary, OpError>) {
-        self.close_progress(task);
-        task.state.set(match &result {
-            Ok(_) => TaskState::Done,
-            Err(OpError::Cancelled) => TaskState::Cancelled,
-            Err(_) => TaskState::Failed,
-        });
-        if matches!(task.state.get(), TaskState::Done) {
-            task.fraction.set(1.0);
-        }
-        let on_done = task.on_done.borrow_mut().take();
+    fn finish(self: &Rc<Self>, id: u64, result: Result<Summary, OpError>) {
+        self.close_progress(id);
+        let on_done = self.tasks.borrow_mut().get_mut(id).and_then(|t| t.payload.on_done.take());
+        let auto_clear = self.state.auto_clear_finished.get();
+        self.tasks.borrow_mut().finish(id, &result, auto_clear);
         if let Some(done) = on_done {
             done(result);
         }
         ops_ui::run_after_job_hook();
-        {
-            // Keep only the newest finished tasks.
-            let mut tasks = self.tasks.borrow_mut();
-            let finished = tasks.iter().filter(|t| !t.state.get().is_active()).count();
-            if finished > KEEP_FINISHED {
-                let mut drop = finished - KEEP_FINISHED;
-                tasks.retain(|t| {
-                    if drop > 0 && !t.state.get().is_active() {
-                        drop -= 1;
-                        false
-                    } else {
-                        true
-                    }
-                });
-            }
-        }
-        if self.state.auto_clear_finished.get() && task.state.get() == TaskState::Done {
-            self.tasks.borrow_mut().retain(|t| !Rc::ptr_eq(t, task));
-        }
         self.notify();
         self.start_next();
     }
 
     // ------------------------------------------------------------------ progress window
 
-    fn open_progress(self: &Rc<Self>, task: &Rc<Task>) {
-        if task.progress.borrow().is_some() {
-            return;
-        }
-        let win = ops_ui::dialog_window(&task.parent, &task.title, 460, 0, false);
+    fn open_progress(self: &Rc<Self>, id: u64) {
+        let (parent, title, fraction, text) = {
+            let tasks = self.tasks.borrow();
+            let Some(task) = tasks.get(id) else { return };
+            if task.payload.progress.is_some() {
+                return;
+            }
+            (task.payload.parent.clone(), task.title.clone(), task.fraction, task.text.clone())
+        };
+        let win = ops_ui::dialog_window(&parent, &title, 460, 0, false);
         win.set_resizable(false);
         let vbox = ops_ui::padded_box(10);
-        let label = gtk::Label::new(Some(&task.title));
+        let label = gtk::Label::new(Some(&title));
         label.set_xalign(0.0);
         label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
         let bar = gtk::ProgressBar::new();
         bar.set_show_text(true);
-        bar.set_fraction(task.fraction.get());
-        bar.set_text(Some(&task.text.borrow()));
+        bar.set_fraction(fraction);
+        bar.set_text(Some(&text));
         let auto = gtk::CheckButton::with_label("Hide progress windows automatically");
         auto.set_active(self.state.auto_hide_progress.get());
         let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -292,71 +183,71 @@ impl TaskQueue {
         vbox.append(&buttons);
         win.set_child(Some(&vbox));
 
-        let (queue, weak_task) = (Rc::downgrade(self), Rc::downgrade(task));
+        let queue = Rc::downgrade(self);
         hide.connect_clicked({
-            let (queue, weak_task) = (queue.clone(), weak_task.clone());
+            let queue = queue.clone();
             move |_| {
-                if let (Some(queue), Some(task)) = (queue.upgrade(), weak_task.upgrade()) {
-                    queue.close_progress(&task);
+                if let Some(queue) = queue.upgrade() {
+                    queue.close_progress(id);
                 }
             }
         });
         cancel.connect_clicked({
-            let (queue, weak_task) = (queue.clone(), weak_task.clone());
+            let queue = queue.clone();
             move |button| {
                 button.set_sensitive(false);
-                if let (Some(queue), Some(task)) = (queue.upgrade(), weak_task.upgrade()) {
-                    queue.cancel(task.id);
+                if let Some(queue) = queue.upgrade() {
+                    queue.cancel(id);
                 }
             }
         });
         auto.connect_toggled({
-            let (queue, weak_task) = (queue.clone(), weak_task.clone());
+            let queue = queue.clone();
             move |check| {
                 let Some(queue) = queue.upgrade() else { return };
                 if let Err(message) = queue.state.set_setting("auto_hide_progress", check.is_active()) {
                     eprintln!("mpfm: {message}");
                 }
                 if check.is_active() {
-                    if let Some(task) = weak_task.upgrade() {
-                        queue.close_progress(&task);
-                    }
+                    queue.close_progress(id);
                 }
             }
         });
         // The close button means Hide: the task goes on, and the queue can show the window again.
         win.connect_close_request({
-            let (queue, weak_task) = (queue.clone(), weak_task.clone());
+            let queue = queue.clone();
             move |_| {
-                if let (Some(queue), Some(task)) = (queue.upgrade(), weak_task.upgrade()) {
-                    let queue2 = queue.clone();
-                    glib::idle_add_local_once(move || queue2.close_progress(&task));
+                if let Some(queue) = queue.upgrade() {
+                    glib::idle_add_local_once(move || queue.close_progress(id));
                 }
                 glib::Propagation::Stop
             }
         });
         win.present();
-        *task.progress.borrow_mut() = Some(ProgressWindow { win, label, bar });
+        if let Some(task) = self.tasks.borrow_mut().get_mut(id) {
+            task.payload.progress = Some(ProgressWindow { win, label, bar });
+        }
     }
 
-    fn close_progress(&self, task: &Rc<Task>) {
-        let window = task.progress.borrow_mut().take();
+    fn close_progress(&self, id: u64) {
+        let window = self.tasks.borrow_mut().get_mut(id).and_then(|t| t.payload.progress.take());
         if let Some(window) = window {
             window.win.destroy();
         }
     }
 
-    fn update_progress_window(&self, task: &Rc<Task>) {
-        if let Some(window) = &*task.progress.borrow() {
-            if task.fraction.get() > 0.0 || !task.text.borrow().is_empty() {
-                window.bar.set_fraction(task.fraction.get());
+    fn update_progress_window(&self, id: u64) {
+        let tasks = self.tasks.borrow();
+        let Some(task) = tasks.get(id) else { return };
+        if let Some(window) = &task.payload.progress {
+            if task.fraction > 0.0 || !task.text.is_empty() {
+                window.bar.set_fraction(task.fraction);
             } else {
                 window.bar.pulse();
             }
-            window.bar.set_text(Some(&task.text.borrow()));
-            let current = task.current.borrow();
-            if !current.is_empty() {
-                window.label.set_text(&current);
+            window.bar.set_text(Some(&task.text));
+            if !task.current.is_empty() {
+                window.label.set_text(&task.current);
             }
         }
     }

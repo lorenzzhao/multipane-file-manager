@@ -3,7 +3,7 @@
 //! Jobs run on a worker thread; the GTK main thread polls a channel to
 //! update the progress window, so the UI never blocks.
 
-use core_ops::{Conflict, OpError, Options, Progress, Summary};
+use core_ops::{Conflict, OpError, Options, Summary};
 use gtk::prelude::*;
 use gtk::glib;
 use std::path::PathBuf;
@@ -12,29 +12,10 @@ use std::rc::Rc;
 use std::sync::{mpsc, Arc};
 
 use crate::queue::TaskQueue;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum OpKind {
-    Copy,
-    Move,
-    Delete,
-    Trash,
-}
-
-impl OpKind {
-    fn title(self) -> &'static str {
-        match self {
-            OpKind::Copy => "Copying",
-            OpKind::Move => "Moving",
-            OpKind::Delete => "Deleting",
-            OpKind::Trash => "Moving to trash",
-        }
-    }
-}
-
-/// Work for the worker thread: gets the cancel flag and a progress callback.
-pub type Job = Box<dyn FnOnce(&AtomicBool, &mut dyn FnMut(&Progress)) -> Result<Summary, OpError> + Send>;
+pub use core_app::tasks::{Job, OpKind};
+use core_app::tasks::{spawn_worker, task_title, Msg};
 
 thread_local! {
     /// Runs on the main thread after every finished job (the app uses it to
@@ -51,29 +32,6 @@ pub(crate) fn run_after_job_hook() {
     if let Some(hook) = hook {
         hook();
     }
-}
-
-pub(crate) enum Msg {
-    Progress(Progress),
-    Done(Result<Summary, OpError>),
-}
-
-/// Runs `job` on a worker thread; its (throttled) progress and its result arrive on the channel.
-pub(crate) fn spawn_worker(job: Job, cancel: Arc<AtomicBool>) -> mpsc::Receiver<Msg> {
-    let (tx, rx) = mpsc::channel::<Msg>();
-    std::thread::spawn(move || {
-        let mut last_sent = Instant::now().checked_sub(Duration::from_secs(1)).unwrap_or_else(Instant::now);
-        let mut report = |p: &Progress| {
-            // Throttle: at most ~20 updates per second.
-            if last_sent.elapsed() >= Duration::from_millis(50) {
-                last_sent = Instant::now();
-                let _ = tx.send(Msg::Progress(p.clone()));
-            }
-        };
-        let result = job(&cancel, &mut report);
-        let _ = tx.send(Msg::Done(result));
-    });
-    rx
 }
 
 /// Copy, move, trash or delete `sources`. `dest` is ignored for trash/delete.
@@ -99,21 +57,6 @@ pub fn run(
     });
     let parent = window.clone();
     queue.submit(window, &task_title(kind, &sources_for_title, &dest_for_title), job, move |result| report_failure(&parent, &result));
-}
-
-/// "Copying 3 items to docs", "Moving report.txt to docs", "Moving to trash 2 items".
-fn task_title(kind: OpKind, sources: &[PathBuf], dest: &std::path::Path) -> String {
-    let what = match sources {
-        [one] => one.file_name().map_or_else(|| one.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()),
-        many => format!("{} items", many.len()),
-    };
-    match kind {
-        OpKind::Copy | OpKind::Move => {
-            let to = dest.file_name().map_or_else(|| dest.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned());
-            format!("{} {what} to {to}", kind.title())
-        }
-        _ => format!("{} {what}", kind.title()),
-    }
 }
 
 /// Runs `job` in the queue of a pair (one task after another, progress window with Hide).
