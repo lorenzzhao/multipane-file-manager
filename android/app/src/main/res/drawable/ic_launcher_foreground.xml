@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Same artwork as the Linux icon (packaging/io.github.lorenzzhao.MultipaneFileManager.svg), scaled into the adaptive-icon safe zone. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <group android:scaleX="0.62" android:scaleY="0.62" android:translateX="14.32" android:translateY="14.32">
+        <path android:fillColor="#e95420" android:pathData="M18,20 h40 a4,4 0 0 1 4,4 v34 a4,4 0 0 1 -4,4 h-40 a4,4 0 0 1 -4,-4 v-34 a4,4 0 0 1 4,-4 z"/>
+        <path android:fillColor="#f2f2f2" android:pathData="M70,20 h40 a4,4 0 0 1 4,4 v34 a4,4 0 0 1 -4,4 h-40 a4,4 0 0 1 -4,-4 v-34 a4,4 0 0 1 4,-4 z"/>
+        <path android:fillColor="#f2f2f2" android:pathData="M18,66 h40 a4,4 0 0 1 4,4 v34 a4,4 0 0 1 -4,4 h-40 a4,4 0 0 1 -4,-4 v-34 a4,4 0 0 1 4,-4 z"/>
+        <path android:fillColor="#f2f2f2" android:pathData="M70,66 h40 a4,4 0 0 1 4,4 v34 a4,4 0 0 1 -4,4 h-40 a4,4 0 0 1 -4,-4 v-34 a4,4 0 0 1 4,-4 z"/>
+        <path android:fillColor="#8C2B2F36" android:pathData="M22,28 h26 a2,2 0 0 1 2,2 v0 a2,2 0 0 1 -2,2 h-26 a2,2 0 0 1 -2,-2 v-0 a2,2 0 0 1 2,-2 z"/>
+        <path android:fillColor="#8C2B2F36" android:pathData="M22,38 h32 a2,2 0 0 1 2,2 v0 a2,2 0 0 1 -2,2 h-32 a2,2 0 0 1 -2,-2 v-0 a2,2 0 0 1 2,-2 z"/>
+        <path android:fillColor="#8C2B2F36" android:pathData="M22,48 h20 a2,2 0 0 1 2,2 v0 a2,2 0 0 1 -2,2 h-20 a2,2 0 0 1 -2,-2 v-0 a2,2 0 0 1 2,-2 z"/>
+        <path android:fillColor="#8C2B2F36" android:pathData="M74,28 h26 a2,2 0 0 1 2,2 v0 a2,2 0 0 1 -2,2 h-26 a2,2 0 0 1 -2,-2 v-0 a2,2 0 0 1 2,-2 z"/>
+        <path android:fillColor="#8C2B2F36" android:pathData="M74,38 h32 a2,2 0 0 1 2,2 v0 a2,2 0 0 1 -2,2 h-32 a2,2 0 0 1 -2,-2 v-0 a2,2 0 0 1 2,-2 z"/>
+        <path android:fillColor="#8C2B2F36" android:pathData="M74,48 h20 a2,2 0 0 1 2,2 v0 a2,2 0 0 1 -2,2 h-20 a2,2 0 0 1 -2,-2 v-0 a2,2 0 0 1 2,-2 z"/>
+        <path android:fillColor="#8C2B2F36" android:pathData="M22,74 h26 a2,2 0 0 1 2,2 v0 a2,2 0 0 1 -2,2 h-26 a2,2 0 0 1 -2,-2 v-0 a2,2 0 0 1 2,-2 z"/>
+        <path android:fillColor="#8C2B2F36" android:pathData="M22,84 h32 a2,2 0 0 1 2,2 v0 a2,2 0 0 1 -2,2 h-32 a2,2 0 0 1 -2,-2 v-0 a2,2 0 0 1 2,-2 z"/>
+        <path android:fillColor="#8C2B2F36" android:pathData="M22,94 h20 a2,2 0 0 1 2,2 v0 a2,2 0 0 1 -2,2 h-20 a2,2 0 0 1 -2,-2 v-0 a2,2 0 0 1 2,-2 z"/>
+        <path android:fillColor="#8C2B2F36" android:pathData="M74,74 h26 a2,2 0 0 1 2,2 v0 a2,2 0 0 1 -2,2 h-26 a2,2 0 0 1 -2,-2 v-0 a2,2 0 0 1 2,-2 z"/>
+        <path android:fillColor="#8C2B2F36" android:pathData="M74,84 h32 a2,2 0 0 1 2,2 v0 a2,2 0 0 1 -2,2 h-32 a2,2 0 0 1 -2,-2 v-0 a2,2 0 0 1 2,-2 z"/>
+        <path android:fillColor="#8C2B2F36" android:pathData="M74,94 h20 a2,2 0 0 1 2,2 v0 a2,2 0 0 1 -2,2 h-20 a2,2 0 0 1 -2,-2 v-0 a2,2 0 0 1 2,-2 z"/>
+    </group>
+</vector>

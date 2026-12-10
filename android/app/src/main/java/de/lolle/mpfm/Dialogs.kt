@@ -363,3 +363,53 @@ fun AboutDialog(c: Controller, onClose: () -> Unit) {
         confirmButton = { TextButton(onClick = onClose) { Text("Close") } },
     )
 }
+
+/** Server login for a network (Samba/SMB) folder. The password is only kept while the app runs. */
+@Composable
+fun SmbDialog(c: Controller, ask: SmbAddress) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val known = remember(ask) { if (ask.host.isNotEmpty()) Smb.recall(ctx, ask.host) else SmbLogin("", "", "", "", "") }
+    var host by remember { mutableStateOf(ask.host) }
+    var share by remember { mutableStateOf(ask.share.ifEmpty { known.share }) }
+    var domain by remember { mutableStateOf(known.domain) }
+    var user by remember { mutableStateOf(known.user) }
+    var pass by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf("") }
+    fun connect() {
+        if (host.isBlank() || share.isBlank()) { error = "Enter the server and the share name"; return }
+        busy = true; error = ""
+        c.smbConnect(SmbLogin(host.trim(), share.trim().trim('/'), domain.trim(), user.trim(), pass), ask.path) { e -> busy = false; error = e ?: "" }
+    }
+    AlertDialog(
+        onDismissRequest = { if (!busy) c.smbAsk = null },
+        title = { Text("Connect to server") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(host, { host = it }, singleLine = true, label = { Text("Server (host or address)") }, enabled = !busy)
+                OutlinedTextField(share, { share = it }, singleLine = true, label = { Text("Share name") }, enabled = !busy)
+                OutlinedTextField(user, { user = it }, singleLine = true, label = { Text("User (empty = guest)") }, enabled = !busy)
+                OutlinedTextField(pass, { pass = it }, singleLine = true, label = { Text("Password") }, enabled = !busy,
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password, imeAction = androidx.compose.ui.text.input.ImeAction.Go),
+                    keyboardActions = androidx.compose.foundation.text.KeyboardActions(onGo = { connect() }))
+                OutlinedTextField(domain, { domain = it }, singleLine = true, label = { Text("Domain / workgroup (optional)") }, enabled = !busy)
+                if (busy) Text("Connecting…", style = MaterialTheme.typography.bodySmall)
+                if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+                Text("The password is not saved.", style = MaterialTheme.typography.bodySmall)
+            }
+        },
+        confirmButton = { TextButton(onClick = { connect() }, enabled = !busy) { Text("Connect") } },
+        dismissButton = { TextButton(onClick = { c.smbAsk = null }, enabled = !busy) { Text("Cancel") } },
+    )
+}
+
+@Composable
+fun JobDialog(j: XferJob) {
+    AlertDialog(
+        onDismissRequest = {},
+        title = { Text(j.title) },
+        text = { Column { Text(j.text, maxLines = 1); Spacer(Modifier.height(8.dp)); LinearProgressIndicator(progress = { j.fraction }, modifier = Modifier.fillMaxWidth()) } },
+        confirmButton = { TextButton(onClick = { j.cancel = true }) { Text("Cancel") } },
+    )
+}

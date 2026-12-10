@@ -6,5 +6,8 @@ Apache License 2.0 (text above):
 - Kotlin standard library and kotlinx.coroutines (JetBrains).
 - AndroidX libraries: Activity, Core, Lifecycle, Savedstate and their dependencies (Google).
 - Jetpack Compose (UI, Foundation, Material 3, Animation, Runtime) (Google).
+- SMBJ (Samba/SMB client, Apache-2.0) with asn-one (Apache-2.0) and mbassador (MIT).
+- Bouncy Castle `bcprov` (MIT licence, Copyright (c) The Legion of the Bouncy Castle Inc.).
+- SLF4J API (MIT licence, Copyright (c) QOS.ch).
 
 The app runs on the Android operating system of the device, which is not part of this package.

@@ -24,6 +24,7 @@ class TabState(val id: Long, start: File) {
     var previewOn by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
     var histState by mutableStateOf("00")
+    var loading by mutableStateOf(false)
     /** Set while the tab shows a read-only copy of an archive: its top folder and where it was opened. */
     var archiveTop by mutableStateOf<File?>(null)
     var archiveOrigin by mutableStateOf<File?>(null)
@@ -65,10 +66,16 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         volumes = listOf("Internal storage" to root) + extra.mapIndexed { i, f -> (if (extra.size == 1) "SD card" else "SD card ${i + 1}") to f }
     }
     /** The volume a tab is on (the internal storage when unsure). */
-    fun rootOf(t: TabState): File = volumes.map { it.second }.filter { t.dir.path == it.path || t.dir.path.startsWith(it.path + "/") }.maxByOrNull { it.path.length } ?: root
+    fun isSmb(t: TabState) = Smb.isSmb(t.dir.path)
+    fun rootOf(t: TabState): File = if (isSmb(t)) Smb.split(t.dir.path).let { File(Smb.pseudo(it.first, it.second)) } else volumes.map { it.second }.filter { t.dir.path == it.path || t.dir.path.startsWith(it.path + "/") }.maxByOrNull { it.path.length } ?: root
     fun inVolume(f: File) = volumes.any { f.path == it.second.path || f.path.startsWith(it.second.path + "/") }
     /** Opens a typed path; returns an error text or null. */
     fun openTyped(t: TabState, text: String): String? {
+        parseSmbAddress(text)?.let { a ->
+            if (a.share.isNotEmpty() && Smb.isConnected(a.host, a.share)) { t.archiveTop = null; t.archiveOrigin = null; go(t, File(Smb.pseudo(a.host, a.share, a.path))) }
+            else { smbTab = t; smbAsk = a }
+            return null
+        }
         val f = File(text.trim().ifEmpty { return null }).let { if (it.isAbsolute) it else File(t.dir, it.path) }.canonicalFile
         if (!f.isDirectory) return if (f.exists()) "Not a folder: ${f.name}" else "No such folder"
         if (!inVolume(f)) return "Outside the storage"
@@ -77,6 +84,12 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     }
 
     val panes = listOf(PaneState(0), PaneState(1))
+    private val ui = android.os.Handler(android.os.Looper.getMainLooper())
+    /** Set while the connect dialog is open: the address typed (or empty) and the tab that will show the share. */
+    var smbAsk by mutableStateOf<SmbAddress?>(null)
+    var smbTab: TabState? = null
+    /** A running copy/move/delete that involves network folders. */
+    var job by mutableStateOf<XferJob?>(null)
     var focus by mutableIntStateOf(0)
     var tasks by mutableStateOf(listOf<TaskInfo>())
     var showHidden by mutableStateOf(true)
@@ -154,7 +167,32 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         pane.current = nat("cycle", pane.current, step, pane.tabs.size).toIntOrNull() ?: 0
     }
 
+    private fun reloadSmb(t: TabState) {
+        val dir = t.dir.path
+        t.loading = true
+        Thread {
+            val r = runCatching { Smb.list(dir) }
+            ui.post {
+                if (t.dir.path != dir) return@post
+                t.loading = false
+                r.onSuccess { l ->
+                    t.error = null
+                    val keyed = l.filter { showHidden || !it.name.startsWith(".") }
+                    val cmp = when (t.sort) {
+                        1 -> compareBy<Entry>({ !it.folder }, { it.size })
+                        2 -> compareBy<Entry>({ !it.folder }, { it.modified })
+                        else -> compareBy<Entry>({ !it.folder }, { it.name.lowercase() })
+                    }
+                    t.entries = keyed.sortedWith(cmp).let { s -> if (t.desc) s.sortedWith(compareBy<Entry> { !it.folder }.thenComparator { a, b -> -cmp.compare(a, b) }) else s }
+                }.onFailure { t.entries = emptyList(); t.error = Smb.friendly(it) }
+                t.selected = t.selected.filter { n -> t.entries.any { it.name == n } }.toSet()
+                t.histState = nat("hist_state", t.id)
+            }
+        }.start()
+    }
+
     fun reload(t: TabState) {
+        if (isSmb(t)) { reloadSmb(t); return }
         val raw = nat("list", t.dir.path, t.sort, if (t.desc) 1 else 0, if (showHidden) 1 else 0)
         t.error = if (isError(raw)) errorText(raw) else null
         t.entries = parseListing(raw)
@@ -169,7 +207,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         t.selected = emptySet()
         t.filter = ""
         t.previewPath = null
-        if (record) { nat("hist_record", t.id, dir.path); nat("bm", "recent", dir.path) }
+        if (record) { nat("hist_record", t.id, dir.path); if (!Smb.isSmb(dir.path)) nat("bm", "recent", dir.path) }
         reload(t)
         saveSession()
     }
@@ -210,6 +248,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         val f = File(t.dir, e.name)
         when {
             e.folder -> go(t, f)
+            isSmb(t) -> openRemote(f.path)
             nat("is_archive", f.path) == "true" -> openArchive(t, f)
             else -> OpenFile.view(context, f)?.let { toast(it) }
         }
@@ -233,6 +272,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         scanVolumes()
         panes.forEach { p ->
             val t = p.tab
+            if (isSmb(t)) return@forEach
             if (!t.dir.isDirectory) {
                 var d: File? = t.dir
                 while (d != null && !d.isDirectory) d = d.parentFile
@@ -245,8 +285,61 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         }
     }
 
+    // ---- network folders ---------------------------------------------------------------------------------
+    /** Runs `work` on a thread with a progress dialog; reloads the panes afterwards. */
+    fun runXfer(title: String, work: (XferJob) -> Unit, after: () -> Unit = {}) {
+        val j = XferJob(title)
+        job = j
+        Thread {
+            val err = try { work(j); null } catch (e: Throwable) { Smb.friendly(e) }
+            ui.post {
+                job = null
+                err?.let { toast(it) }
+                if (j.cancel) toast("Cancelled")
+                reloadAll()
+                after()
+            }
+        }.start()
+    }
+
+    /** Downloads a file of a network folder to the cache and hands it to the app chooser. */
+    fun openRemote(path: String) {
+        val dir = File(context.cacheDir, "smb-open")
+        dir.deleteRecursively(); dir.mkdirs()
+        val out = File(dir, Vfs.name(path))
+        var complete = false
+        runXfer("Downloading", { j ->
+            j.text = out.name
+            val total = Vfs.size(path).coerceAtLeast(1)
+            var done = 0L
+            Vfs.input(path).use { i -> out.outputStream().use { o ->
+                val buf = ByteArray(128 * 1024)
+                while (!j.cancel) { val n = i.read(buf); if (n < 0) break; o.write(buf, 0, n); done += n; j.fraction = (done.toFloat() / total).coerceIn(0f, 1f) }
+            } }
+            complete = !j.cancel
+        }, { if (complete) OpenFile.view(context, out)?.let { toast(it) } })
+    }
+
+    /** Called by the connect dialog; `done` gets an error text or null (then the share is shown in the tab). */
+    fun smbConnect(l: SmbLogin, path: String, done: (String?) -> Unit) {
+        Thread {
+            val err = Smb.connect(l)
+            ui.post {
+                if (err == null) {
+                    Smb.remember(context, l)
+                    smbAsk = null
+                    smbTab?.let { t -> t.archiveTop = null; t.archiveOrigin = null; go(t, File(Smb.pseudo(l.host, l.share, path))) }
+                }
+                done(err)
+            }
+        }.start()
+    }
+    fun connectDialog(host: String = "") { smbTab = tab; smbAsk = SmbAddress(host, "", "") }
+    fun openShare(host: String, share: String) { go(tab, File(Smb.pseudo(host, share))) }
+
     // ---- selection ----------------------------------------------------------------------------
     fun toggle(t: TabState, name: String) { t.selected = if (name in t.selected) t.selected - name else t.selected + name }
+    fun selectNone(t: TabState) { t.selected = emptySet() }
     fun selectAll(t: TabState) { t.selected = t.shown.map { it.name }.toSet() }
 
     /** The tab whose selection an operation uses: the focused one, else the other if only it has one. */
@@ -264,12 +357,30 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         if (kind != 2 && inArchive(target)) { toast("An archive is read-only"); return }
         val sources = paths(src)
         if (kind == 2) return // deletion is confirmed first by the screen
+        if (isSmb(src) || isSmb(target)) {
+            val dest = target.dir.path
+            Thread {
+                val conflicts = try { sources.map { Vfs.name(it) }.filter { Vfs.exists(Vfs.join(dest, it)) } } catch (e: Exception) { emptyList() }
+                ui.post {
+                    if (conflicts.isEmpty() || src.dir == target.dir && kind == 1) submit(kind, sources, dest, 2)
+                    else pending = PendingOp(kind, sources, dest, conflicts)
+                }
+            }.start()
+            return
+        }
         val conflicts = nat("conflicts", target.dir.path, *sources.toTypedArray()).lines().filter { it.isNotEmpty() }
         if (conflicts.isEmpty() || src.dir == target.dir && kind == 1) submit(kind, sources, target.dir.path, 2)
         else pending = PendingOp(kind, sources, target.dir.path, conflicts)
     }
 
     fun submit(kind: Int, sources: List<String>, dest: String, conflict: Int) {
+        if (Smb.isSmb(dest) || sources.any { Smb.isSmb(it) }) {
+            panes[sourceIndex].tab.selected = emptySet()
+            runXfer(when (kind) { 0 -> "Copying"; 1 -> "Moving"; else -> "Deleting" }, { j ->
+                if (kind == 2) Vfs.deleteAll(j, sources) else Vfs.transfer(j, sources, dest, conflict, kind == 1)
+            })
+            return
+        }
         nat("op", kind, conflict, if (verify && kind != 2) 1 else 0, dest, *sources.toTypedArray())
         panes[sourceIndex].tab.selected = emptySet()
         Transfers.sync(context, true)
@@ -282,12 +393,21 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     }
 
     fun deletePrompt(): Pair<String, String> {
+        if (isSmb(source)) {
+            val names = source.selected.sorted()
+            return "Delete ${names.size} item(s) on the server?" to (names.take(8).joinToString("\n") + if (names.size > 8) "\n…" else "") + "\n\nThis cannot be undone."
+        }
         val f = nat("delete_prompt", "", *paths(source).toTypedArray()).split('\t')
         return f[0] to f.getOrElse(1) { "" }
     }
 
     fun mkdir(name: String): String {
         if (inArchive(tab)) return "An archive is read-only"
+        if (isSmb(tab)) {
+            val t = tab; val p = Vfs.join(t.dir.path, name)
+            Thread { val e = runCatching { Smb.mkdir(p) }.exceptionOrNull(); ui.post { e?.let { toast(Smb.friendly(it)) }; reload(t) } }.start()
+            return ""
+        }
         val r = nat("mkdir", tab.dir.path, name)
         reload(tab)
         return if (isError(r)) errorText(r) else ""
@@ -296,6 +416,12 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     fun rename(newName: String): String {
         val t = source
         if (inArchive(t)) return "An archive is read-only"
+        if (isSmb(t)) {
+            val p = File(t.dir, t.selected.first()).path
+            t.selected = emptySet()
+            Thread { val e = runCatching { Smb.rename(p, newName) }.exceptionOrNull(); ui.post { e?.let { toast(Smb.friendly(it)) }; reload(t) } }.start()
+            return ""
+        }
         val r = nat("rename", File(t.dir, t.selected.first()).path, newName)
         t.selected = emptySet()
         reload(t)
@@ -304,6 +430,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
 
     // ---- tools -----------------------------------------------------------------------------------
     fun runTool(cmd: String, vararg args: Any, onResult: (String) -> Unit = {}) {
+        if (isSmb(source) || isSmb(target)) { toast("Not available for network folders"); return }
         val id = nat(cmd, *args)
         if (isError(id)) { toast(errorText(id)); return }
         waiting[id.toLong()] = onResult

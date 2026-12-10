@@ -124,6 +124,8 @@ fun Screen(c: Controller) {
             Button(onClick = { c.startOp(0) }, enabled = any, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Copy") }
             Button(onClick = { c.startOp(1) }, enabled = any, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Move") }
             Button(onClick = { dialog = Dlg.Delete }, enabled = any, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Delete") }
+            val all = c.tab.shown.isNotEmpty() && c.tab.selected.size == c.tab.shown.size
+            TextButton(onClick = { if (all) c.selectNone(c.tab) else c.selectAll(c.tab) }, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) { Text(if (all) "None" else "All") }
             Spacer(Modifier.weight(1f))
             if (showTasks) TextButton(onClick = { dialog = Dlg.Tasks }, modifier = Modifier.heightIn(min = 48.dp)) {
                 Text(if (c.tasks.any { it.active }) "Tasks (${c.tasks.count { it.active }})" else "Tasks")
@@ -134,6 +136,7 @@ fun Screen(c: Controller) {
                     @Composable fun item(label: String, enabled: Boolean = true, run: () -> Unit) =
                         DropdownMenuItem({ Text(label) }, { menu = false; run() }, enabled = enabled)
                     item("Select all") { c.selectAll(c.tab) }
+                    item("Select none", any) { c.selectNone(c.tab) }
                     item("Rename…", one) { dialog = Dlg.Rename }
                     item("Multi-rename…", any && !one) { dialog = Dlg.MultiRename }
                     item("New folder…") { dialog = Dlg.MkDir }
@@ -176,6 +179,8 @@ fun Screen(c: Controller) {
         }
     }
 
+    c.smbAsk?.let { SmbDialog(c, it) }
+    c.job?.let { JobDialog(it) }
     c.pending?.let { p ->
         ConflictDialog(p) { choice ->
             c.pending = null
@@ -257,6 +262,8 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                     item(if (t.filterOpen) "Hide filter" else "Filter…") { t.filterOpen = !t.filterOpen; if (!t.filterOpen) t.filter = "" }
                     item(if (t.thumbs) "☑ Thumbnails" else "☐ Thumbnails") { t.thumbs = !t.thumbs }
                     item(if (t.previewOn) "☑ Preview area" else "☐ Preview area") { t.previewOn = !t.previewOn }
+                    item("Select all") { c.focus = index; c.selectAll(t) }
+                    item("Connect to server…") { c.focus = index; c.connectDialog() }
                     item("Edit address") { editing = true }
                     item("New tab") { c.newTab(pane) }
                     item("Reopen closed tab") { c.reopenTab(pane) }
@@ -343,7 +350,7 @@ fun Breadcrumbs(c: Controller, index: Int, onEdit: () -> Unit, modifier: Modifie
             var d: File? = t.dir
             val vr = c.rootOf(t)
             while (d != null && d != vr) { rel.add(0, d); d = d.parentFile }
-            add(c.volumes.firstOrNull { it.second == c.rootOf(t) }?.first.orEmpty() to c.rootOf(t))
+            add((if (c.isSmb(t)) Smb.split(t.dir.path).let { "smb: ${it.first}/${it.second}" } else c.volumes.firstOrNull { it.second == c.rootOf(t) }?.first.orEmpty()) to c.rootOf(t))
             rel.forEach { add(it.name to it) }
         }
     }
@@ -359,12 +366,14 @@ fun Breadcrumbs(c: Controller, index: Int, onEdit: () -> Unit, modifier: Modifie
                 color = if (i == crumbs.lastIndex) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
                 modifier = Modifier.heightIn(min = 48.dp).clickable {
                     c.focus = index
-                    if (i == 0 && top == null && c.volumes.size > 1) vmenu = true
+                    if (i == 0 && top == null) vmenu = true
                     else if (dir == null) c.leaveArchive(t) else if (i == crumbs.lastIndex) onEdit() else c.go(t, dir)
                 }.padding(horizontal = 6.dp).wrapContentHeight(Alignment.CenterVertically),
             )
             DropdownMenu(vmenu, { vmenu = false }) {
                 c.volumes.forEach { (n, f) -> DropdownMenuItem({ Text(n) }, { vmenu = false; c.go(t, f) }) }
+                Smb.connectedShares().forEach { s -> DropdownMenuItem({ Text("smb: $s") }, { vmenu = false; s.split('/').let { c.openShare(it[0], it[1]) } }) }
+                DropdownMenuItem({ Text("Connect to server…") }, { vmenu = false; c.focus = index; c.connectDialog() })
             }
             }
         }
@@ -374,7 +383,8 @@ fun Breadcrumbs(c: Controller, index: Int, onEdit: () -> Unit, modifier: Modifie
 /** Typed address: Done opens the folder; a wrong path keeps the field and shows why. */
 @Composable
 fun AddressEdit(c: Controller, t: TabState, onDone: () -> Unit, modifier: Modifier) {
-    var text by remember { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(t.dir.path, androidx.compose.ui.text.TextRange(t.dir.path.length))) }
+    val start = if (c.isSmb(t)) "smb://" + t.dir.path.removePrefix(Smb.PREFIX) else t.dir.path
+    var text by remember { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(start, androidx.compose.ui.text.TextRange(start.length))) }
     var err by remember { mutableStateOf<String?>(null) }
     val fr = remember { androidx.compose.ui.focus.FocusRequester() }
     LaunchedEffect(Unit) { fr.requestFocus(); text = text.copy(selection = androidx.compose.ui.text.TextRange(0, text.text.length)) }
