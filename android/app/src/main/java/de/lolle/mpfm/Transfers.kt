@@ -23,7 +23,7 @@ class TransferService : Service() {
         nm.createNotificationChannel(NotificationChannel("transfers", "File operations", NotificationManager.IMPORTANCE_LOW))
         val n = Notification.Builder(this, "transfers")
             .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle("Multipane")
+            .setContentTitle("Multipane File Manager")
             .setContentText("File operations are running")
             .setOngoing(true)
             .build()

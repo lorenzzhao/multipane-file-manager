@@ -21,7 +21,9 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -79,7 +81,7 @@ fun Root(activity: ComponentActivity, onController: (Controller) -> Unit) {
     }
     if (!granted) {
         Column(Modifier.fillMaxSize().systemBarsPadding().padding(24.dp), verticalArrangement = Arrangement.Center) {
-            Text("Multipane needs access to all files to copy, move and delete them.", style = MaterialTheme.typography.titleMedium)
+            Text("Multipane File Manager needs access to all files to copy, move and delete them.", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(16.dp))
             Button(onClick = {
                 activity.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${activity.packageName}")))
@@ -243,10 +245,7 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
             TextButton({ c.focus = index; c.back(t) }, enabled = t.histState[0] == '1', contentPadding = small, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Back" }) { Text("◀") }
             TextButton({ c.focus = index; c.forward(t) }, enabled = t.histState[1] == '1', contentPadding = small, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Forward" }) { Text("▶") }
             TextButton({ c.focus = index; c.up(t) }, enabled = c.canGoUp(t), contentPadding = small, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Parent folder" }) { Text("▲") }
-            Text(
-                (if (c.inArchive(t)) "[archive] " + (t.archiveOrigin?.name ?: "") + t.dir.path.removePrefix(t.archiveTop!!.path).ifEmpty { "/" } else t.dir.path.removePrefix(c.root.path).ifEmpty { "/" }),
-                Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, maxLines = 1,
-            )
+            Breadcrumbs(c, index, Modifier.weight(1f))
             Box {
                 TextButton({ c.focus = index; pmenu = true }, contentPadding = small, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Pane menu" }) { Text("⋮") }
                 DropdownMenu(pmenu, { pmenu = false }) {
@@ -322,4 +321,42 @@ fun Thumb(file: File, size: Int, modifier: Modifier = Modifier.size(40.dp), scal
         }
     }
     bmp?.let { Image(it.asImageBitmap(), contentDescription = file.name, modifier = modifier, contentScale = scale) }
+}
+
+/** The address line: every folder of the path is a button that opens it. */
+@Composable
+fun Breadcrumbs(c: Controller, index: Int, modifier: Modifier) {
+    val t = c.panes[index].tab
+    val top = t.archiveTop
+    // label, folder to open; the first crumb of an archive leaves it.
+    val crumbs = buildList<Pair<String, File?>> {
+        if (top != null) {
+            add("[archive ${t.archiveOrigin?.name ?: ""}]" to null)
+            var d: File? = t.dir
+            val rel = mutableListOf<File>()
+            while (d != null && d.path.length >= top.path.length) { rel.add(0, d); if (d == top) break; d = d.parentFile }
+            rel.forEach { add((if (it == top) "/" else it.name) to it) }
+        } else {
+            val rel = mutableListOf<File>()
+            var d: File? = t.dir
+            while (d != null && d != c.root) { rel.add(0, d); d = d.parentFile }
+            add("Storage" to c.root)
+            rel.forEach { add(it.name to it) }
+        }
+    }
+    val scroll = rememberScrollState()
+    LaunchedEffect(t.dir) { scroll.scrollTo(scroll.maxValue) }
+    Row(modifier.horizontalScroll(scroll), verticalAlignment = Alignment.CenterVertically) {
+        crumbs.forEachIndexed { i, (label, dir) ->
+            if (i > 0) Text("›", style = MaterialTheme.typography.bodyLarge)
+            Text(
+                label, style = MaterialTheme.typography.bodyLarge, maxLines = 1,
+                color = if (i == crumbs.lastIndex) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
+                modifier = Modifier.heightIn(min = 48.dp).clickable {
+                    c.focus = index
+                    if (dir == null) c.leaveArchive(t) else if (dir != t.dir) c.go(t, dir)
+                }.padding(horizontal = 6.dp).wrapContentHeight(Alignment.CenterVertically),
+            )
+        }
+    }
 }

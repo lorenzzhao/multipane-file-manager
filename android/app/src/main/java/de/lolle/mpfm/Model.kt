@@ -167,6 +167,12 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         return true
     }
 
+    fun leaveArchive(t: TabState) {
+        val origin = t.archiveOrigin ?: root
+        t.archiveTop = null; t.archiveOrigin = null
+        go(t, origin)
+    }
+
     fun inArchive(t: TabState) = t.archiveTop != null
 
     fun open(t: TabState, e: Entry) {

@@ -6,7 +6,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
-        android:label="Multipane"
+        android:label="Multipane File Manager"
         android:theme="@style/Theme.Mpfm"
         android:allowBackup="false">
         <activity
