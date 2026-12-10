@@ -15,6 +15,7 @@ dependencies = [
  "core-app",
  "core-config",
  "core-ops",
+ "core-tools",
  "jni",
 ]
 

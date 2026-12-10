@@ -49,6 +49,16 @@ pub enum OpKind {
 }
 
 impl OpKind {
+    /// 0 copy, 1 move, 2 delete, 3 trash (the codes of the text interface of a front end).
+    pub fn from_code(code: u8) -> OpKind {
+        match code {
+            0 => OpKind::Copy,
+            1 => OpKind::Move,
+            3 => OpKind::Trash,
+            _ => OpKind::Delete,
+        }
+    }
+
     pub fn title(self) -> &'static str {
         match self {
             OpKind::Copy => "Copying",

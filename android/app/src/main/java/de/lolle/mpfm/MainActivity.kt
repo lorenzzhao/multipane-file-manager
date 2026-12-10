@@ -1,7 +1,10 @@
 package de.lolle.mpfm
 
+import android.Manifest
 import android.content.Intent
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -11,38 +14,62 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.compose.ui.platform.LocalLifecycleOwner
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.io.File
 
 class MainActivity : ComponentActivity() {
+    private var controller: Controller? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Native.init(filesDir.path, filesDir.resolve("config").path, cacheDir.path)
-        setContent { MaterialTheme { Root(this) } }
+        if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        setContent {
+            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+                Surface(Modifier.fillMaxSize()) { Root(this) { controller = it } }
+            }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        controller?.saveSession()
     }
 }
 
 /** True once the app may read and write all shared storage with plain file paths. */
-fun hasAllFilesAccess(): Boolean =
-    Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
+fun hasAllFilesAccess(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
 
 @Composable
-fun Root(activity: ComponentActivity) {
+fun Root(activity: ComponentActivity, onController: (Controller) -> Unit) {
     var granted by remember { mutableStateOf(hasAllFilesAccess()) }
     val owner = LocalLifecycleOwner.current
     DisposableEffect(owner) {
@@ -55,85 +82,84 @@ fun Root(activity: ComponentActivity) {
             Text("Multipane needs access to all files to copy, move and delete them.", style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(16.dp))
             Button(onClick = {
-                activity.startActivity(
-                    Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${activity.packageName}"))
-                )
-            }) { Text("Open settings") }
+                activity.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${activity.packageName}")))
+            }, modifier = Modifier.heightIn(min = 48.dp)) { Text("Open settings") }
         }
     } else {
-        Panes(Environment.getExternalStorageDirectory())
+        val c = remember {
+            Controller(activity, Environment.getExternalStorageDirectory(), File(activity.cacheDir, "archive")).also {
+                it.loadSettings(); it.restoreSession(); onController(it)
+            }
+        }
+        Screen(c)
     }
-}
-
-class PaneState(val root: File) {
-    var dir by mutableStateOf(root)
-    var entries by mutableStateOf(listOf<Entry>())
-    var selected by mutableStateOf(setOf<String>())
-    var error by mutableStateOf<String?>(null)
-
-    fun reload() {
-        val raw = Native.listDir(dir.path, 0, 0)
-        error = if (raw.startsWith("!")) raw.drop(1) else null
-        entries = parseListing(raw)
-        selected = selected.filter { n -> entries.any { it.name == n } }.toSet()
-    }
-
-    fun open(sub: File) { dir = sub; selected = emptySet(); reload() }
-    fun up(): Boolean { if (dir == root) return false; open(dir.parentFile ?: root); return true }
-    fun paths() = selected.joinToString("\n") { File(dir, it).path }
 }
 
 @Composable
-fun Panes(root: File) {
-    val panes = remember { listOf(PaneState(root), PaneState(root)) }
-    var focus by remember { mutableIntStateOf(0) }
-    var tasks by remember { mutableStateOf(listOf<TaskInfo>()) }
-    var confirmDelete by remember { mutableStateOf(false) }
+fun Screen(c: Controller) {
     val cfg = LocalConfiguration.current
     val landscape = cfg.orientation == Configuration.ORIENTATION_LANDSCAPE
     val phone = cfg.smallestScreenWidthDp < 600
+    var dialog by remember { mutableStateOf<Dlg?>(null) }
+    var menu by remember { mutableStateOf(false) }
+    val showTasks = c.tasks.isNotEmpty()
 
-    LaunchedEffect(Unit) { panes.forEach { it.reload() } }
-    LaunchedEffect(Unit) {
-        var done = 0
-        while (true) {
-            tasks = parseTasks(Native.pollTasks())
-            val now = tasks.count { it.state == "done" }
-            if (now != done) { done = now; panes.forEach { it.reload() } }
-            delay(100)
-        }
-    }
-    BackHandler(enabled = !panes[focus].let { it.dir == it.root }) { panes[focus].up() }
+    LaunchedEffect(Unit) { var n = 0; while (true) { c.poll(); if (++n % 14 == 0) c.refreshVisible(); delay(150) } }
+    BackHandler(enabled = c.canGoUp(c.tab)) { c.up(c.tab) }
 
-    // On a phone the focused pane gets the bigger part; a tablet keeps both equal.
-    val big = if (phone) 0.68f else 0.5f
-    val w0 by animateFloatAsState(if (focus == 0) big else 1f - big, label = "w0")
+    // The share rule comes from the shared core; the focused pane animates to it.
+    val share = remember(phone) { nat("focus_share", if (phone) 1 else 0).toFloatOrNull() ?: 0.5f }
+    val w0 by animateFloatAsState(if (c.focus == 0) share else 1f - share, label = "w0")
     val w1 = 1f - w0
 
-    // The source is the pane that holds the selection (the focused one if both do); the other one is the target,
-    // so the target can be focused and navigated without losing the selection.
-    val srcIndex = if (panes[focus].selected.isNotEmpty() || panes[1 - focus].selected.isEmpty()) focus else 1 - focus
-    val src = panes[srcIndex]
-    val dst = panes[1 - srcIndex]
-    fun run(kind: Int) {
-        if (src.selected.isEmpty()) return
-        Native.submit(kind, src.paths(), dst.dir.path)
-        src.selected = emptySet()
-    }
+    val src = c.source
+    val one = src.selected.size == 1
+    val any = src.selected.isNotEmpty()
 
     Column(Modifier.fillMaxSize().systemBarsPadding().padding(6.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            val on = src.selected.isNotEmpty()
-            Button(onClick = { run(0) }, enabled = on) { Text("Copy") }
-            Button(onClick = { run(1) }, enabled = on) { Text("Move") }
-            Button(onClick = { confirmDelete = true }, enabled = on) { Text("Delete") }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(onClick = { c.startOp(0) }, enabled = any, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Copy") }
+            Button(onClick = { c.startOp(1) }, enabled = any, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Move") }
+            Button(onClick = { dialog = Dlg.Delete }, enabled = any, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Delete") }
+            Spacer(Modifier.weight(1f))
+            if (showTasks) TextButton(onClick = { dialog = Dlg.Tasks }, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(if (c.tasks.any { it.active }) "Tasks (${c.tasks.count { it.active }})" else "Tasks")
+            }
+            Box {
+                TextButton(onClick = { menu = true }, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "More actions" }) { Text("⋮") }
+                DropdownMenu(menu, { menu = false }) {
+                    @Composable fun item(label: String, enabled: Boolean = true, run: () -> Unit) =
+                        DropdownMenuItem({ Text(label) }, { menu = false; run() }, enabled = enabled)
+                    item("Select all") { c.selectAll(c.tab) }
+                    item("Rename…", one) { dialog = Dlg.Rename }
+                    item("Multi-rename…", any && !one) { dialog = Dlg.MultiRename }
+                    item("New folder…") { dialog = Dlg.MkDir }
+                    item("View file", one && src.entries.firstOrNull { it.name == src.selected.first() }?.folder == false) { dialog = Dlg.Viewer(File(src.dir, src.selected.first()).path) }
+                    item("Share…", any) { c.toastIf(OpenFile.share(c.context, src.selected.map { File(src.dir, it) }.filter { it.isFile })) }
+                    item("Create zip (into other pane)", any) { c.zipSelected() }
+                    item("Extract (into other pane)", any) { c.extractSelected() }
+                    item("Add to zip selected in other pane", any) { c.addToZip() }
+                    item("SHA-256 of selection", any) {
+                        val files = src.selected.map { File(src.dir, it) }.filter { it.isFile }.map { it.path }
+                        c.runTool("sums", *files.toTypedArray()) { r -> dialog = Dlg.Result("SHA-256", r.lines().filter { it.isNotEmpty() }.joinToString("\n\n") { l -> val f = l.split('\t'); "${File(f.getOrElse(1) { "" }).name}\n${f[0]}" }) }
+                    }
+                    item("Write SHA256SUMS here", any) {
+                        c.runTool("sums_write", src.dir.path, *src.selected.map { File(src.dir, it).path }.toTypedArray()) { c.reloadAll() }
+                    }
+                    item("Verify selected .sha256 / SHA256SUMS", one) {
+                        c.runTool("verify", File(src.dir, src.selected.first()).path) { r -> dialog = Dlg.Result("Verification", r.ifBlank { "Nothing to verify" }) }
+                    }
+                    item("Find files…") { dialog = Dlg.Find }
+                    item("Compare folders…") { dialog = Dlg.Compare }
+                    item("Bookmarks…") { dialog = Dlg.Bookmarks }
+                    item("Sessions…") { dialog = Dlg.Sessions }
+                    item("Settings…") { dialog = Dlg.Settings }
+                }
+            }
         }
-        tasks.filter { it.state == "running" || it.state == "waiting" || it.state == "failed" }.forEach {
-            Text("${it.title}: ${it.state} ${it.text}", style = MaterialTheme.typography.bodySmall)
-            if (it.state == "running") LinearProgressIndicator(progress = { it.fraction }, modifier = Modifier.fillMaxWidth())
-        }
-        val pane0: @Composable (Modifier) -> Unit = { PaneView(panes[0], focus == 0, { focus = 0 }, it) }
-        val pane1: @Composable (Modifier) -> Unit = { PaneView(panes[1], focus == 1, { focus = 1 }, it) }
+        tasksStrip(c)
+        val pane0: @Composable (Modifier) -> Unit = { PaneView(c, 0, it) { dialog = it } }
+        val pane1: @Composable (Modifier) -> Unit = { PaneView(c, 1, it) { dialog = it } }
         if (landscape) {
             Row(Modifier.fillMaxSize().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 pane0(Modifier.weight(w0.coerceAtLeast(0.01f)).fillMaxHeight())
@@ -147,60 +173,153 @@ fun Panes(root: File) {
         }
     }
 
-    if (confirmDelete) {
-        AlertDialog(
-            onDismissRequest = { confirmDelete = false },
-            title = { Text("Delete ${src.selected.size} item(s)?") },
-            text = { Text("This cannot be undone.") },
-            confirmButton = { TextButton(onClick = { confirmDelete = false; run(2) }) { Text("Delete") } },
-            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
-        )
+    c.pending?.let { p ->
+        ConflictDialog(p) { choice ->
+            c.pending = null
+            if (choice != null) c.submit(p.kind, p.sources, p.dest, choice)
+        }
+    }
+    when (val d = dialog) {
+        null -> {}
+        Dlg.MkDir -> TextDialog("New folder", "", "Name", { dialog = null }) { c.mkdir(it) }
+        Dlg.Rename -> TextDialog("Rename", src.selected.firstOrNull() ?: "", "New name", { dialog = null }) { c.rename(it) }
+        Dlg.Delete -> DeleteDialog(c) { dialog = null }
+        Dlg.Find -> FindDialog(c) { dialog = null }
+        Dlg.Compare -> CompareDialog(c) { dialog = null }
+        Dlg.MultiRename -> MultiRenameDialog(c) { dialog = null }
+        Dlg.Bookmarks -> BookmarksDialog(c) { dialog = null }
+        Dlg.Sessions -> SessionsDialog(c) { dialog = null }
+        Dlg.Settings -> SettingsDialog(c, { dialog = Dlg.About }) { dialog = null }
+        Dlg.Tasks -> TasksDialog(c) { dialog = null }
+        Dlg.About -> AboutDialog(c) { dialog = null }
+        is Dlg.Viewer -> ViewerDialog(d.path) { dialog = null }
+        is Dlg.Result -> InfoDialog(d.title, d.text, mono = true) { dialog = null }
     }
 }
 
-@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+fun Controller.toastIf(text: String?) { if (text != null) toast(text) }
+
 @Composable
-fun PaneView(p: PaneState, focused: Boolean, onFocus: () -> Unit, modifier: Modifier) {
+fun tasksStrip(c: Controller) {
+    c.tasks.filter { it.state == "running" || it.state == "waiting" }.forEach {
+        Text("${it.title}: ${it.state} ${it.text}", style = MaterialTheme.typography.bodySmall)
+        if (it.state == "running") LinearProgressIndicator(progress = { it.fraction }, modifier = Modifier.fillMaxWidth())
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit) {
+    val pane = c.panes[index]
+    val t = pane.tab
+    val focused = c.focus == index
     val accent = MaterialTheme.colorScheme.primary
+    var pmenu by remember { mutableStateOf(false) }
     Column(
         modifier
             .border(if (focused) 2.dp else 1.dp, if (focused) accent else MaterialTheme.colorScheme.outlineVariant)
-            .clickable(onClick = onFocus)
+            .clickable { c.focus = index }
     ) {
-        Text(
-            p.dir.path, style = MaterialTheme.typography.labelMedium, maxLines = 1,
-            modifier = Modifier.fillMaxWidth().background(if (focused) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant).padding(6.dp),
-        )
-        p.error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(6.dp)) }
-        LazyColumn(Modifier.weight(1f)) {
-            if (p.dir != p.root) item {
-                Text("📁 ..", Modifier.fillMaxWidth().clickable { onFocus(); p.up() }.padding(10.dp))
-            }
-            items(p.entries, key = { it.name }) { e ->
-                val sel = e.name in p.selected
-                Text(
-                    (if (e.folder) "📁 " else "📄 ") + e.name + if (e.folder) "" else "   ${formatSize(e.size)}",
-                    Modifier.fillMaxWidth()
-                        .background(if (sel) MaterialTheme.colorScheme.secondaryContainer else androidx.compose.ui.graphics.Color.Transparent)
-                        .combinedClickable(
-                            onLongClick = { onFocus(); p.selected = if (sel) p.selected - e.name else p.selected + e.name },
-                            onClick = {
-                                onFocus()
-                                if (e.folder && p.selected.isEmpty()) p.open(File(p.dir, e.name))
-                                else p.selected = if (sel) p.selected - e.name else p.selected + e.name
-                            },
-                        )
-                        .padding(10.dp),
-                    maxLines = 1,
+        // tabs
+        LazyRow(Modifier.fillMaxWidth()) {
+            itemsIndexed(pane.tabs, key = { _, tab -> tab.id }) { i, tab ->
+                FilterChip(
+                    selected = i == pane.current,
+                    onClick = { c.focus = index; if (i == pane.current && pane.tabs.size > 1) c.closeTab(pane, i) else { pane.current = i; c.saveSession() } },
+                    label = { Text((if (tab.dir == c.root) "Storage" else tab.dir.name.ifEmpty { "/" }) + if (i == pane.current && pane.tabs.size > 1) "  ✕" else "", maxLines = 1) },
+                    modifier = Modifier.padding(horizontal = 2.dp).heightIn(min = 48.dp),
                 )
             }
+            item {
+                TextButton(onClick = { c.focus = index; c.newTab(pane) }, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "New tab" }) { Text("+") }
+            }
         }
+        // path bar
+        Row(
+            Modifier.fillMaxWidth().background(if (focused) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val small = PaddingValues(horizontal = 6.dp)
+            TextButton({ c.focus = index; c.back(t) }, enabled = t.histState[0] == '1', contentPadding = small, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Back" }) { Text("◀") }
+            TextButton({ c.focus = index; c.forward(t) }, enabled = t.histState[1] == '1', contentPadding = small, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Forward" }) { Text("▶") }
+            TextButton({ c.focus = index; c.up(t) }, enabled = c.canGoUp(t), contentPadding = small, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Parent folder" }) { Text("▲") }
+            Text(
+                (if (c.inArchive(t)) "[archive] " + (t.archiveOrigin?.name ?: "") + t.dir.path.removePrefix(t.archiveTop!!.path).ifEmpty { "/" } else t.dir.path.removePrefix(c.root.path).ifEmpty { "/" }),
+                Modifier.weight(1f), style = MaterialTheme.typography.labelMedium, maxLines = 1,
+            )
+            Box {
+                TextButton({ c.focus = index; pmenu = true }, contentPadding = small, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Pane menu" }) { Text("⋮") }
+                DropdownMenu(pmenu, { pmenu = false }) {
+                    @Composable fun item(label: String, enabled: Boolean = true, run: () -> Unit) = DropdownMenuItem({ Text(label) }, { pmenu = false; run() }, enabled = enabled)
+                    SORT_NAMES.forEachIndexed { i, n -> item((if (t.sort == i) "● " else "○ ") + "Sort by $n") { t.sort = i; c.reload(t) } }
+                    item(if (t.desc) "☑ Descending" else "☐ Descending") { t.desc = !t.desc; c.reload(t) }
+                    item(if (c.showHidden) "☑ Hidden files" else "☐ Hidden files") { c.setSetting("show_hidden", !c.showHidden) }
+                    item(if (t.filterOpen) "Hide filter" else "Filter…") { t.filterOpen = !t.filterOpen; if (!t.filterOpen) t.filter = "" }
+                    item(if (t.thumbs) "☑ Thumbnails" else "☐ Thumbnails") { t.thumbs = !t.thumbs }
+                    item(if (t.previewOn) "☑ Preview area" else "☐ Preview area") { t.previewOn = !t.previewOn }
+                    item("New tab") { c.newTab(pane) }
+                    item("Reopen closed tab") { c.reopenTab(pane) }
+                    item("Next tab", pane.tabs.size > 1) { c.cycleTab(pane, 1) }
+                    item("Previous tab", pane.tabs.size > 1) { c.cycleTab(pane, -1) }
+                    item(if (c.isBookmarked(t)) "★ Remove bookmark" else "☆ Bookmark folder") { c.toggleBookmark(t) }
+                }
+            }
+        }
+        if (t.filterOpen) {
+            OutlinedTextField(t.filter, { t.filter = it }, singleLine = true, label = { Text("Filter") }, modifier = Modifier.fillMaxWidth())
+        }
+        t.error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(6.dp)) }
+        // list
+        LazyColumn(Modifier.weight(1f)) {
+            if (c.canGoUp(t)) item {
+                Text("📁 ..", Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { c.focus = index; c.up(t) }.padding(12.dp))
+            }
+            val shown = t.shown
+            if (shown.isEmpty() && t.error == null) item {
+                Text(if (t.filter.isNotEmpty()) "Nothing matches the filter" else "This folder is empty", Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+            }
+            items(shown, key = { it.name }) { e ->
+                val sel = e.name in t.selected
+                Row(
+                    Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                        .background(if (sel) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+                        .combinedClickable(
+                            onLongClick = { c.focus = index; c.toggle(t, e.name) },
+                            onClick = {
+                                // The first tap on the other pane only moves the focus there (the pane grows).
+                                if (c.focus != index) { c.focus = index; return@combinedClickable }
+                                if (t.selected.isNotEmpty()) c.toggle(t, e.name)
+                                else if (t.previewOn && !e.folder && nat("is_image", File(t.dir, e.name).path) == "true") t.previewPath = File(t.dir, e.name).path
+                                else c.open(t, e)
+                            },
+                        ).padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (t.thumbs && !e.folder) Thumb(File(t.dir, e.name), 40)
+                    Text(
+                        (if (e.folder) "📁 " else "📄 ") + e.name + if (e.folder) "" else "   ${nat("size_text", e.size)}",
+                        Modifier.weight(1f), maxLines = 1,
+                    )
+                }
+            }
+        }
+        t.previewPath?.takeIf { t.previewOn }?.let { p -> Thumb(File(p), 400, Modifier.fillMaxWidth().height(150.dp), ContentScale.Fit) }
+        Text(c.status(t), Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, maxLines = 1)
     }
 }
 
-fun formatSize(b: Long): String = when {
-    b < 1000 -> "$b B"
-    b < 1_000_000 -> "%.1f kB".format(b / 1e3)
-    b < 1_000_000_000 -> "%.1f MB".format(b / 1e6)
-    else -> "%.1f GB".format(b / 1e9)
+/** An image file as a small picture, decoded off the main thread; other files show nothing. */
+@Composable
+fun Thumb(file: File, size: Int, modifier: Modifier = Modifier.size(40.dp), scale: ContentScale = ContentScale.Crop) {
+    val bmp by produceState<Bitmap?>(null, file.path) {
+        value = withContext(Dispatchers.IO) {
+            if (nat("is_image", file.path) != "true") return@withContext null
+            val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.path, o)
+            var sample = 1
+            while (o.outWidth / (sample * 2) >= size * 2 && o.outHeight / (sample * 2) >= size * 2) sample *= 2
+            BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
+        }
+    }
+    bmp?.let { Image(it.asImageBitmap(), contentDescription = file.name, modifier = modifier, contentScale = scale) }
 }

@@ -62,6 +62,7 @@ def acceptable(expr):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", required=True)
+    ap.add_argument("--package", default=PACKAGE, help="workspace package whose dependencies are listed")
     ap.add_argument("--out", required=True)
     ap.add_argument("--extra", help="markdown appended as 'System and bundled components'")
     ap.add_argument("--json", help="write the inventory as JSON")
@@ -77,7 +78,7 @@ def main():
     by_key = {(p["name"], p["version"]): p for p in meta["packages"]}
     workspace = {p["name"] for p in meta["packages"] if p["source"] is None}
 
-    tree = run(["cargo", "tree", "-e", "normal", "-p", PACKAGE, "--prefix", "none",
+    tree = run(["cargo", "tree", "-e", "normal", "-p", args.package, "--prefix", "none",
                 "--target", args.target, "--format", "{p}"])
     wanted = set()
     for line in tree.splitlines():
