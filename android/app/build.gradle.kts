@@ -38,4 +38,12 @@ dependencies {
     // SMB/Samba client (Apache-2.0), with BouncyCastle (MIT) for the NTLM/AES crypto
     implementation("com.hierynomus:smbj:0.14.0")
     implementation("org.bouncycastle:bcprov-jdk18on:1.80")
+    // share enumeration over DCE/RPC (BSD-3-Clause)
+    implementation("com.rapid7.client:dcerpc:0.12.0")
+}
+
+// dcerpc brings the full Guava 18 (which already contains ListenableFuture); drop the empty stub AndroidX pulls in.
+configurations.all {
+    exclude(group = "com.google.guava", module = "listenablefuture")
+    exclude(group = "org.bouncycastle", module = "bcprov-jdk15on") // the jdk18on build is used instead
 }

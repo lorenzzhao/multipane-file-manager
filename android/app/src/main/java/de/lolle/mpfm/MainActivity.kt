@@ -27,12 +27,18 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import kotlinx.coroutines.launch
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
@@ -157,6 +163,7 @@ fun Screen(c: Controller) {
                     }
                     item("Find files…") { dialog = Dlg.Find }
                     item("Compare folders…") { dialog = Dlg.Compare }
+                    item("Servers…") { dialog = Dlg.Servers }
                     item("Bookmarks…") { dialog = Dlg.Bookmarks }
                     item("Sessions…") { dialog = Dlg.Sessions }
                     item("Settings…") { dialog = Dlg.Settings }
@@ -196,6 +203,7 @@ fun Screen(c: Controller) {
         Dlg.Compare -> CompareDialog(c) { dialog = null }
         Dlg.MultiRename -> MultiRenameDialog(c) { dialog = null }
         Dlg.Bookmarks -> BookmarksDialog(c) { dialog = null }
+        Dlg.Servers -> ServersDialog(c) { dialog = null }
         Dlg.Sessions -> SessionsDialog(c) { dialog = null }
         Dlg.Settings -> SettingsDialog(c, { dialog = Dlg.About }) { dialog = null }
         Dlg.Tasks -> TasksDialog(c) { dialog = null }
@@ -251,7 +259,7 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                         NavBtn("◀", "Back", t.histState[0] == '1') { c.focus = index; c.back(t) }
             NavBtn("▶", "Forward", t.histState[1] == '1') { c.focus = index; c.forward(t) }
             NavBtn("▲", "Parent folder", c.canGoUp(t)) { c.focus = index; c.up(t) }
-            if (editing) AddressEdit(c, t, { editing = false }, Modifier.weight(1f)) else Breadcrumbs(c, index, { editing = true }, Modifier.weight(1f))
+            if (editing) AddressEdit(c, t, { editing = false }, Modifier.weight(1f)) else Breadcrumbs(c, index, { editing = true }, { show(Dlg.Servers) }, Modifier.weight(1f))
             Box {
                 NavBtn("⋮", "Pane menu", true) { c.focus = index; pmenu = true }
                 DropdownMenu(pmenu, { pmenu = false }) {
@@ -264,6 +272,7 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                     item(if (t.previewOn) "☑ Preview area" else "☐ Preview area") { t.previewOn = !t.previewOn }
                     item("Select all") { c.focus = index; c.selectAll(t) }
                     item("Connect to server…") { c.focus = index; c.connectDialog() }
+                    item("Manage servers…") { show(Dlg.Servers) }
                     item("Edit address") { editing = true }
                     item("New tab") { c.newTab(pane) }
                     item("Reopen closed tab") { c.reopenTab(pane) }
@@ -278,13 +287,15 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
         }
         t.error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(6.dp)) }
         // list
-        LazyColumn(Modifier.weight(1f)) {
+        val listState = rememberLazyListState()
+        Box(Modifier.weight(1f)) {
+        LazyColumn(Modifier.fillMaxSize(), state = listState) {
             if (c.canGoUp(t)) item {
                 Text("📁 ..", Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { c.focus = index; c.up(t) }.padding(12.dp))
             }
             val shown = t.shown
             if (shown.isEmpty() && t.error == null) item {
-                Text(if (t.filter.isNotEmpty()) "Nothing matches the filter" else "This folder is empty", Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+                Text(if (t.loading) "Loading…" else if (t.filter.isNotEmpty()) "Nothing matches the filter" else "This folder is empty", Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
             }
             items(shown, key = { it.name }) { e ->
                 val sel = e.name in t.selected
@@ -311,6 +322,8 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                 }
             }
         }
+        ScrollBar(listState, Modifier.align(Alignment.CenterEnd))
+        }
         t.previewPath?.takeIf { t.previewOn }?.let { p -> Thumb(File(p), 400, Modifier.fillMaxWidth().height(150.dp), ContentScale.Fit) }
         Text(c.status(t), Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, maxLines = 1)
     }
@@ -334,7 +347,7 @@ fun Thumb(file: File, size: Int, modifier: Modifier = Modifier.size(40.dp), scal
 
 /** The address line: every folder of the path is a button that opens it. */
 @Composable
-fun Breadcrumbs(c: Controller, index: Int, onEdit: () -> Unit, modifier: Modifier) {
+fun Breadcrumbs(c: Controller, index: Int, onEdit: () -> Unit, onServers: () -> Unit, modifier: Modifier) {
     val t = c.panes[index].tab
     val top = t.archiveTop
     // label, folder to open; the first crumb of an archive leaves it.
@@ -350,7 +363,7 @@ fun Breadcrumbs(c: Controller, index: Int, onEdit: () -> Unit, modifier: Modifie
             var d: File? = t.dir
             val vr = c.rootOf(t)
             while (d != null && d != vr) { rel.add(0, d); d = d.parentFile }
-            add((if (c.isSmb(t)) Smb.split(t.dir.path).let { "smb: ${it.first}/${it.second}" } else c.volumes.firstOrNull { it.second == c.rootOf(t) }?.first.orEmpty()) to c.rootOf(t))
+            add((if (c.isSmb(t)) "smb: " + Smb.split(t.dir.path).first else c.volumes.firstOrNull { it.second == c.rootOf(t) }?.first.orEmpty()) to c.rootOf(t))
             rel.forEach { add(it.name to it) }
         }
     }
@@ -372,8 +385,9 @@ fun Breadcrumbs(c: Controller, index: Int, onEdit: () -> Unit, modifier: Modifie
             )
             DropdownMenu(vmenu, { vmenu = false }) {
                 c.volumes.forEach { (n, f) -> DropdownMenuItem({ Text(n) }, { vmenu = false; c.go(t, f) }) }
-                Smb.connectedShares().forEach { s -> DropdownMenuItem({ Text("smb: $s") }, { vmenu = false; s.split('/').let { c.openShare(it[0], it[1]) } }) }
+                c.servers.forEach { sv -> DropdownMenuItem({ Text("smb: ${sv.host}") }, { vmenu = false; c.focus = index; c.openServer(sv.host) }) }
                 DropdownMenuItem({ Text("Connect to server…") }, { vmenu = false; c.focus = index; c.connectDialog() })
+                DropdownMenuItem({ Text("Manage servers…") }, { vmenu = false; c.focus = index; onServers() })
             }
             }
         }
@@ -408,4 +422,37 @@ fun NavBtn(label: String, description: String, enabled: Boolean, onClick: () -> 
         Modifier.width(30.dp).height(48.dp).clickable(enabled = enabled, onClick = onClick).semantics { contentDescription = description },
         contentAlignment = Alignment.Center,
     ) { Text(label, color = MaterialTheme.colorScheme.primary.copy(alpha = if (enabled) 1f else 0.35f)) }
+}
+
+/** A scroll bar for a list: shows where the visible part is and can be dragged (shown only when the list does not fit). */
+@Composable
+fun ScrollBar(state: LazyListState, modifier: Modifier) {
+    val info = state.layoutInfo
+    val total = info.totalItemsCount
+    val visible = info.visibleItemsInfo
+    if (total == 0 || visible.isEmpty() || (visible.size >= total && state.firstVisibleItemIndex == 0 && state.firstVisibleItemScrollOffset == 0)) return
+    val scope = rememberCoroutineScope()
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    var height by remember { mutableIntStateOf(1) }
+    val avg = visible.sumOf { it.size }.toFloat() / visible.size
+    val viewport = (info.viewportEndOffset - info.viewportStartOffset).toFloat()
+    val position = (state.firstVisibleItemIndex + state.firstVisibleItemScrollOffset / avg.coerceAtLeast(1f)) / total
+    val share = (viewport / avg / total).coerceIn(0.05f, 1f)
+    val thumb = (height * share).coerceAtLeast(with(density) { 32.dp.toPx() })
+    val top = (height - thumb) * (position / (1f - share).coerceAtLeast(0.01f)).coerceIn(0f, 1f)
+    Box(
+        modifier.width(24.dp).fillMaxHeight().onSizeChanged { height = it.height.coerceAtLeast(1) }
+            .pointerInput(total) {
+                detectVerticalDragGestures { change, _ ->
+                    val f = (change.position.y / height).coerceIn(0f, 1f)
+                    scope.launch { state.scrollToItem((f * (total - 1)).toInt()) }
+                }
+            },
+    ) {
+        Box(
+            Modifier.align(Alignment.TopEnd).offset { androidx.compose.ui.unit.IntOffset(0, top.toInt()) }
+                .padding(end = 3.dp).width(6.dp).height(with(density) { thumb.toDp() })
+                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.55f), androidx.compose.foundation.shape.RoundedCornerShape(3.dp)),
+        )
+    }
 }

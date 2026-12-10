@@ -18,8 +18,8 @@ import java.util.EnumSet
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 
-/** What the connect dialog collects. The password is kept only in memory. */
-data class SmbLogin(val host: String, val share: String, val domain: String, val user: String, val password: String)
+/** A configured server (the login the user entered). Empty user means guest. */
+data class SmbLogin(val host: String, val domain: String, val user: String, val password: String)
 
 /** A parsed `smb://host/share/path` address. */
 data class SmbAddress(val host: String, val share: String, val path: String)
@@ -45,15 +45,15 @@ object Smb {
 
     fun isSmb(path: String) = path.startsWith(PREFIX)
     fun pseudo(host: String, share: String, rel: String = "") =
-        PREFIX + host + "/" + share + (if (rel.isEmpty()) "" else "/" + rel.trim('/'))
+        PREFIX + host + (if (share.isEmpty()) "" else "/" + share + (if (rel.isEmpty()) "" else "/" + rel.trim('/')))
 
     /** host, share, path inside the share (with `/`). */
     fun split(path: String): Triple<String, String, String> {
         val p = path.removePrefix(PREFIX).split('/', limit = 3)
         return Triple(p[0], p.getOrElse(1) { "" }, p.getOrElse(2) { "" })
     }
-    fun isConnected(host: String, share: String) = shares["$host/$share"]?.isConnected == true
-    fun connectedShares() = shares.filter { it.value.isConnected }.keys.sorted()
+    fun isConnected(host: String) = conns[host.lowercase()]?.connection?.isConnected == true
+    fun connectedHosts() = conns.filter { it.value.connection.isConnected }.keys.sorted()
 
     private fun nt(rel: String) = rel.trim('/').replace('/', '\\')
 
@@ -65,21 +65,28 @@ object Smb {
         cryptoReady = true
     }
 
-    /** Blocking: connects, logs in and opens the share. Returns an error text or null. */
+    /** Blocking: connects and logs in to the server. Returns an error text or null. */
     fun connect(l: SmbLogin): String? = try {
         prepareCrypto()
-        val key = l.host
+        val key = l.host.lowercase()
         conns.remove(key)?.let { runCatching { it.connection.close() } }
+        shares.keys.filter { it.startsWith("$key/") }.forEach { shares.remove(it)?.let { s -> runCatching { s.close() } } }
         val client = SMBClient()
         val connection = client.connect(l.host)
         val auth = if (l.user.isEmpty()) AuthenticationContext.guest()
         else AuthenticationContext(l.user, l.password.toCharArray(), l.domain)
-        val session = connection.authenticate(auth)
-        conns[key] = Conn(client, connection, session)
-        val share = session.connectShare(l.share) as? DiskShare ?: return "${l.share} is not a file share"
-        shares["${l.host}/${l.share}"] = share
+        conns[key] = Conn(client, connection, connection.authenticate(auth))
         null
     } catch (e: Exception) { friendly(e) }
+
+    private fun listShares(host: String): List<Entry> {
+        val conn = conns[host.lowercase()]?.takeIf { it.connection.isConnected } ?: throw java.io.IOException("Not connected to $host")
+        val names = try {
+            val svc = com.rapid7.client.dcerpc.mssrvs.ServerService(com.rapid7.client.dcerpc.transport.SMBTransportFactories.SRVSVC.getTransport(conn.session))
+            svc.shares0.map { it.netName }
+        } catch (e: Exception) { throw java.io.IOException("Cannot list the shares of $host (${friendly(e)}). Type smb://$host/<share> instead.") }
+        return names.filter { !it.endsWith("$") }.sortedBy { it.lowercase() }.map { Entry(it, true, 0, 0) }
+    }
 
     fun friendly(e: Throwable): String {
         val m = e.message.orEmpty()
@@ -97,11 +104,16 @@ object Smb {
 
     private fun diskShare(path: String): Pair<DiskShare, String> {
         val (h, s, rel) = split(path)
-        val sh = shares["$h/$s"]?.takeIf { it.isConnected } ?: throw java.io.IOException("Not connected to smb://$h/$s")
+        val key = "${h.lowercase()}/$s"
+        shares[key]?.takeIf { it.isConnected }?.let { return it to nt(rel) }
+        val conn = conns[h.lowercase()]?.takeIf { it.connection.isConnected } ?: throw java.io.IOException("Not connected to $h")
+        val sh = conn.session.connectShare(s) as? DiskShare ?: throw java.io.IOException("$s is not a file share")
+        shares[key] = sh
         return sh to nt(rel)
     }
 
     fun list(path: String): List<Entry> {
+        if (split(path).second.isEmpty()) return listShares(split(path).first)
         val (sh, rel) = diskShare(path)
         return sh.list(rel).filter { it.fileName != "." && it.fileName != ".." }.map {
             val dir = (it.fileAttributes and FileAttributes.FILE_ATTRIBUTE_DIRECTORY.value) != 0L
@@ -109,8 +121,8 @@ object Smb {
         }
     }
 
-    fun isDir(path: String): Boolean { val (sh, rel) = diskShare(path); return rel.isEmpty() || sh.folderExists(rel) }
-    fun exists(path: String): Boolean { val (sh, rel) = diskShare(path); return rel.isEmpty() || sh.folderExists(rel) || sh.fileExists(rel) }
+    fun isDir(path: String): Boolean { if (split(path).second.isEmpty()) return true; val (sh, rel) = diskShare(path); return rel.isEmpty() || sh.folderExists(rel) }
+    fun exists(path: String): Boolean { if (split(path).second.isEmpty()) return true; val (sh, rel) = diskShare(path); return rel.isEmpty() || sh.folderExists(rel) || sh.fileExists(rel) }
     fun size(path: String): Long { val (sh, rel) = diskShare(path); return sh.getFileInformation(rel).standardInformation.endOfFile }
     fun mkdir(path: String) { val (sh, rel) = diskShare(path); sh.mkdir(rel) }
     fun deleteTree(path: String) {
@@ -156,13 +168,45 @@ object Smb {
         conns.values.forEach { runCatching { it.connection.close() } }; conns.clear()
     }
 
-    // ---- remembered servers (no passwords) ----------------------------------------------------------
+    // ---- configured servers ----------------------------------------------------------------------------
     private fun prefs(c: Context) = c.getSharedPreferences("smb", Context.MODE_PRIVATE)
-    fun remember(c: Context, l: SmbLogin) = prefs(c).edit().putString("last:" + l.host.lowercase(), "${l.share}\t${l.domain}\t${l.user}").apply()
-    fun recall(c: Context, host: String): SmbLogin {
-        val f = prefs(c).getString("last:" + host.lowercase(), null)?.split('\t').orEmpty()
-        return SmbLogin(host, f.getOrElse(0) { "" }, f.getOrElse(1) { "" }, f.getOrElse(2) { "" }, "")
+
+    /** Saved servers; the password is encrypted with a key that never leaves the Android Keystore. */
+    fun loadServers(c: Context): List<SmbLogin> =
+        prefs(c).getString("servers", "").orEmpty().lines().filter { it.isNotBlank() }.mapNotNull {
+            val f = it.split('\t')
+            if (f.size < 4) null else SmbLogin(f[0], f[2], f[1], if (f[3].isEmpty()) "" else Secret.decrypt(f[3]))
+        }
+
+    fun saveServers(c: Context, list: List<SmbLogin>) {
+        prefs(c).edit().putString("servers", list.joinToString("\n") {
+            listOf(it.host, it.user, it.domain, if (it.password.isEmpty()) "" else Secret.encrypt(it.password)).joinToString("\t")
+        }).apply()
     }
+}
+
+private object Secret {
+    private const val ALIAS = "mpfm-smb"
+    private fun key(): javax.crypto.SecretKey {
+        val ks = java.security.KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (ks.getKey(ALIAS, null) as? javax.crypto.SecretKey)?.let { return it }
+        val g = javax.crypto.KeyGenerator.getInstance(android.security.keystore.KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        g.init(android.security.keystore.KeyGenParameterSpec.Builder(ALIAS,
+            android.security.keystore.KeyProperties.PURPOSE_ENCRYPT or android.security.keystore.KeyProperties.PURPOSE_DECRYPT)
+            .setBlockModes(android.security.keystore.KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(android.security.keystore.KeyProperties.ENCRYPTION_PADDING_NONE).build())
+        return g.generateKey()
+    }
+    fun encrypt(plain: String): String {
+        val c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding"); c.init(javax.crypto.Cipher.ENCRYPT_MODE, key())
+        return android.util.Base64.encodeToString(c.iv + c.doFinal(plain.toByteArray()), android.util.Base64.NO_WRAP)
+    }
+    fun decrypt(text: String): String = try {
+        val raw = android.util.Base64.decode(text, android.util.Base64.NO_WRAP)
+        val c = javax.crypto.Cipher.getInstance("AES/GCM/NoPadding")
+        c.init(javax.crypto.Cipher.DECRYPT_MODE, key(), javax.crypto.spec.GCMParameterSpec(128, raw.copyOfRange(0, 12)))
+        String(c.doFinal(raw, 12, raw.size - 12))
+    } catch (e: Exception) { "" }
 }
 
 /** Progress and cancel flag of a running copy/move/delete that involves network folders. */

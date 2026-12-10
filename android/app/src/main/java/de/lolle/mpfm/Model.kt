@@ -67,13 +67,17 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     }
     /** The volume a tab is on (the internal storage when unsure). */
     fun isSmb(t: TabState) = Smb.isSmb(t.dir.path)
-    fun rootOf(t: TabState): File = if (isSmb(t)) Smb.split(t.dir.path).let { File(Smb.pseudo(it.first, it.second)) } else volumes.map { it.second }.filter { t.dir.path == it.path || t.dir.path.startsWith(it.path + "/") }.maxByOrNull { it.path.length } ?: root
+    fun rootOf(t: TabState): File = if (isSmb(t)) File(Smb.pseudo(Smb.split(t.dir.path).first, "")) else volumes.map { it.second }.filter { t.dir.path == it.path || t.dir.path.startsWith(it.path + "/") }.maxByOrNull { it.path.length } ?: root
     fun inVolume(f: File) = volumes.any { f.path == it.second.path || f.path.startsWith(it.second.path + "/") }
     /** Opens a typed path; returns an error text or null. */
     fun openTyped(t: TabState, text: String): String? {
         parseSmbAddress(text)?.let { a ->
-            if (a.share.isNotEmpty() && Smb.isConnected(a.host, a.share)) { t.archiveTop = null; t.archiveOrigin = null; go(t, File(Smb.pseudo(a.host, a.share, a.path))) }
-            else { smbTab = t; smbAsk = a }
+            smbTab = t
+            if (Smb.isConnected(a.host)) showSmb(t, a)
+            else {
+                val saved = servers.firstOrNull { it.host.equals(a.host, true) }
+                if (saved != null) autoConnect(saved, a) else smbAsk = a
+            }
             return null
         }
         val f = File(text.trim().ifEmpty { return null }).let { if (it.isAbsolute) it else File(t.dir, it.path) }.canonicalFile
@@ -88,6 +92,9 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     /** Set while the connect dialog is open: the address typed (or empty) and the tab that will show the share. */
     var smbAsk by mutableStateOf<SmbAddress?>(null)
     var smbTab: TabState? = null
+    var smbError by mutableStateOf("")
+    /** The configured servers (see the servers dialog); a saved one opens without asking again. */
+    var servers by mutableStateOf(listOf<SmbLogin>())
     /** A running copy/move/delete that involves network folders. */
     var job by mutableStateOf<XferJob?>(null)
     var focus by mutableIntStateOf(0)
@@ -112,6 +119,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
 
     // ---- settings -------------------------------------------------------------------------
     fun loadSettings() {
+        servers = Smb.loadServers(context)
         nat("cfg_get").lines().forEach {
             val f = it.split('\t')
             if (f.size == 2) when (f[0]) {
@@ -207,6 +215,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         t.selected = emptySet()
         t.filter = ""
         t.previewPath = null
+        if (Smb.isSmb(dir.path)) { t.entries = emptyList(); t.error = null; t.loading = true } // no stale list while the new one loads
         if (record) { nat("hist_record", t.id, dir.path); if (!Smb.isSmb(dir.path)) nat("bm", "recent", dir.path) }
         reload(t)
         saveSession()
@@ -320,22 +329,49 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         }, { if (complete) OpenFile.view(context, out)?.let { toast(it) } })
     }
 
-    /** Called by the connect dialog; `done` gets an error text or null (then the share is shown in the tab). */
-    fun smbConnect(l: SmbLogin, path: String, done: (String?) -> Unit) {
+    private fun showSmb(t: TabState, a: SmbAddress) {
+        t.archiveTop = null; t.archiveOrigin = null
+        go(t, File(Smb.pseudo(a.host, a.share, a.path)))
+    }
+
+    /** Connects with a saved login; if that fails the dialog opens with the reason. */
+    private fun autoConnect(saved: SmbLogin, a: SmbAddress) {
+        val t = smbTab ?: return
+        t.entries = emptyList(); t.loading = true
+        Thread {
+            val err = Smb.connect(saved)
+            ui.post {
+                t.loading = false
+                if (err == null) showSmb(t, a) else { smbError = err; smbAsk = a }
+            }
+        }.start()
+    }
+
+    /** Called by the connect dialog; `done` gets an error text or null (then the server is saved and shown in the tab). */
+    fun smbConnect(l: SmbLogin, path: String, share: String, done: (String?) -> Unit) {
         Thread {
             val err = Smb.connect(l)
             ui.post {
                 if (err == null) {
-                    Smb.remember(context, l)
-                    smbAsk = null
-                    smbTab?.let { t -> t.archiveTop = null; t.archiveOrigin = null; go(t, File(Smb.pseudo(l.host, l.share, path))) }
+                    saveServer(l)
+                    smbAsk = null; smbError = ""
+                    smbTab?.let { t -> showSmb(t, SmbAddress(l.host, share, path)) }
                 }
                 done(err)
             }
         }.start()
     }
-    fun connectDialog(host: String = "") { smbTab = tab; smbAsk = SmbAddress(host, "", "") }
-    fun openShare(host: String, share: String) { go(tab, File(Smb.pseudo(host, share))) }
+
+    fun saveServer(l: SmbLogin) {
+        servers = servers.filter { !it.host.equals(l.host, true) } + l
+        Smb.saveServers(context, servers)
+    }
+    fun removeServer(host: String) {
+        servers = servers.filter { !it.host.equals(host, true) }
+        Smb.saveServers(context, servers)
+    }
+    fun connectDialog(host: String = "") { smbTab = tab; smbError = ""; smbAsk = SmbAddress(host, "", "") }
+    fun openServer(host: String) { openTyped(tab, "smb://$host") }
 
     // ---- selection ----------------------------------------------------------------------------
     fun toggle(t: TabState, name: String) { t.selected = if (name in t.selected) t.selected - name else t.selected + name }

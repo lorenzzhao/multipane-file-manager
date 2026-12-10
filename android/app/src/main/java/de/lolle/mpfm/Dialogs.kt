@@ -23,6 +23,7 @@ sealed class Dlg {
     data object Compare : Dlg()
     data object MultiRename : Dlg()
     data object Bookmarks : Dlg()
+    data object Servers : Dlg()
     data object Sessions : Dlg()
     data object Settings : Dlg()
     data object Tasks : Dlg()
@@ -364,43 +365,76 @@ fun AboutDialog(c: Controller, onClose: () -> Unit) {
     )
 }
 
-/** Server login for a network (Samba/SMB) folder. The password is only kept while the app runs. */
+/** Login for a server. Connect saves it in the server list; Save only stores it. An empty user means guest. */
 @Composable
 fun SmbDialog(c: Controller, ask: SmbAddress) {
-    val ctx = androidx.compose.ui.platform.LocalContext.current
-    val known = remember(ask) { if (ask.host.isNotEmpty()) Smb.recall(ctx, ask.host) else SmbLogin("", "", "", "", "") }
+    val saved = remember(ask) { c.servers.firstOrNull { it.host.equals(ask.host, true) } }
     var host by remember { mutableStateOf(ask.host) }
-    var share by remember { mutableStateOf(ask.share.ifEmpty { known.share }) }
-    var domain by remember { mutableStateOf(known.domain) }
-    var user by remember { mutableStateOf(known.user) }
-    var pass by remember { mutableStateOf("") }
+    var domain by remember { mutableStateOf(saved?.domain.orEmpty()) }
+    var user by remember { mutableStateOf(saved?.user.orEmpty()) }
+    var pass by remember { mutableStateOf(saved?.password.orEmpty()) }
+    var keep by remember { mutableStateOf(true) }
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf(c.smbError) }
+    fun login() = SmbLogin(host.trim(), domain.trim(), user.trim(), if (keep) pass else "")
     fun connect() {
-        if (host.isBlank() || share.isBlank()) { error = "Enter the server and the share name"; return }
+        if (host.isBlank()) { error = "Enter the server name or address"; return }
         busy = true; error = ""
-        c.smbConnect(SmbLogin(host.trim(), share.trim().trim('/'), domain.trim(), user.trim(), pass), ask.path) { e -> busy = false; error = e ?: "" }
+        c.smbConnect(login(), ask.path, ask.share) { e -> busy = false; error = e ?: "" }
     }
     AlertDialog(
         onDismissRequest = { if (!busy) c.smbAsk = null },
-        title = { Text("Connect to server") },
+        title = { Text("Server") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 OutlinedTextField(host, { host = it }, singleLine = true, label = { Text("Server (host or address)") }, enabled = !busy)
-                OutlinedTextField(share, { share = it }, singleLine = true, label = { Text("Share name") }, enabled = !busy)
                 OutlinedTextField(user, { user = it }, singleLine = true, label = { Text("User (empty = guest)") }, enabled = !busy)
                 OutlinedTextField(pass, { pass = it }, singleLine = true, label = { Text("Password") }, enabled = !busy,
                     visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                     keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(keyboardType = androidx.compose.ui.text.input.KeyboardType.Password, imeAction = androidx.compose.ui.text.input.ImeAction.Go),
                     keyboardActions = androidx.compose.foundation.text.KeyboardActions(onGo = { connect() }))
                 OutlinedTextField(domain, { domain = it }, singleLine = true, label = { Text("Domain / workgroup (optional)") }, enabled = !busy)
+                Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Checkbox(keep, { keep = it }, enabled = !busy)
+                    Text("Remember the password (encrypted on this device)", style = MaterialTheme.typography.bodySmall)
+                }
                 if (busy) Text("Connecting…", style = MaterialTheme.typography.bodySmall)
                 if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
-                Text("The password is not saved.", style = MaterialTheme.typography.bodySmall)
             }
         },
-        confirmButton = { TextButton(onClick = { connect() }, enabled = !busy) { Text("Connect") } },
+        confirmButton = {
+            Row {
+                TextButton(onClick = { if (host.isNotBlank()) { c.saveServer(login()); c.smbAsk = null } else error = "Enter the server name or address" }, enabled = !busy) { Text("Save") }
+                TextButton(onClick = { connect() }, enabled = !busy) { Text("Connect") }
+            }
+        },
         dismissButton = { TextButton(onClick = { c.smbAsk = null }, enabled = !busy) { Text("Cancel") } },
+    )
+}
+
+/** The configured servers: open, edit or remove each, or add one. */
+@Composable
+fun ServersDialog(c: Controller, onClose: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onClose,
+        title = { Text("Servers") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (c.servers.isEmpty()) Text("No servers yet. Type smb://server in the address line or add one here.", style = MaterialTheme.typography.bodySmall)
+                c.servers.forEach { sv ->
+                    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).clickable { onClose(); c.openServer(sv.host) }) {
+                            Text("smb://${sv.host}", maxLines = 1)
+                            Text(if (sv.user.isEmpty()) "guest" else sv.user, style = MaterialTheme.typography.bodySmall)
+                        }
+                        TextButton(onClick = { onClose(); c.smbTab = c.tab; c.smbError = ""; c.smbAsk = SmbAddress(sv.host, "", "") }) { Text("Edit") }
+                        TextButton(onClick = { c.removeServer(sv.host) }) { Text("Remove") }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { onClose(); c.connectDialog() }) { Text("Add server…") } },
+        dismissButton = { TextButton(onClick = onClose) { Text("Close") } },
     )
 }
 
