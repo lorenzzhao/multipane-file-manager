@@ -54,12 +54,15 @@ object OpenFile {
 
     /** Null when an app opened the file, else a message. */
     fun view(context: Context, f: File): String? = try {
-        val i = Intent(Intent.ACTION_VIEW).setDataAndType(uri(context, f), mime(f))
-            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        context.startActivity(i)
+        val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri(context, f), mime(f))
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        // the system's own app chooser, so the user picks (and can remember) the app
+        context.startActivity(Intent.createChooser(view, f.name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         null
-    } catch (e: Exception) {
+    } catch (e: android.content.ActivityNotFoundException) {
         "No app can open ${f.name}"
+    } catch (e: Exception) {
+        "Cannot open ${f.name}: ${e.message}"
     }
 
     fun share(context: Context, files: List<File>): String? = try {
