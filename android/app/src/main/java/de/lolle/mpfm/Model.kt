@@ -45,6 +45,37 @@ class PaneState(val index: Int) {
 
 /** All state and actions of the app; the composables only show it. */
 class Controller(val context: Context, val root: File, val archiveCache: File) {
+    /** Storage volumes: the internal storage first, then every mounted SD card or USB drive under /storage. */
+    var volumes by mutableStateOf(listOf("Internal storage" to root))
+    fun scanVolumes() {
+        val found = linkedSetOf<File>()
+        try {
+            val sm = context.getSystemService(android.os.storage.StorageManager::class.java)
+            for (v in sm.storageVolumes) {
+                if (v.isPrimary || v.state != android.os.Environment.MEDIA_MOUNTED) continue
+                val dir = if (android.os.Build.VERSION.SDK_INT >= 30) v.directory
+                else v.javaClass.getMethod("getPath").invoke(v)?.let { File(it as String) }
+                if (dir != null) found.add(dir)
+            }
+        } catch (e: Exception) { /* fall back to the folder scan below */ }
+        (File("/storage").listFiles() ?: emptyArray())
+            .filter { it.name != "emulated" && it.name != "self" && it.isDirectory && it.canRead() }
+            .forEach { f -> if (found.none { it.path == f.path }) found.add(f) }
+        val extra = found.filter { it.path != root.path }.sortedBy { it.path }
+        volumes = listOf("Internal storage" to root) + extra.mapIndexed { i, f -> (if (extra.size == 1) "SD card" else "SD card ${i + 1}") to f }
+    }
+    /** The volume a tab is on (the internal storage when unsure). */
+    fun rootOf(t: TabState): File = volumes.map { it.second }.filter { t.dir.path == it.path || t.dir.path.startsWith(it.path + "/") }.maxByOrNull { it.path.length } ?: root
+    fun inVolume(f: File) = volumes.any { f.path == it.second.path || f.path.startsWith(it.second.path + "/") }
+    /** Opens a typed path; returns an error text or null. */
+    fun openTyped(t: TabState, text: String): String? {
+        val f = File(text.trim().ifEmpty { return null }).let { if (it.isAbsolute) it else File(t.dir, it.path) }.canonicalFile
+        if (!f.isDirectory) return if (f.exists()) "Not a folder: ${f.name}" else "No such folder"
+        if (!inVolume(f)) return "Outside the storage"
+        t.archiveTop = null; t.archiveOrigin = null
+        go(t, f); return null
+    }
+
     val panes = listOf(PaneState(0), PaneState(1))
     var focus by mutableIntStateOf(0)
     var tasks by mutableStateOf(listOf<TaskInfo>())
@@ -150,7 +181,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     fun back(t: TabState) = historyStep(t, -1)
     fun forward(t: TabState) = historyStep(t, 1)
 
-    fun canGoUp(t: TabState) = t.archiveTop != null || t.dir != root
+    fun canGoUp(t: TabState) = t.archiveTop != null || t.dir != rootOf(t)
     /** Goes to the parent folder; at the top of an archive, back to the folder it was opened from. */
     fun up(t: TabState): Boolean {
         val top = t.archiveTop
@@ -162,7 +193,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
             } else go(t, t.dir.parentFile ?: top)
             return true
         }
-        if (t.dir == root) return false
+        if (t.dir == rootOf(t)) return false
         go(t, t.dir.parentFile ?: root)
         return true
     }
@@ -199,12 +230,13 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
 
     /** Follows changes on disk: a visible folder that vanished moves to the nearest existing parent, others are re-read. */
     fun refreshVisible() {
+        scanVolumes()
         panes.forEach { p ->
             val t = p.tab
             if (!t.dir.isDirectory) {
                 var d: File? = t.dir
                 while (d != null && !d.isDirectory) d = d.parentFile
-                go(t, d?.takeIf { it.path.startsWith(root.path) || t.archiveTop != null } ?: root)
+                go(t, d?.takeIf { inVolume(it) || t.archiveTop != null } ?: root)
             } else if (tasks.none { it.active }) {
                 val before = t.entries
                 reload(t)
@@ -343,7 +375,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
             val mine = lines.filter { it[0] == if (i == 0) "L" else "R" }
             p.tabs.clear()
             mine.forEach { f ->
-                val dir = File(f[2]).takeIf { it.isDirectory && (it.path.startsWith(root.path)) } ?: root
+                val dir = File(f[2]).takeIf { it.isDirectory && inVolume(it) } ?: root
                 newTab(p, dir, f[3])
             }
             p.current = mine.first()[1].toIntOrNull()?.coerceIn(0, p.tabs.lastIndex) ?: 0
@@ -354,6 +386,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     }
 
     fun restoreSession() {
+        scanVolumes()
         if (!(restore && applySession(nat("session_load", root.path)))) {
             restoring = true
             panes.forEach { p -> p.tabs.clear(); newTab(p, root) }

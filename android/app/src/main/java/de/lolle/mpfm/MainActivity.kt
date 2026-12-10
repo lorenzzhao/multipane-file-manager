@@ -22,6 +22,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
@@ -217,6 +218,7 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
     val focused = c.focus == index
     val accent = MaterialTheme.colorScheme.primary
     var pmenu by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf(false) }
     Column(
         modifier
             .border(if (focused) 2.dp else 1.dp, if (focused) accent else MaterialTheme.colorScheme.outlineVariant)
@@ -228,7 +230,7 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                 FilterChip(
                     selected = i == pane.current,
                     onClick = { c.focus = index; if (i == pane.current && pane.tabs.size > 1) c.closeTab(pane, i) else { pane.current = i; c.saveSession() } },
-                    label = { Text((if (tab.dir == c.root) "Storage" else tab.dir.name.ifEmpty { "/" }) + if (i == pane.current && pane.tabs.size > 1) "  ✕" else "", maxLines = 1) },
+                    label = { Text((c.volumes.firstOrNull { it.second == tab.dir }?.first ?: tab.dir.name.ifEmpty { "/" }) + if (i == pane.current && pane.tabs.size > 1) "  ✕" else "", maxLines = 1) },
                     modifier = Modifier.padding(horizontal = 2.dp).heightIn(min = 48.dp),
                 )
             }
@@ -241,13 +243,12 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
             Modifier.fillMaxWidth().background(if (focused) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val small = PaddingValues(horizontal = 6.dp)
-            TextButton({ c.focus = index; c.back(t) }, enabled = t.histState[0] == '1', contentPadding = small, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Back" }) { Text("◀") }
-            TextButton({ c.focus = index; c.forward(t) }, enabled = t.histState[1] == '1', contentPadding = small, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Forward" }) { Text("▶") }
-            TextButton({ c.focus = index; c.up(t) }, enabled = c.canGoUp(t), contentPadding = small, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Parent folder" }) { Text("▲") }
-            Breadcrumbs(c, index, Modifier.weight(1f))
+                        NavBtn("◀", "Back", t.histState[0] == '1') { c.focus = index; c.back(t) }
+            NavBtn("▶", "Forward", t.histState[1] == '1') { c.focus = index; c.forward(t) }
+            NavBtn("▲", "Parent folder", c.canGoUp(t)) { c.focus = index; c.up(t) }
+            if (editing) AddressEdit(c, t, { editing = false }, Modifier.weight(1f)) else Breadcrumbs(c, index, { editing = true }, Modifier.weight(1f))
             Box {
-                TextButton({ c.focus = index; pmenu = true }, contentPadding = small, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Pane menu" }) { Text("⋮") }
+                NavBtn("⋮", "Pane menu", true) { c.focus = index; pmenu = true }
                 DropdownMenu(pmenu, { pmenu = false }) {
                     @Composable fun item(label: String, enabled: Boolean = true, run: () -> Unit) = DropdownMenuItem({ Text(label) }, { pmenu = false; run() }, enabled = enabled)
                     SORT_NAMES.forEachIndexed { i, n -> item((if (t.sort == i) "● " else "○ ") + "Sort by $n") { t.sort = i; c.reload(t) } }
@@ -256,6 +257,7 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                     item(if (t.filterOpen) "Hide filter" else "Filter…") { t.filterOpen = !t.filterOpen; if (!t.filterOpen) t.filter = "" }
                     item(if (t.thumbs) "☑ Thumbnails" else "☐ Thumbnails") { t.thumbs = !t.thumbs }
                     item(if (t.previewOn) "☑ Preview area" else "☐ Preview area") { t.previewOn = !t.previewOn }
+                    item("Edit address") { editing = true }
                     item("New tab") { c.newTab(pane) }
                     item("Reopen closed tab") { c.reopenTab(pane) }
                     item("Next tab", pane.tabs.size > 1) { c.cycleTab(pane, 1) }
@@ -325,7 +327,7 @@ fun Thumb(file: File, size: Int, modifier: Modifier = Modifier.size(40.dp), scal
 
 /** The address line: every folder of the path is a button that opens it. */
 @Composable
-fun Breadcrumbs(c: Controller, index: Int, modifier: Modifier) {
+fun Breadcrumbs(c: Controller, index: Int, onEdit: () -> Unit, modifier: Modifier) {
     val t = c.panes[index].tab
     val top = t.archiveTop
     // label, folder to open; the first crumb of an archive leaves it.
@@ -339,24 +341,61 @@ fun Breadcrumbs(c: Controller, index: Int, modifier: Modifier) {
         } else {
             val rel = mutableListOf<File>()
             var d: File? = t.dir
-            while (d != null && d != c.root) { rel.add(0, d); d = d.parentFile }
-            add("Storage" to c.root)
+            val vr = c.rootOf(t)
+            while (d != null && d != vr) { rel.add(0, d); d = d.parentFile }
+            add(c.volumes.firstOrNull { it.second == c.rootOf(t) }?.first.orEmpty() to c.rootOf(t))
             rel.forEach { add(it.name to it) }
         }
     }
     val scroll = rememberScrollState()
     LaunchedEffect(t.dir) { scroll.scrollTo(scroll.maxValue) }
-    Row(modifier.horizontalScroll(scroll), verticalAlignment = Alignment.CenterVertically) {
+    Row(modifier.horizontalScroll(scroll).clickable { onEdit() }, verticalAlignment = Alignment.CenterVertically) {
         crumbs.forEachIndexed { i, (label, dir) ->
             if (i > 0) Text("›", style = MaterialTheme.typography.bodyLarge)
+            var vmenu by remember { mutableStateOf(false) }
+            Box {
             Text(
                 label, style = MaterialTheme.typography.bodyLarge, maxLines = 1,
                 color = if (i == crumbs.lastIndex) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
                 modifier = Modifier.heightIn(min = 48.dp).clickable {
                     c.focus = index
-                    if (dir == null) c.leaveArchive(t) else if (dir != t.dir) c.go(t, dir)
+                    if (i == 0 && top == null && c.volumes.size > 1) vmenu = true
+                    else if (dir == null) c.leaveArchive(t) else if (i == crumbs.lastIndex) onEdit() else c.go(t, dir)
                 }.padding(horizontal = 6.dp).wrapContentHeight(Alignment.CenterVertically),
             )
+            DropdownMenu(vmenu, { vmenu = false }) {
+                c.volumes.forEach { (n, f) -> DropdownMenuItem({ Text(n) }, { vmenu = false; c.go(t, f) }) }
+            }
+            }
         }
     }
+}
+
+/** Typed address: Done opens the folder; a wrong path keeps the field and shows why. */
+@Composable
+fun AddressEdit(c: Controller, t: TabState, onDone: () -> Unit, modifier: Modifier) {
+    var text by remember { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(t.dir.path, androidx.compose.ui.text.TextRange(t.dir.path.length))) }
+    var err by remember { mutableStateOf<String?>(null) }
+    val fr = remember { androidx.compose.ui.focus.FocusRequester() }
+    LaunchedEffect(Unit) { fr.requestFocus(); text = text.copy(selection = androidx.compose.ui.text.TextRange(0, text.text.length)) }
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        OutlinedTextField(
+            text, { text = it; err = null }, singleLine = true, isError = err != null,
+            textStyle = MaterialTheme.typography.bodyLarge,
+            supportingText = err?.let { { Text(it) } },
+            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Go, keyboardType = androidx.compose.ui.text.input.KeyboardType.Uri),
+            keyboardActions = androidx.compose.foundation.text.KeyboardActions(onGo = { err = c.openTyped(t, text.text); if (err == null) onDone() }),
+            modifier = Modifier.weight(1f).focusRequester(fr).semantics { contentDescription = "Address" },
+        )
+        NavBtn("✕", "Cancel address editing", true, onDone)
+    }
+}
+
+/** A compact toolbar button: 30 dp wide so the address line gets the room, still 48 dp high. */
+@Composable
+fun NavBtn(label: String, description: String, enabled: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier.width(30.dp).height(48.dp).clickable(enabled = enabled, onClick = onClick).semantics { contentDescription = description },
+        contentAlignment = Alignment.Center,
+    ) { Text(label, color = MaterialTheme.colorScheme.primary.copy(alpha = if (enabled) 1f else 0.35f)) }
 }
