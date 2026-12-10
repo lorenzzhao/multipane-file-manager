@@ -1,0 +1,129 @@
+# Requirements of multipane-file-manager (mpfm)
+
+Structure: **Part 1** holds the requirements common to all platforms. **Part 2** (Linux) and
+**Part 3** (Android) extend or restrict them for one platform. The shared logic lives in the core crates
+(`core-config`, `core-ops`, `core-tools`, `core-app`); each platform has its own front end
+(`app-gtk` for Linux, `android/` with the `android-bridge` crate for Android).
+
+Wording: **shall** = required, **should** = wanted. Status: ✔ implemented, ◐ partly, ○ planned, – not applicable.
+The Linux status reflects the README and the headless self-test; the Android status reflects branch `feature/android`.
+
+## Part 1 – Common requirements (all platforms)
+
+### 1.1 Panes and navigation
+| ID | Requirement | Linux | Android |
+|---|---|---|---|
+| CR-1 | The app shall show two folder panes at the same time. File operations work from one pane into the other. | ✔ | ✔ |
+| CR-2 | Exactly one pane has the focus; it shall be visibly marked. A tap/click anywhere in a pane focuses it. | ✔ | ✔ |
+| CR-3 | A pane shall open a folder, go to its parent, and show a ".." row to go one level up. | ✔ | ✔ |
+| CR-4 | Each pane shall keep a navigation history (back/forward, at most 200 entries). | ✔ | ○ |
+| CR-5 | Each pane shall support several tabs, reopening the last closed tab (at most 20 kept), and shall never close the last tab. | ✔ | ○ |
+| CR-6 | The layout, tabs and folders shall be restored on the next start; folders that no longer exist fall back to the home folder. | ✔ | ○ |
+| CR-7 | Named sessions (saved layouts) shall be savable, loadable, renamable and deletable. | ✔ | ○ |
+| CR-8 | A pane shall react to changes on disk (also made by running tasks) and shall move to the nearest existing folder when its folder disappears. | ✔ | ◐ (reloads after tasks) |
+
+### 1.2 Listing
+| ID | Requirement | Linux | Android |
+|---|---|---|---|
+| CR-10 | The list shall show folders first, then files, sorted by name (case-insensitive), size or modified time, ascending or descending. The order is the one of `core-app::listing`. | ✔ | ◐ (name only) |
+| CR-11 | Hidden files shall be hidden by default and switchable. | ✔ | ○ |
+| CR-12 | A quick filter shall narrow the current listing; typing a name jumps to it. | ✔ | ○ |
+| CR-13 | A status line shall show item count, selection size and free space. | ✔ | ○ |
+| CR-14 | Empty or unreadable folders shall explain themselves. | ✔ | ◐ (errors shown) |
+| CR-15 | Photos: optional thumbnails and a preview area. | ✔ | ○ |
+
+### 1.3 File operations
+| ID | Requirement | Linux | Android |
+|---|---|---|---|
+| CR-20 | Copy, move, delete, rename and new folder shall be available. Copy and move go to the other pane's folder. | ✔ | ◐ (no rename, no new folder) |
+| CR-21 | Long operations shall run in the background with progress and cancel; the app stays usable. | ✔ | ✔ |
+| CR-22 | Tasks of one pane pair shall run one after another in a task queue showing waiting, running, done, failed and cancelled tasks. | ✔ | ◐ (running/failed shown) |
+| CR-23 | Name conflicts shall be resolved by skip, keep both (`name (1).ext`) or overwrite, chosen by the user. | ✔ | ◐ (always keep both) |
+| CR-24 | Copies shall keep modification times and permissions where the file system allows. | ✔ | ✔ |
+| CR-25 | An optional verify-after-copy (SHA-256) shall be available. | ✔ | ○ |
+| CR-26 | Copying or moving a folder into itself shall be refused. | ✔ | ✔ |
+| CR-27 | Permanent deletion shall always ask first and say that it cannot be undone. | ✔ | ✔ |
+| CR-28 | No operation shall lose data silently: a failed or cancelled move leaves the source in place. | ✔ | ✔ |
+| CR-29 | Items that cannot be moved to a trash are deleted only after an explicit confirmation. | ✔ | ✔ |
+| CR-30 | Invalid names (empty, containing `/`, `.` or `..`) shall be refused when renaming or creating. | ✔ | ○ |
+
+### 1.4 Tools
+| ID | Requirement | Linux | Android |
+|---|---|---|---|
+| CR-40 | Find files by name pattern, content and size. | ✔ | ○ |
+| CR-41 | Multi-rename with template, counter, find/replace and case. | ✔ | ○ |
+| CR-42 | Compare two folders and one-way sync that never deletes. | ✔ | ○ |
+| CR-43 | SHA-256 checksums: write and verify `SHA256SUMS`. | ✔ | ○ |
+| CR-44 | Browse zip, 7z and tar archives read-only; extract; create a zip; add to a zip. RAR and password-protected 7z are not supported. | ✔ | ○ |
+| CR-45 | Quick viewer for text, hex and images. | ✔ | ○ |
+| CR-46 | Bookmarks: folder favorites and pane-pair bookmarks, with a manager; recent folders. | ✔ | ○ |
+
+### 1.5 Settings and data
+| ID | Requirement | Linux | Android |
+|---|---|---|---|
+| CR-50 | Settings, bookmarks, session and saved sessions shall be stored as TOML files via `core-config`; all keys are optional and unknown content is kept when saving. | ✔ | ○ |
+| CR-51 | Settings shall include show-hidden, verify-after-copy, restore-session, auto-hide-progress and auto-clear-finished. | ✔ | ○ |
+| CR-52 | The base folders (home, config, cache) shall be injectable so that a platform need not use environment variables (`core_config::set_base_dirs`). | – | ✔ |
+
+### 1.6 Architecture and quality
+| ID | Requirement | Linux | Android |
+|---|---|---|---|
+| CR-60 | Logic that does not depend on a GUI toolkit shall live in the core crates; a front end shall only contain widgets, gestures and platform access. | ✔ | ✔ |
+| CR-61 | The core crates shall build for the desktop and for Android (`aarch64-linux-android`, `x86_64-linux-android`) with `--no-default-features`. | ✔ | ✔ |
+| CR-62 | Behaviour that both platforms share (sort order, task states, conflict policy, history/tab limits, dialog wording) shall come from the same core code, not be re-implemented per platform. | ✔ | ◐ |
+| CR-63 | All core logic shall have unit tests; destructive operations shall have stress tests (deep trees, odd names, cancel at every step, hostile archives). | ✔ | ✔ (host tests) |
+| CR-64 | Tests shall never touch real user data or network storage; they use temporary folders and private fixtures only. | ✔ | ✔ |
+| CR-65 | The UI language is English. | ✔ | ✔ |
+| CR-66 | The program shall be free software under the MIT licence; third-party licence notices shall ship with every distributed artifact. | ✔ | ○ (notices for the APK) |
+| CR-67 | No passwords or secrets shall be stored in settings, logs or addresses. | ✔ | ✔ |
+
+## Part 2 – Linux extension (`app-gtk`)
+
+| ID | Requirement | Status |
+|---|---|---|
+| LX-1 | The front end is GTK 4 (4.12 or newer) with the binary `mpfm`; it runs on Debian/Ubuntu, packaged as `.deb`. | ✔ |
+| LX-2 | Panes come in left/right pairs; up to 8 pairs are stacked vertically with draggable sashes. A double click on a sash resets it to 50:50 (between rows: equal height of the two neighbours). | ✔ |
+| LX-3 | The app shall be fully usable by keyboard, with the default keys of the README, configurable in `settings.toml`; plain keys edit text while a text field has the focus. | ✔ |
+| LX-4 | A menu bar shall show every action with its shortcut; F1 lists all shortcuts. | ✔ |
+| LX-5 | An editable address bar per pane (Ctrl+L) takes absolute and relative paths, `~`, `..` and server addresses, with shell-like Tab completion. | ✔ |
+| LX-6 | Drag and drop between panes and from/to other programs: plain drop moves on the same drive and copies across drives; Shift moves, Alt copies, Ctrl on release asks. | ✔ |
+| LX-7 | The clipboard (Ctrl+C/X/V) shall work with other file managers. | ✔ |
+| LX-8 | Deleting moves to the system trash; Shift+Delete deletes permanently after asking. | ✔ |
+| LX-9 | SFTP, SMB and FTP shall be reachable through GVfs (`gvfs-backends`, `gvfs-fuse`), also MTP devices; passwords are asked by the system mount dialog. | ✔ |
+| LX-10 | Places and mounted devices shall be listed; recent folders and favorites in a star menu. | ✔ |
+| LX-11 | "Open with…", open in the default application, and user-defined actions (shell-free argument lists with `{file}`, `{files}`, `{dir}`, `{other}`) shall be available. | ✔ |
+| LX-12 | The system icon theme, dark mode, input methods and accessibility of GTK shall be used. | ✔ |
+| LX-13 | Settings live in `~/.config/multipane-file-manager/` (`settings.toml`, `bookmarks.toml`, `session.toml`, `sessions.toml`). | ✔ |
+| LX-14 | A headless self-test (`scripts/headless.sh`, Broadway, private D-Bus and folders) shall exercise the real widgets without opening a window on the user's desktop; it shall pass before every commit and release. | ✔ |
+| LX-15 | Windows support (OLE drag and drop out of archive views) is optional and kept in `app-gtk`. | ◐ |
+| LX-16 | Releases and `.deb` packages are built from `main` only, with `--remap-path-prefix` so no home path ends up in the binary. | ✔ |
+
+## Part 3 – Android extension (`android/`, `android-bridge`)
+
+| ID | Requirement | Status |
+|---|---|---|
+| AN-1 | The front end is Kotlin with Jetpack Compose; it calls the Rust core through the JNI crate `android-bridge` (text-based interface, no generated bindings). Minimum Android 8.0 (API 26); ABIs arm64-v8a and x86_64. | ✔ |
+| AN-2 | **Storage access:** the app shall browse shared storage with plain paths via the all-files permission (`MANAGE_EXTERNAL_STORAGE`). Without it, the app shall explain why and open the system settings page; it re-checks when it returns. | ✔ |
+| AN-3 | The app shall not need the network or any other permission. | ✔ |
+| AN-4 | **Layout:** two panes. In landscape they sit side by side, in portrait one above the other. Rotation shall keep all pane state (folders, selection). | ✔ |
+| AN-5 | **Focus ratio:** on phones (shortest screen side under 600 dp) the focused pane shall automatically get the bigger part of the space (68 %), the other the rest; changing the focus animates the change. Larger screens keep 50 : 50. | ✔ |
+| AN-6 | The focused pane shall be marked (accent frame and filled path bar). | ✔ |
+| AN-7 | **Touch operation:** a tap opens a folder; a long-press starts the selection; while a selection exists, a tap toggles items. Copy, Move and Delete work on the selection. | ✔ |
+| AN-8 | The source of an operation is the pane that holds the selection (the focused one if both do); the target is the other pane's folder, so the target can be navigated without losing the selection. | ✔ |
+| AN-9 | The system back gesture shall go to the parent folder of the focused pane before it leaves the app. | ✔ |
+| AN-10 | Operations shall run in the core task queue with a progress bar and shall survive rotation. Long jobs should keep running while the app is in the background (foreground service). | ◐ (○ for the service) |
+| AN-11 | There is no trash on Android: Delete is permanent and always asks first. (`core-ops` is built without the `trash` feature.) | ✔ |
+| AN-12 | GVfs, SMB/SFTP/FTP mounts, MTP, drag and drop to other apps and a file clipboard are not part of the first version. SMB through a Rust library may follow. | – |
+| AN-13 | Opening a file shall hand it to the matching app through the system (`ACTION_VIEW` via a content URI). Sharing files should use the system share sheet. | ○ |
+| AN-14 | Add rename, new folder, sort order, hidden files and filter with touch-friendly controls; a conflict prompt (skip / keep both / overwrite) shall replace the fixed keep-both policy. | ○ |
+| AN-15 | Settings, bookmarks and sessions shall live in the app's private storage (via `set_base_dirs`) and use the same TOML formats as Linux. | ○ |
+| AN-16 | Archives (browse, extract, create zip), find, checksums, compare/sync and multi-rename shall be offered through the shared `core-tools`, with touch-friendly dialogs. | ○ |
+| AN-17 | The UI shall follow the system theme (light/dark), support TalkBack (content descriptions) and respect the system font size. | ◐ |
+| AN-18 | Touch targets shall be at least 48 dp and one-handed use on a phone shall be possible (main actions in reach). | ◐ |
+| AN-19 | **Testing:** Rust logic via `cargo test` on the host; the app on the headless emulator (`-no-window`) driven by `adb`/`uiautomator`; a final check on a real phone over USB. Tests use only the app's own test folders under shared storage and remove them afterwards. | ◐ |
+| AN-20 | **Packaging:** a debug-signed APK for own devices; a signed release APK needs the owner's keystore (kept outside the repository). The APK shall carry the licence and third-party notices. The Android code lives on `feature/android` and reaches `main` only when the owner decides. | ◐ |
+
+## Open points
+- Whether Android needs SMB/SFTP in a later version (Rust library) and whether `core-vfs` becomes the storage abstraction for it.
+- Whether to use the Storage Access Framework instead of the all-files permission if the app is ever published on Google Play (that store restricts the all-files permission).
+- Which tab, history and session features make sense on a phone screen (CR-4 to CR-7) or should stay desktop-only.
