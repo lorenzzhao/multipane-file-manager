@@ -126,12 +126,16 @@ fun Screen(c: Controller) {
     val any = src.selected.isNotEmpty()
 
     Column(Modifier.fillMaxSize().systemBarsPadding().padding(6.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Button(onClick = { c.startOp(0) }, enabled = any, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Copy") }
-            Button(onClick = { c.startOp(1) }, enabled = any, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Move") }
-            Button(onClick = { dialog = Dlg.Delete }, enabled = any, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 12.dp)) { Text("Delete") }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
+            Button(onClick = { c.startOp(0) }, enabled = any, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 9.dp)) { Text("Copy") }
+            Button(onClick = { c.startOp(1) }, enabled = any, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 9.dp)) { Text("Move") }
+            Button(onClick = { dialog = Dlg.Delete }, enabled = any, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 9.dp)) { Text("Delete") }
             val all = c.tab.shown.isNotEmpty() && c.tab.selected.size == c.tab.shown.size
             TextButton(onClick = { if (all) c.selectNone(c.tab) else c.selectAll(c.tab) }, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) { Text(if (all) "None" else "All") }
+            val ft = c.tab
+            NavBtn("◀", "Back", ft.histState[0] == '1') { c.back(ft) }
+            NavBtn("▶", "Forward", ft.histState[1] == '1') { c.forward(ft) }
+            NavBtn("▲", "Parent folder", c.canGoUp(ft)) { c.up(ft) }
             Spacer(Modifier.weight(1f))
             if (showTasks) TextButton(onClick = { dialog = Dlg.Tasks }, modifier = Modifier.heightIn(min = 48.dp)) {
                 Text(if (c.tasks.any { it.active }) "Tasks (${c.tasks.count { it.active }})" else "Tasks")
@@ -256,10 +260,7 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
             Modifier.fillMaxWidth().background(if (focused) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-                        NavBtn("◀", "Back", t.histState[0] == '1') { c.focus = index; c.back(t) }
-            NavBtn("▶", "Forward", t.histState[1] == '1') { c.focus = index; c.forward(t) }
-            NavBtn("▲", "Parent folder", c.canGoUp(t)) { c.focus = index; c.up(t) }
-            if (editing) AddressEdit(c, t, { editing = false }, Modifier.weight(1f)) else Breadcrumbs(c, index, { editing = true }, { show(Dlg.Servers) }, Modifier.weight(1f))
+                        if (editing) AddressEdit(c, t, { editing = false }, Modifier.weight(1f)) else Breadcrumbs(c, index, { editing = true }, { show(Dlg.Servers) }, Modifier.weight(1f))
             Box {
                 NavBtn("⋮", "Pane menu", true) { c.focus = index; pmenu = true }
                 DropdownMenu(pmenu, { pmenu = false }) {
