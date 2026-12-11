@@ -1161,7 +1161,21 @@ impl Tab {
             });
             menu.append(&item);
         }
-        popover.set_child(Some(&menu));
+        // A menu that fits neither above nor below the pointer would be pushed over the pointer,
+        // and the popover then closes at once (the file menu of a row in the middle of a window).
+        // So it is put on the roomier side and scrolls if even that is too small.
+        let natural = menu.measure(gtk::Orientation::Vertical, -1).1;
+        let window_height = self.root.root().map_or(0, |r| r.height());
+        let pointer_y = self.root.root().and_then(|r| anchor.compute_point(&r, &gtk::graphene::Point::new(x as f32, y as f32))).map_or(0.0, |p| p.y() as f64);
+        let (below, above) = (window_height as f64 - pointer_y - 12.0, pointer_y - 12.0);
+        let (position, room) = if natural as f64 <= below || below >= above { (gtk::PositionType::Bottom, below) } else { (gtk::PositionType::Top, above) };
+        popover.set_position(position);
+        let scroller = gtk::ScrolledWindow::new();
+        scroller.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Automatic);
+        scroller.set_propagate_natural_height(true);
+        scroller.set_max_content_height((room as i32).max(120));
+        scroller.set_child(Some(&menu));
+        popover.set_child(Some(&scroller));
         popover.connect_closed(|popover| {
             let popover = popover.clone();
             glib::idle_add_local_once(move || popover.unparent());
