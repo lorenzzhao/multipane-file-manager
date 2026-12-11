@@ -149,8 +149,13 @@ fun Screen(c: Controller) {
             NavBtn("▲", "Parent folder", c.canGoUp(ft)) { c.up(ft) }
             var bmMenu by remember { mutableStateOf(false) }
             Box {
-                NavBtn(if (c.isBookmarked(ft)) "★" else "☆", "Bookmark this folder (long press: bookmarks)", true, onLong = { bmMenu = true }) { c.toggleBookmark(ft); c.toast(if (c.isBookmarked(ft)) "Bookmarked" else "Bookmark removed") }
+                val marked = c.isBookmarked(ft)
+                NavBtn(if (marked) "★" else "☆", "Bookmarks", !c.isStorage(ft)) { bmMenu = true }
                 DropdownMenu(bmMenu, { bmMenu = false }) {
+                    DropdownMenuItem({ Text("Bookmark current folder") }, { bmMenu = false; c.toggleBookmark(ft); c.toast("Bookmarked") }, enabled = !marked)
+                    DropdownMenuItem({ Text("Remove bookmark") }, { bmMenu = false; c.toggleBookmark(ft); c.toast("Bookmark removed") }, enabled = marked)
+                    DropdownMenuItem({ Text("Bookmark manager…") }, { bmMenu = false; dialog = Dlg.Bookmarks })
+                    HorizontalDivider()
                     val list = c.bookmarks("f")
                     if (list.isEmpty()) DropdownMenuItem({ Text("No bookmarks yet") }, {}, enabled = false)
                     list.forEach { f -> DropdownMenuItem({ Text(f[0].substringAfterLast('/').ifEmpty { "/" } + "  –  " + f[0], maxLines = 1) }, { bmMenu = false; c.go(ft, File(f[0])) }) }
