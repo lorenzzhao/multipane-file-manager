@@ -21,6 +21,7 @@ Linux: checked with `cargo test --workspace` (196 tests) and the 184-check headl
 | CR-6 | The layout, tabs and folders shall be restored on the next start; folders that no longer exist fall back to the home folder. | ✔ | ✔ |
 | CR-7 | Named sessions (saved layouts) shall be savable, loadable, renamable and deletable. | ✔ | ◇ |
 | CR-8 | A pane shall react to changes on disk (also made by running tasks) and shall move to the nearest existing folder when its folder disappears. | ✔ | ✔ |
+| CR-9 | Up to 8 **pane pairs** can be open; each pair has two panes with their own tabs, and exactly one pair is shown at a time (Linux: stacked, Android: switched by swiping). A pair can be added and closed from the global menu; the last pair cannot be closed. Pairs are saved and restored with the session. | ✔ | ✔ |
 
 ### 1.2 Listing
 | ID | Requirement | Linux | Android |
@@ -55,7 +56,7 @@ Linux: checked with `cargo test --workspace` (196 tests) and the 184-check headl
 | CR-43 | SHA-256 checksums: write and verify `SHA256SUMS`. | ✔ | ✔ |
 | CR-44 | Browse zip, 7z and tar archives read-only; extract; create a zip; add to a zip. RAR and password-protected 7z are not supported. | ✔ | ✔ |
 | CR-45 | Quick viewer for text, hex and images. | ✔ | ✔ |
-| CR-46 | Bookmarks: folder favorites and pane-pair bookmarks, with a manager; recent folders. | ✔ | ◇ |
+| CR-46 | **Bookmarks:** folder favorites and pane-pair bookmarks, with a manager (add, modify, delete, reorder); recent folders. A bookmark button next to the navigation buttons opens the bookmark menu: *Bookmark current folder*, *Remove bookmark* (greyed out unless the current folder is bookmarked), the bookmark manager, and the bookmarked folders for quick access. Recent folders are listed in the pane menu, not in the manager. | ✔ star menu | ✔ except pair bookmarks |
 
 ### 1.5 Settings and data
 | ID | Requirement | Linux | Android |
@@ -75,6 +76,7 @@ Linux: checked with `cargo test --workspace` (196 tests) and the 184-check headl
 | CR-65 | The UI language is English. | ✔ | ✔ |
 | CR-66 | The program shall be free software under the MIT licence; third-party licence notices shall ship with every distributed artifact. | ✔ | ✔ |
 | CR-67 | No passwords or secrets shall be stored in settings, logs or addresses. | ✔ | ✔ |
+| CR-68 | **Menu structure:** every command appears in exactly one menu, grouped by what it acts on: *global* (whole app: find, compare, servers, bookmark manager, sessions, settings, add/close pair), *pane* (preview area, task queue, recent folders, reopen closed tab, tab caption style), *tab* (the folder shown: select all/none, new folder, sort, hidden files, thumbnails, filter) and a *context menu* for the selected entries (copy, move, delete, rename, view, share, archives, checksums). Commands that have an obvious control elsewhere (new tab, switching tabs, editing the address, select-all button) need no menu entry. | ◐ menu bar by function | ✔ |
 
 ## Part 2 – Linux extension (`app-gtk`)
 
@@ -104,7 +106,7 @@ Linux: checked with `cargo test --workspace` (196 tests) and the 184-check headl
 | AN-1 | The front end is Kotlin with Jetpack Compose; it calls the Rust core through the JNI crate `android-bridge` (text-based interface, no generated bindings). Minimum Android 8.0 (API 26); ABIs arm64-v8a and x86_64. | ✔ |
 | AN-2 | **Storage access:** the app shall browse shared storage with plain paths via the all-files permission (`MANAGE_EXTERNAL_STORAGE`). Without it, the app shall explain why and open the system settings page; it re-checks when it returns. | ✔ |
 | AN-3 | The app shall not need the network or any other permission. | ✔ |
-| AN-4 | **Layout:** two panes. In landscape they sit side by side, in portrait one above the other. Rotation shall keep all pane state (folders, selection). | ✔ |
+| AN-4 | **Layout:** two panes per pair. In landscape they sit side by side, in portrait one above the other. Rotation shall keep all pane state (folders, selection). | ✔ |
 | AN-5 | **Focus ratio:** on phones (shortest screen side under 600 dp) the focused pane shall automatically get the bigger part of the space (68 %), the other the rest; changing the focus animates the change. Larger screens keep 50 : 50. | ✔ |
 | AN-6 | The focused pane shall be marked (accent frame and filled path bar). | ✔ |
 | AN-7 | **Touch operation:** a tap opens a folder; a long-press starts the selection; while a selection exists, a tap toggles items. Copy, Move and Delete work on the selection. | ✔ |
@@ -128,6 +130,7 @@ Linux: checked with `cargo test --workspace` (196 tests) and the 184-check headl
 | AN-25 | **Bookmark button** in the command row: a tap opens the bookmark menu: bookmark current folder, remove bookmark (greyed out when not bookmarked), bookmark manager, and the bookmarks. | ✔ |
 | AN-26 | Opening an `.apk` hands it to the system installer (needs the "Install unknown apps" permission, which the app asks for); photos honour their EXIF rotation. | ✔ |
 | AN-27 | **Storage level:** the address line starts with a 💾 crumb one level above the volumes. The first volume crumb (e.g. "SD card") opens that volume's root; going up from a volume root, or tapping 💾, shows the list of file systems (volumes and saved servers) in the tab. | ✔ |
+| AN-28 | **Pane pairs (CR-9):** a swipe left/right switches the pair; a small marker at the left/right screen edge shows that another pair lies on that side. The global menu has *Add pane pair on the left / right* (a copy of the current folders) and *Close this pane pair*. The session stores all pairs (`L0`/`R0`, `L1`/`R1` … lines in the bridge). Tabs are drawn as rounded tabs; the selected one shares its colour with the address line. | ✔ |
 
 ## Open points
 - Whether Android needs SMB/SFTP in a later version (Rust library) and whether `core-vfs` becomes the storage abstraction for it.

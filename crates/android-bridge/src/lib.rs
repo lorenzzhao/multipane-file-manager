@@ -110,7 +110,7 @@ fn flag(args: &[String], i: usize) -> bool {
     args.get(i).is_some_and(|a| a == "1")
 }
 
-fn pane_state_lines(pane: char, p: &PaneSession) -> String {
+fn pane_state_lines(pane: &str, p: &PaneSession) -> String {
     p.tabs
         .iter()
         .enumerate()
@@ -129,14 +129,17 @@ fn pane_from_args(current: &str, tabs: &str, sorts: &str) -> PaneSession {
 }
 
 fn session_lines(s: &Session) -> String {
-    let Some(pair) = s.pairs.first() else { return String::new() };
-    [pane_state_lines('L', &pair.left), pane_state_lines('R', &pair.right)].join("\n")
+    // tags L0 R0 L1 R1 ...: the left and right pane of every pair
+    s.pairs.iter().enumerate().flat_map(|(i, pair)| [pane_state_lines(&format!("L{i}"), &pair.left), pane_state_lines(&format!("R{i}"), &pair.right)]).collect::<Vec<_>>().join("\n")
 }
 
 fn session_from_args(a: &[String]) -> Session {
-    // a: leftCurrent, leftTabs, leftSorts, rightCurrent, rightTabs, rightSorts
+    // a: per pair leftCurrent, leftTabs, leftSorts, rightCurrent, rightTabs, rightSorts
     let get = |i: usize| a.get(i).map_or("", |s| s.as_str());
-    Session { pairs: vec![PairSession { left: pane_from_args(get(0), get(1), get(2)), right: pane_from_args(get(3), get(4), get(5)) }] }
+    let pairs = (0..a.len() / 6)
+        .map(|k| PairSession { left: pane_from_args(get(6 * k), get(6 * k + 1), get(6 * k + 2)), right: pane_from_args(get(6 * k + 3), get(6 * k + 4), get(6 * k + 5)) })
+        .collect();
+    Session { pairs }
 }
 
 fn settings_path() -> Option<PathBuf> {

@@ -212,11 +212,11 @@ fn settings_bookmarks_and_sessions_live_in_the_injected_folders() {
     let tabs = format!("{home}\n{home}");
     assert_eq!(call(&mut e, "session_save", &["1", &tabs, "name\nsize:desc", "0", &home, "name"]), "");
     let loaded = call(&mut e, "session_load", &[&home]);
-    assert!(loaded.contains(&format!("L\t1\t{home}\tsize:desc")) && loaded.contains(&format!("R\t0\t{home}\tname")), "{loaded}");
+    assert!(loaded.contains(&format!("L0\t1\t{home}\tsize:desc")) && loaded.contains(&format!("R0\t0\t{home}\tname")), "{loaded}");
     assert_eq!(call(&mut e, "sessions", &["put", "daily", "0", &home, "name", "0", &home, "name"]), "");
     assert_eq!(call(&mut e, "sessions_list", &[]), "daily");
     assert_eq!(call(&mut e, "sessions", &["rename", "daily", "weekly"]), "");
-    assert!(call(&mut e, "sessions", &["get", "weekly", &home]).contains("L\t0"));
+    assert!(call(&mut e, "sessions", &["get", "weekly", &home]).contains("L0\t0"));
     assert_eq!(call(&mut e, "sessions", &["remove", "weekly"]), "");
     assert_eq!(call(&mut e, "sessions_list", &[]), "");
     let _ = std::fs::remove_dir_all(base);

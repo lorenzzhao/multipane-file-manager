@@ -89,7 +89,38 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         go(t, f); return null
     }
 
-    val panes = listOf(PaneState(0), PaneState(1))
+    /** The pane pairs (up to 8); only the current one is shown, a swipe switches. */
+    val pairs = mutableStateListOf(listOf(PaneState(0), PaneState(1)))
+    var pairIndex by mutableIntStateOf(0)
+    val panes get() = pairs[pairIndex]
+    val allPanes get() = pairs.flatten()
+    fun switchPair(delta: Int) {
+        val n = (pairIndex + delta).coerceIn(0, pairs.lastIndex)
+        if (n == pairIndex) return
+        pairIndex = n
+        panes.forEach { p -> p.tabs.forEach { reload(it) } }
+    }
+    /** Adds a pair left (-1) or right (+1) of the current one, starting in the current folders, and shows it. */
+    fun addPair(side: Int) {
+        if (pairs.size >= 8) { toast("At most 8 pane pairs"); return }
+        val at = if (side < 0) pairIndex else pairIndex + 1
+        val pair = listOf(PaneState(0), PaneState(1))
+        restoring = true
+        pair.forEachIndexed { i, p -> newTab(p, if (isStorage(panes[i].tab) || isSmb(panes[i].tab)) root else panes[i].tab.dir) }
+        restoring = false
+        pairs.add(at, pair)
+        pairIndex = at
+        focus = 0
+        saveSession()
+    }
+    fun closePair() {
+        if (pairs.size < 2) return
+        pairs.removeAt(pairIndex)
+        pairIndex = pairIndex.coerceAtMost(pairs.lastIndex)
+        focus = 0
+        panes.forEach { p -> p.tabs.forEach { reload(it) } }
+        saveSession()
+    }
     private val ui = android.os.Handler(android.os.Looper.getMainLooper())
     /** Set while the connect dialog is open: the address typed (or empty) and the tab that will show the share. */
     var smbAsk by mutableStateOf<SmbAddress?>(null)
@@ -162,7 +193,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
             "auto_clear_finished" -> autoClear = on
         }
         nat("cfg_set", key, if (on) "1" else "0")
-        if (key == "show_hidden") panes.forEach { p -> p.tabs.forEach { reload(it) } }
+        if (key == "show_hidden") allPanes.forEach { p -> p.tabs.forEach { reload(it) } }
     }
 
     // ---- tabs and navigation ----------------------------------------------------------------
@@ -238,7 +269,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         t.histState = nat("hist_state", t.id)
     }
 
-    fun reloadAll() = panes.forEach { p -> p.tabs.forEach { reload(it) } }
+    fun reloadAll() = allPanes.forEach { p -> p.tabs.forEach { reload(it) } }
 
     fun go(t: TabState, dir: File, record: Boolean = true) {
         t.dir = dir
@@ -567,25 +598,32 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     }
 
     // ---- session ------------------------------------------------------------------------------------------
-    private fun stateArgs(): Array<Any> = panes.flatMap { p ->
+    private fun stateArgs(): Array<Any> = allPanes.flatMap { p ->
         listOf(p.current, p.tabs.joinToString("\n") { it.dir.path }, p.tabs.joinToString("\n") { it.sortKey })
     }.toTypedArray()
 
     private var restoring = false
-    fun saveSession() { if (!restoring && panes.all { it.tabs.isNotEmpty() }) nat("session_save", *stateArgs()) }
+    fun saveSession() { if (!restoring && allPanes.all { it.tabs.isNotEmpty() }) nat("session_save", *stateArgs()) }
 
     private fun applySession(text: String): Boolean {
         val lines = text.lines().filter { it.isNotEmpty() }.map { it.split('\t') }.filter { it.size >= 4 }
-        if (lines.none { it[0] == "L" } || lines.none { it[0] == "R" }) return false
+        val count = lines.mapNotNull { it[0].drop(1).toIntOrNull() }.maxOrNull()?.plus(1) ?: return false
+        if (lines.none { it[0] == "L0" } || lines.none { it[0] == "R0" }) return false
         restoring = true
-        panes.forEachIndexed { i, p ->
-            val mine = lines.filter { it[0] == if (i == 0) "L" else "R" }
-            p.tabs.clear()
-            mine.forEach { f ->
-                val dir = File(f[2]).takeIf { it.isDirectory && inVolume(it) } ?: root
-                newTab(p, dir, f[3])
+        pairs.clear()
+        repeat(count) { pairs.add(listOf(PaneState(0), PaneState(1))) }
+        pairIndex = pairIndex.coerceIn(0, pairs.lastIndex)
+        pairs.forEachIndexed { k, pair ->
+            pair.forEachIndexed { i, p ->
+                val mine = lines.filter { it[0] == (if (i == 0) "L" else "R") + k }
+                p.tabs.clear()
+                mine.forEach { f ->
+                    val dir = File(f[2]).takeIf { it.isDirectory && inVolume(it) } ?: root
+                    newTab(p, dir, f[3])
+                }
+                if (p.tabs.isEmpty()) newTab(p, root)
+                p.current = mine.firstOrNull()?.get(1)?.toIntOrNull()?.coerceIn(0, p.tabs.lastIndex) ?: 0
             }
-            p.current = mine.first()[1].toIntOrNull()?.coerceIn(0, p.tabs.lastIndex) ?: 0
         }
         restoring = false
         saveSession()

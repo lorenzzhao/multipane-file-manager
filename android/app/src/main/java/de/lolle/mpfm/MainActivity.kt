@@ -17,6 +17,7 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -167,6 +168,10 @@ fun Screen(c: Controller) {
                 DropdownMenu(menu, { menu = false }) {
                     @Composable fun item(label: String, enabled: Boolean = true, run: () -> Unit) =
                         DropdownMenuItem({ Text(label) }, { menu = false; run() }, enabled = enabled)
+                    item("Add pane pair on the left") { c.addPair(-1) }
+                    item("Add pane pair on the right") { c.addPair(1) }
+                    item("Close this pane pair", c.pairs.size > 1) { c.closePair() }
+                    HorizontalDivider()
                     item("Find files…") { dialog = Dlg.Find }
                     item("Compare folders…") { dialog = Dlg.Compare }
                     HorizontalDivider()
@@ -183,7 +188,17 @@ fun Screen(c: Controller) {
         val slot: @Composable (Int, Modifier) -> Unit = { i, mod ->
             if (c.preview && i != c.focus) PreviewArea(c, mod) else PaneView(c, i, mod) { dialog = it }
         }
-        BoxWithConstraints(Modifier.fillMaxSize().padding(top = 6.dp)) {
+        var swipe by remember { mutableFloatStateOf(0f) }
+        val threshold = with(androidx.compose.ui.platform.LocalDensity.current) { 90.dp.toPx() }
+        BoxWithConstraints(
+            Modifier.fillMaxSize().padding(top = 6.dp).pointerInput(c.pairs.size) {
+                detectHorizontalDragGestures(
+                    onDragStart = { swipe = 0f },
+                    onDragEnd = { if (swipe > threshold) c.switchPair(-1) else if (swipe < -threshold) c.switchPair(1); swipe = 0f },
+                    onDragCancel = { swipe = 0f },
+                ) { _, d -> swipe += d }
+            },
+        ) {
             val total = with(androidx.compose.ui.platform.LocalDensity.current) { (if (landscape) maxWidth else maxHeight).toPx() }
             val sash: @Composable () -> Unit = {
                 Sash(landscape, onDrag = { d ->
@@ -192,6 +207,7 @@ fun Screen(c: Controller) {
                     chosen = ((chosen ?: rule) + f).coerceIn(0.2f, 0.8f)
                 }, onEnd = { dragging = false }, onReset = { chosen = null })
             }
+            key(c.pairIndex) {
             if (landscape) {
                 Row(Modifier.fillMaxSize()) {
                     slot(0, Modifier.weight(w0.coerceAtLeast(0.01f)).fillMaxHeight())
@@ -205,6 +221,10 @@ fun Screen(c: Controller) {
                     slot(1, Modifier.weight(w1.coerceAtLeast(0.01f)).fillMaxWidth())
                 }
             }
+            }
+            // small markers at the screen edges where another pane pair lies in that direction
+            if (c.pairIndex > 0) PairMarker(Modifier.align(Alignment.CenterStart), c.pairIndex, true)
+            if (c.pairIndex < c.pairs.lastIndex) PairMarker(Modifier.align(Alignment.CenterEnd), c.pairs.lastIndex - c.pairIndex, false)
         }
     }
 
@@ -277,18 +297,13 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
         Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f)), verticalAlignment = Alignment.CenterVertically) {
         LazyRow(Modifier.weight(1f)) {
             itemsIndexed(pane.tabs, key = { _, tab -> tab.id }) { i, tab ->
-                FilterChip(
-                    selected = i == pane.current,
-                    onClick = { c.focus = index; if (i == pane.current && pane.tabs.size > 1) c.closeTab(pane, i) else { pane.current = i; c.saveSession() } },
-                    label = {
-                        val shown = if (c.isSmb(tab)) "smb://" + tab.dir.path.removePrefix(Smb.PREFIX) else tab.dir.path
-                        val vol = if (!c.tabFull) c.volumes.firstOrNull { it.second == tab.dir }?.first else null
-                        // the caption is built by the shared core (folder name, or the full path cut as chosen)
-                        val text = if (c.isStorage(tab)) "Storage" else vol ?: nat("caption", shown, if (c.tabFull) 1 else 0, 20, c.tabLines, c.tabCut)
-                        Text(text + if (i == pane.current && pane.tabs.size > 1) "  ✕" else "", maxLines = c.tabLines + 0, style = MaterialTheme.typography.labelLarge)
-                    },
-                    modifier = Modifier.padding(horizontal = 2.dp).heightIn(min = 48.dp).widthIn(max = 170.dp),
-                )
+                val shown = if (c.isSmb(tab)) "smb://" + tab.dir.path.removePrefix(Smb.PREFIX) else tab.dir.path
+                val vol = if (!c.tabFull) c.volumes.firstOrNull { it.second == tab.dir }?.first else null
+                // the caption is built by the shared core (folder name, or the full path cut as chosen)
+                val text = if (c.isStorage(tab)) "Storage" else vol ?: nat("caption", shown, if (c.tabFull) 1 else 0, 20, c.tabLines, c.tabCut)
+                TabItem(text, i == pane.current, focused, pane.tabs.size > 1, c.tabLines,
+                    onClick = { c.focus = index; if (i != pane.current) { pane.current = i; c.saveSession() } },
+                    onClose = { c.focus = index; c.closeTab(pane, i) })
             }
             item {
                 TextButton(onClick = { c.focus = index; c.newTab(pane) }, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "New tab" }) { Text("+") }
@@ -584,4 +599,37 @@ fun EntryMenu(c: Controller, index: Int, e: Entry, close: () -> Unit, show: (Dlg
             item("Verify .sha256 / SHA256SUMS", one && !e.folder) { c.runTool("verify", File(t.dir, e.name).path) { r -> show(Dlg.Result("Verification", r.ifBlank { "Nothing to verify" })) } }
         }
     }
+}
+
+/** A tab: the selected one has the colour of the address line under it, so that both look like one piece. */
+@Composable
+fun TabItem(text: String, selected: Boolean, paneFocused: Boolean, canClose: Boolean, lines: Int, onClick: () -> Unit, onClose: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val bg = if (!selected) Color.Transparent else if (paneFocused) cs.primaryContainer else cs.surface
+    Row(
+        Modifier.padding(start = 3.dp, top = 4.dp).heightIn(min = 44.dp).widthIn(max = 170.dp)
+            .clip(androidx.compose.foundation.shape.RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp))
+            .background(bg).clickable(onClick = onClick).padding(start = 12.dp, end = if (selected && canClose) 2.dp else 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text, maxLines = lines, style = MaterialTheme.typography.labelLarge,
+            fontWeight = if (selected) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal,
+            color = if (selected) (if (paneFocused) cs.onPrimaryContainer else cs.onSurface) else cs.onSurfaceVariant,
+        )
+        if (selected && canClose) Box(Modifier.size(36.dp).clickable(onClick = onClose).semantics { contentDescription = "Close tab" }, contentAlignment = Alignment.Center) {
+            Text("✕", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
+        }
+    }
+}
+
+/** The edge marker: more pane pairs lie on this side (the number says how many). */
+@Composable
+fun PairMarker(modifier: Modifier, count: Int, left: Boolean) {
+    val shape = if (left) androidx.compose.foundation.shape.RoundedCornerShape(topEnd = 8.dp, bottomEnd = 8.dp)
+        else androidx.compose.foundation.shape.RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp)
+    Box(
+        modifier.width(8.dp).height(if (count > 1) 56.dp else 40.dp).background(MaterialTheme.colorScheme.primary.copy(alpha = 0.55f), shape)
+            .semantics { contentDescription = if (left) "Pane pair to the left" else "Pane pair to the right" },
+    )
 }
