@@ -21,7 +21,6 @@ class TabState(val id: Long, start: File) {
     var filterOpen by mutableStateOf(false)
     var thumbs by mutableStateOf(false)
     var previewPath by mutableStateOf<String?>(null)
-    var previewOn by mutableStateOf(false)
     var error by mutableStateOf<String?>(null)
     var histState by mutableStateOf("00")
     var loading by mutableStateOf(false)
@@ -98,6 +97,10 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     /** A running copy/move/delete that involves network folders. */
     var job by mutableStateOf<XferJob?>(null)
     var focus by mutableIntStateOf(0)
+    /** The preview area replaces the smaller (unfocused) pane. */
+    var preview by mutableStateOf(false)
+    /** Counts "Reset split" requests from the pane menu. */
+    var splitReset by mutableIntStateOf(0)
     var tasks by mutableStateOf(listOf<TaskInfo>())
     var showHidden by mutableStateOf(true)
     var verify by mutableStateOf(false)

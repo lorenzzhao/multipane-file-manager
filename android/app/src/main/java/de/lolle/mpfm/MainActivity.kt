@@ -14,6 +14,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -116,9 +120,14 @@ fun Screen(c: Controller) {
     LaunchedEffect(Unit) { var n = 0; while (true) { c.poll(); if (++n % 14 == 0) c.refreshVisible(); delay(150) } }
     BackHandler(enabled = c.canGoUp(c.tab)) { c.up(c.tab) }
 
-    // The share rule comes from the shared core; the focused pane animates to it.
-    val share = remember(phone) { nat("focus_share", if (phone) 1 else 0).toFloatOrNull() ?: 0.5f }
-    val w0 by animateFloatAsState(if (c.focus == 0) share else 1f - share, label = "w0")
+    // The share rule comes from the shared core: the focused pane gets the bigger part. The sash can
+    // be dragged; the chosen share then applies to whichever pane has the focus.
+    val rule = remember(phone) { nat("focus_share", if (phone) 1 else 0).toFloatOrNull() ?: 0.5f }
+    var chosen by remember(phone) { mutableStateOf<Float?>(null) }
+    var dragging by remember { mutableStateOf(false) }
+    LaunchedEffect(c.splitReset) { chosen = null }
+    val fs = chosen ?: rule
+    val w0 by animateFloatAsState(if (c.focus == 0) fs else 1f - fs, label = "w0", animationSpec = if (dragging) snap() else spring())
     val w1 = 1f - w0
 
     val src = c.source
@@ -130,8 +139,6 @@ fun Screen(c: Controller) {
             Button(onClick = { c.startOp(0) }, enabled = any, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 9.dp)) { Text("Copy") }
             Button(onClick = { c.startOp(1) }, enabled = any, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 9.dp)) { Text("Move") }
             Button(onClick = { dialog = Dlg.Delete }, enabled = any, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 9.dp)) { Text("Delete") }
-            val all = c.tab.shown.isNotEmpty() && c.tab.selected.size == c.tab.shown.size
-            TextButton(onClick = { if (all) c.selectNone(c.tab) else c.selectAll(c.tab) }, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 8.dp)) { Text(if (all) "None" else "All") }
             val ft = c.tab
             NavBtn("◀", "Back", ft.histState[0] == '1') { c.back(ft) }
             NavBtn("▶", "Forward", ft.histState[1] == '1') { c.forward(ft) }
@@ -145,29 +152,11 @@ fun Screen(c: Controller) {
                 DropdownMenu(menu, { menu = false }) {
                     @Composable fun item(label: String, enabled: Boolean = true, run: () -> Unit) =
                         DropdownMenuItem({ Text(label) }, { menu = false; run() }, enabled = enabled)
-                    item("Select all") { c.selectAll(c.tab) }
-                    item("Select none", any) { c.selectNone(c.tab) }
-                    item("Rename…", one) { dialog = Dlg.Rename }
-                    item("Multi-rename…", any && !one) { dialog = Dlg.MultiRename }
-                    item("New folder…") { dialog = Dlg.MkDir }
-                    item("View file", one && src.entries.firstOrNull { it.name == src.selected.first() }?.folder == false) { dialog = Dlg.Viewer(File(src.dir, src.selected.first()).path) }
-                    item("Share…", any) { c.toastIf(OpenFile.share(c.context, src.selected.map { File(src.dir, it) }.filter { it.isFile })) }
-                    item("Create zip (into other pane)", any) { c.zipSelected() }
-                    item("Extract (into other pane)", any) { c.extractSelected() }
-                    item("Add to zip selected in other pane", any) { c.addToZip() }
-                    item("SHA-256 of selection", any) {
-                        val files = src.selected.map { File(src.dir, it) }.filter { it.isFile }.map { it.path }
-                        c.runTool("sums", *files.toTypedArray()) { r -> dialog = Dlg.Result("SHA-256", r.lines().filter { it.isNotEmpty() }.joinToString("\n\n") { l -> val f = l.split('\t'); "${File(f.getOrElse(1) { "" }).name}\n${f[0]}" }) }
-                    }
-                    item("Write SHA256SUMS here", any) {
-                        c.runTool("sums_write", src.dir.path, *src.selected.map { File(src.dir, it).path }.toTypedArray()) { c.reloadAll() }
-                    }
-                    item("Verify selected .sha256 / SHA256SUMS", one) {
-                        c.runTool("verify", File(src.dir, src.selected.first()).path) { r -> dialog = Dlg.Result("Verification", r.ifBlank { "Nothing to verify" }) }
-                    }
                     item("Find files…") { dialog = Dlg.Find }
                     item("Compare folders…") { dialog = Dlg.Compare }
-                    item("Servers…") { dialog = Dlg.Servers }
+                    HorizontalDivider()
+                    item("Connect to server…") { c.connectDialog() }
+                    item("Manage servers…") { dialog = Dlg.Servers }
                     item("Bookmarks…") { dialog = Dlg.Bookmarks }
                     item("Sessions…") { dialog = Dlg.Sessions }
                     item("Settings…") { dialog = Dlg.Settings }
@@ -175,17 +164,31 @@ fun Screen(c: Controller) {
             }
         }
         tasksStrip(c)
-        val pane0: @Composable (Modifier) -> Unit = { PaneView(c, 0, it) { dialog = it } }
-        val pane1: @Composable (Modifier) -> Unit = { PaneView(c, 1, it) { dialog = it } }
-        if (landscape) {
-            Row(Modifier.fillMaxSize().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                pane0(Modifier.weight(w0.coerceAtLeast(0.01f)).fillMaxHeight())
-                pane1(Modifier.weight(w1.coerceAtLeast(0.01f)).fillMaxHeight())
+        // The preview area takes the place of the unfocused (smaller) pane.
+        val slot: @Composable (Int, Modifier) -> Unit = { i, mod ->
+            if (c.preview && i != c.focus) PreviewArea(c, mod) else PaneView(c, i, mod) { dialog = it }
+        }
+        BoxWithConstraints(Modifier.fillMaxSize().padding(top = 6.dp)) {
+            val total = with(androidx.compose.ui.platform.LocalDensity.current) { (if (landscape) maxWidth else maxHeight).toPx() }
+            val sash: @Composable () -> Unit = {
+                Sash(landscape, onDrag = { d ->
+                    dragging = true
+                    val f = d / total * (if (c.focus == 0) 1f else -1f)
+                    chosen = ((chosen ?: rule) + f).coerceIn(0.2f, 0.8f)
+                }, onEnd = { dragging = false }, onReset = { chosen = null })
             }
-        } else {
-            Column(Modifier.fillMaxSize().padding(top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                pane0(Modifier.weight(w0.coerceAtLeast(0.01f)).fillMaxWidth())
-                pane1(Modifier.weight(w1.coerceAtLeast(0.01f)).fillMaxWidth())
+            if (landscape) {
+                Row(Modifier.fillMaxSize()) {
+                    slot(0, Modifier.weight(w0.coerceAtLeast(0.01f)).fillMaxHeight())
+                    sash()
+                    slot(1, Modifier.weight(w1.coerceAtLeast(0.01f)).fillMaxHeight())
+                }
+            } else {
+                Column(Modifier.fillMaxSize()) {
+                    slot(0, Modifier.weight(w0.coerceAtLeast(0.01f)).fillMaxWidth())
+                    sash()
+                    slot(1, Modifier.weight(w1.coerceAtLeast(0.01f)).fillMaxWidth())
+                }
             }
         }
     }
@@ -235,14 +238,16 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
     val focused = c.focus == index
     val accent = MaterialTheme.colorScheme.primary
     var pmenu by remember { mutableStateOf(false) }
+    var tmenu by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf(false) }
     Column(
         modifier
             .border(if (focused) 2.dp else 1.dp, if (focused) accent else MaterialTheme.colorScheme.outlineVariant)
             .clickable { c.focus = index }
     ) {
-        // tabs
-        LazyRow(Modifier.fillMaxWidth()) {
+        // tabs and the pane menu
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        LazyRow(Modifier.weight(1f)) {
             itemsIndexed(pane.tabs, key = { _, tab -> tab.id }) { i, tab ->
                 FilterChip(
                     selected = i == pane.current,
@@ -255,6 +260,16 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                 TextButton(onClick = { c.focus = index; c.newTab(pane) }, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "New tab" }) { Text("+") }
             }
         }
+        Box {
+            NavBtn("⋮", "Pane menu", true) { c.focus = index; pmenu = true }
+            DropdownMenu(pmenu, { pmenu = false }) {
+                @Composable fun item(label: String, enabled: Boolean = true, run: () -> Unit) = DropdownMenuItem({ Text(label) }, { pmenu = false; run() }, enabled = enabled)
+                item(if (c.preview) "☑ Preview area" else "☐ Preview area") { c.preview = !c.preview }
+                item("Reopen closed tab") { c.reopenTab(pane) }
+                item("Reset split") { c.splitReset++ }
+            }
+        }
+        }
         // path bar
         Row(
             Modifier.fillMaxWidth().background(if (focused) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant),
@@ -262,23 +277,41 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
         ) {
                         if (editing) AddressEdit(c, t, { editing = false }, Modifier.weight(1f)) else Breadcrumbs(c, index, { editing = true }, { show(Dlg.Servers) }, Modifier.weight(1f))
             Box {
-                NavBtn("⋮", "Pane menu", true) { c.focus = index; pmenu = true }
-                DropdownMenu(pmenu, { pmenu = false }) {
-                    @Composable fun item(label: String, enabled: Boolean = true, run: () -> Unit) = DropdownMenuItem({ Text(label) }, { pmenu = false; run() }, enabled = enabled)
+                NavBtn("⋮", "Tab menu", true) { c.focus = index; tmenu = true }
+                DropdownMenu(tmenu, { tmenu = false }) {
+                    val sel = t.selected
+                    val one = sel.size == 1
+                    val any = sel.isNotEmpty()
+                    @Composable fun item(label: String, enabled: Boolean = true, run: () -> Unit) =
+                        DropdownMenuItem({ Text(label) }, { tmenu = false; c.focus = index; run() }, enabled = enabled)
+                    item("Select all") { c.selectAll(t) }
+                    item("Select none", any) { c.selectNone(t) }
+                    HorizontalDivider()
+                    item("New folder…") { show(Dlg.MkDir) }
+                    item("Rename…", one) { show(Dlg.Rename) }
+                    item("Multi-rename…", any && !one) { show(Dlg.MultiRename) }
+                    item("View file", one && t.entries.firstOrNull { it.name == sel.first() }?.folder == false) { show(Dlg.Viewer(File(t.dir, sel.first()).path)) }
+                    item("Share…", any) { c.toastIf(OpenFile.share(c.context, sel.map { File(t.dir, it) }.filter { it.isFile })) }
+                    item("Create zip (into other pane)", any) { c.zipSelected() }
+                    item("Extract (into other pane)", any) { c.extractSelected() }
+                    item("Add to zip selected in other pane", any) { c.addToZip() }
+                    item("SHA-256 of selection", any) {
+                        val files = sel.map { File(t.dir, it) }.filter { it.isFile }.map { it.path }
+                        c.runTool("sums", *files.toTypedArray()) { r -> show(Dlg.Result("SHA-256", r.lines().filter { it.isNotEmpty() }.joinToString("\n\n") { l -> val f = l.split('\t'); "${File(f.getOrElse(1) { "" }).name}\n${f[0]}" })) }
+                    }
+                    item("Write SHA256SUMS here", any) {
+                        c.runTool("sums_write", t.dir.path, *sel.map { File(t.dir, it).path }.toTypedArray()) { c.reloadAll() }
+                    }
+                    item("Verify selected .sha256 / SHA256SUMS", one) {
+                        c.runTool("verify", File(t.dir, sel.first()).path) { r -> show(Dlg.Result("Verification", r.ifBlank { "Nothing to verify" })) }
+                    }
+                    HorizontalDivider()
                     SORT_NAMES.forEachIndexed { i, n -> item((if (t.sort == i) "● " else "○ ") + "Sort by $n") { t.sort = i; c.reload(t) } }
                     item(if (t.desc) "☑ Descending" else "☐ Descending") { t.desc = !t.desc; c.reload(t) }
                     item(if (c.showHidden) "☑ Hidden files" else "☐ Hidden files") { c.setSetting("show_hidden", !c.showHidden) }
-                    item(if (t.filterOpen) "Hide filter" else "Filter…") { t.filterOpen = !t.filterOpen; if (!t.filterOpen) t.filter = "" }
                     item(if (t.thumbs) "☑ Thumbnails" else "☐ Thumbnails") { t.thumbs = !t.thumbs }
-                    item(if (t.previewOn) "☑ Preview area" else "☐ Preview area") { t.previewOn = !t.previewOn }
-                    item("Select all") { c.focus = index; c.selectAll(t) }
-                    item("Connect to server…") { c.focus = index; c.connectDialog() }
-                    item("Manage servers…") { show(Dlg.Servers) }
-                    item("Edit address") { editing = true }
-                    item("New tab") { c.newTab(pane) }
-                    item("Reopen closed tab") { c.reopenTab(pane) }
-                    item("Next tab", pane.tabs.size > 1) { c.cycleTab(pane, 1) }
-                    item("Previous tab", pane.tabs.size > 1) { c.cycleTab(pane, -1) }
+                    item(if (t.filterOpen) "Hide filter" else "Filter…") { t.filterOpen = !t.filterOpen; if (!t.filterOpen) t.filter = "" }
+                    HorizontalDivider()
                     item(if (c.isBookmarked(t)) "★ Remove bookmark" else "☆ Bookmark folder") { c.toggleBookmark(t) }
                 }
             }
@@ -309,7 +342,7 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                                 // The first tap on the other pane only moves the focus there (the pane grows).
                                 if (c.focus != index) { c.focus = index; return@combinedClickable }
                                 if (t.selected.isNotEmpty()) c.toggle(t, e.name)
-                                else if (t.previewOn && !e.folder && nat("is_image", File(t.dir, e.name).path) == "true") t.previewPath = File(t.dir, e.name).path
+                                else if (c.preview && !e.folder && nat("is_image", File(t.dir, e.name).path) == "true") t.previewPath = File(t.dir, e.name).path
                                 else c.open(t, e)
                             },
                         ).padding(horizontal = 12.dp, vertical = 6.dp),
@@ -325,7 +358,6 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
         }
         ScrollBar(listState, Modifier.align(Alignment.CenterEnd))
         }
-        t.previewPath?.takeIf { t.previewOn }?.let { p -> Thumb(File(p), 400, Modifier.fillMaxWidth().height(150.dp), ContentScale.Fit) }
         Text(c.status(t), Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, maxLines = 1)
     }
 }
@@ -388,7 +420,6 @@ fun Breadcrumbs(c: Controller, index: Int, onEdit: () -> Unit, onServers: () -> 
                 c.volumes.forEach { (n, f) -> DropdownMenuItem({ Text(n) }, { vmenu = false; c.go(t, f) }) }
                 c.servers.forEach { sv -> DropdownMenuItem({ Text("smb: ${sv.host}") }, { vmenu = false; c.focus = index; c.openServer(sv.host) }) }
                 DropdownMenuItem({ Text("Connect to server…") }, { vmenu = false; c.focus = index; c.connectDialog() })
-                DropdownMenuItem({ Text("Manage servers…") }, { vmenu = false; c.focus = index; onServers() })
             }
             }
         }
@@ -455,5 +486,33 @@ fun ScrollBar(state: LazyListState, modifier: Modifier) {
                 .padding(end = 3.dp).width(6.dp).height(with(density) { thumb.toDp() })
                 .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.55f), androidx.compose.foundation.shape.RoundedCornerShape(3.dp)),
         )
+    }
+}
+
+/** The draggable divider between the panes; a double tap restores the automatic split. */
+@Composable
+fun Sash(horizontal: Boolean, onDrag: (Float) -> Unit, onEnd: () -> Unit, onReset: () -> Unit) {
+    val m = if (horizontal) Modifier.width(18.dp).fillMaxHeight() else Modifier.height(18.dp).fillMaxWidth()
+    Box(
+        m.pointerInput(horizontal) {
+            detectDragGestures(onDragEnd = onEnd, onDragCancel = onEnd) { change, amount ->
+                change.consume(); onDrag(if (horizontal) amount.x else amount.y)
+            }
+        }.pointerInput(Unit) { detectTapGestures(onDoubleTap = { onReset() }) }
+            .semantics { contentDescription = "Split between the panes" },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box((if (horizontal) Modifier.width(4.dp).height(40.dp) else Modifier.height(4.dp).width(40.dp))
+            .background(MaterialTheme.colorScheme.outline, androidx.compose.foundation.shape.RoundedCornerShape(2.dp)))
+    }
+}
+
+/** The preview area: the image last tapped in the focused pane, in place of the smaller pane. */
+@Composable
+fun PreviewArea(c: Controller, modifier: Modifier) {
+    val p = c.source.previewPath
+    Box(modifier.border(1.dp, MaterialTheme.colorScheme.outlineVariant), contentAlignment = Alignment.Center) {
+        if (p == null) Text("Tap an image to preview it", style = MaterialTheme.typography.bodySmall)
+        else Thumb(File(p), 1200, Modifier.fillMaxSize(), ContentScale.Fit)
     }
 }
