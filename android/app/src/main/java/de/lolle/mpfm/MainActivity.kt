@@ -269,7 +269,7 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
             .clickable { c.focus = index }
     ) {
         // tabs and the pane menu
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f)), verticalAlignment = Alignment.CenterVertically) {
         LazyRow(Modifier.weight(1f)) {
             itemsIndexed(pane.tabs, key = { _, tab -> tab.id }) { i, tab ->
                 FilterChip(
@@ -279,7 +279,7 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                         val shown = if (c.isSmb(tab)) "smb://" + tab.dir.path.removePrefix(Smb.PREFIX) else tab.dir.path
                         val vol = if (!c.tabFull) c.volumes.firstOrNull { it.second == tab.dir }?.first else null
                         // the caption is built by the shared core (folder name, or the full path cut as chosen)
-                        val text = vol ?: nat("caption", shown, if (c.tabFull) 1 else 0, 20, c.tabLines, c.tabCut)
+                        val text = if (c.isStorage(tab)) "Storage" else vol ?: nat("caption", shown, if (c.tabFull) 1 else 0, 20, c.tabLines, c.tabCut)
                         Text(text + if (i == pane.current && pane.tabs.size > 1) "  ✕" else "", maxLines = c.tabLines + 0, style = MaterialTheme.typography.labelLarge)
                     },
                     modifier = Modifier.padding(horizontal = 2.dp).heightIn(min = 48.dp).widthIn(max = 170.dp),
@@ -295,6 +295,13 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                 @Composable fun item(label: String, enabled: Boolean = true, run: () -> Unit) = DropdownMenuItem({ Text(label) }, { pmenu = false; run() }, enabled = enabled)
                 item(if (c.preview) "☑ Preview area" else "☐ Preview area") { c.preview = !c.preview }
                 item("Task queue" + (c.tasks.count { it.active } + c.xfers.count { it.active }).let { if (it > 0) " ($it)" else "" } + "…") { show(Dlg.Tasks) }
+                var recentOpen by remember { mutableStateOf(false) }
+                item("Recent folders ▸") { pmenu = true; recentOpen = true }
+                DropdownMenu(recentOpen, { recentOpen = false }) {
+                    val recent = c.bookmarks("r").take(15)
+                    if (recent.isEmpty()) DropdownMenuItem({ Text("No recent folders") }, {}, enabled = false)
+                    recent.forEach { f -> DropdownMenuItem({ Text(f[0], maxLines = 1) }, { recentOpen = false; pmenu = false; c.go(t, File(f[0])) }) }
+                }
                 item("Reopen closed tab") { c.reopenTab(pane) }
                 item("Reset split") { c.splitReset++ }
                 HorizontalDivider()
@@ -305,9 +312,10 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
             }
         }
         }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f))
         // path bar
         Row(
-            Modifier.fillMaxWidth().background(if (focused) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant),
+            Modifier.fillMaxWidth().background(if (focused) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface),
             verticalAlignment = Alignment.CenterVertically,
         ) {
                         if (editing) AddressEdit(c, t, { editing = false }, Modifier.weight(1f)) else Breadcrumbs(c, index, { editing = true }, { show(Dlg.Servers) }, Modifier.weight(1f))
@@ -355,7 +363,7 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                     Modifier.fillMaxWidth().heightIn(min = 48.dp)
                         .background(if (sel) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
                         .combinedClickable(
-                            onLongClick = { c.focus = index; if (e.name !in t.selected) t.selected = setOf(e.name); ctx = e.name },
+                            onLongClick = { c.focus = index; if (c.isStorage(t)) return@combinedClickable; if (e.name !in t.selected) t.selected = setOf(e.name); ctx = e.name },
                             onClick = {
                                 // The first tap on the other pane only moves the focus there (the pane grows).
                                 if (c.focus != index) { c.focus = index; return@combinedClickable }
@@ -418,7 +426,10 @@ fun Breadcrumbs(c: Controller, index: Int, onEdit: () -> Unit, onServers: () -> 
             val rel = mutableListOf<File>()
             while (d != null && d.path.length >= top.path.length) { rel.add(0, d); if (d == top) break; d = d.parentFile }
             rel.forEach { add((if (it == top) "/" else it.name) to it) }
+        } else if (c.isStorage(t)) {
+            add("💾 Storage" to c.storageRoot)
         } else {
+            add("💾" to c.storageRoot) // one level above the volumes: the list of file systems
             val rel = mutableListOf<File>()
             var d: File? = t.dir
             val vr = c.rootOf(t)
@@ -432,23 +443,14 @@ fun Breadcrumbs(c: Controller, index: Int, onEdit: () -> Unit, onServers: () -> 
     Row(modifier.horizontalScroll(scroll).clickable { onEdit() }, verticalAlignment = Alignment.CenterVertically) {
         crumbs.forEachIndexed { i, (label, dir) ->
             if (i > 0) Text("›", style = MaterialTheme.typography.bodyLarge)
-            var vmenu by remember { mutableStateOf(false) }
-            Box {
             Text(
                 label, style = MaterialTheme.typography.bodyLarge, maxLines = 1,
                 color = if (i == crumbs.lastIndex) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.primary,
                 modifier = Modifier.heightIn(min = 48.dp).clickable {
                     c.focus = index
-                    if (i == 0 && top == null) vmenu = true
-                    else if (dir == null) c.leaveArchive(t) else if (i == crumbs.lastIndex) onEdit() else c.go(t, dir)
+                    if (dir == null) c.leaveArchive(t) else if (i == crumbs.lastIndex) { if (!c.isStorage(t)) onEdit() } else c.go(t, dir)
                 }.padding(horizontal = 6.dp).wrapContentHeight(Alignment.CenterVertically),
             )
-            DropdownMenu(vmenu, { vmenu = false }) {
-                c.volumes.forEach { (n, f) -> DropdownMenuItem({ Text(n) }, { vmenu = false; c.go(t, f) }) }
-                c.servers.forEach { sv -> DropdownMenuItem({ Text("smb: ${sv.host}") }, { vmenu = false; c.focus = index; c.openServer(sv.host) }) }
-                DropdownMenuItem({ Text("Connect to server…") }, { vmenu = false; c.focus = index; c.connectDialog() })
-            }
-            }
         }
     }
 }

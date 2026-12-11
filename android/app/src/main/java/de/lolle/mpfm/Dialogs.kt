@@ -242,7 +242,6 @@ fun BookmarksDialog(c: Controller, onClose: () -> Unit) {
     var tick by remember { mutableIntStateOf(0) }
     val folders = remember(tick) { c.bookmarks("f") }
     val pairs = remember(tick) { c.bookmarks("p") }
-    val recent = remember(tick) { c.bookmarks("r") }
     var pairName by remember { mutableStateOf<String?>(null) }
     if (pairName != null) {
         TextDialog("Bookmark both panes", "", "Name", { pairName = null }) { n ->
@@ -272,10 +271,6 @@ fun BookmarksDialog(c: Controller, onClose: () -> Unit) {
                         }.padding(vertical = 12.dp))
                         TextButton(onClick = { nat("bm", "remove_pair", p[0]); tick++ }) { Text("✕") }
                     }
-                }
-                Text("Recent", style = MaterialTheme.typography.labelLarge)
-                recent.take(15).forEach { f ->
-                    Text(f[0], Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { c.go(c.tab, File(f[0])); onClose() }.padding(vertical = 12.dp), style = MaterialTheme.typography.bodySmall)
                 }
             }
         },
@@ -315,7 +310,7 @@ fun SessionsDialog(c: Controller, onClose: () -> Unit) {
 fun AboutDialog(c: Controller, onClose: () -> Unit) {
     val lines = remember {
         fun asset(n: String) = c.context.assets.open(n).bufferedReader().use { it.readText() }
-        ("Multipane File Manager 0.9.4 (MIT licence)\n\n" + asset("LICENSE") + "\n\n" + asset("THIRD_PARTY_NOTICES.md")).lines()
+        ("Multipane File Manager 0.9.5 (MIT licence)\n\n" + asset("LICENSE") + "\n\n" + asset("THIRD_PARTY_NOTICES.md")).lines()
     }
     AlertDialog(
         onDismissRequest = onClose,

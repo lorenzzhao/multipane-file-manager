@@ -66,7 +66,10 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     }
     /** The volume a tab is on (the internal storage when unsure). */
     fun isSmb(t: TabState) = Smb.isSmb(t.dir.path)
-    fun rootOf(t: TabState): File = if (isSmb(t)) File(Smb.pseudo(Smb.split(t.dir.path).first, "")) else volumes.map { it.second }.filter { t.dir.path == it.path || t.dir.path.startsWith(it.path + "/") }.maxByOrNull { it.path.length } ?: root
+    /** The level above all file systems: a tab there lists the storage volumes and servers. The path never exists on disk. */
+    val storageRoot = File("/mpfm-storage")
+    fun isStorage(t: TabState) = t.dir.path == storageRoot.path
+    fun rootOf(t: TabState): File = if (isStorage(t)) storageRoot else if (isSmb(t)) File(Smb.pseudo(Smb.split(t.dir.path).first, "")) else volumes.map { it.second }.filter { t.dir.path == it.path || t.dir.path.startsWith(it.path + "/") }.maxByOrNull { it.path.length } ?: root
     fun inVolume(f: File) = volumes.any { f.path == it.second.path || f.path.startsWith(it.second.path + "/") }
     /** Opens a typed path; returns an error text or null. */
     fun openTyped(t: TabState, text: String): String? {
@@ -220,6 +223,13 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     }
 
     fun reload(t: TabState) {
+        if (isStorage(t)) {
+            t.error = null
+            t.entries = volumes.map { Entry(it.first, true, 0, 0) } + servers.map { Entry("smb: ${it.host}", true, 0, 0) }
+            t.selected = emptySet()
+            t.histState = nat("hist_state", t.id)
+            return
+        }
         if (isSmb(t)) { reloadSmb(t); return }
         val raw = nat("list", t.dir.path, t.sort, if (t.desc) 1 else 0, if (showHidden) 1 else 0)
         t.error = if (isError(raw)) errorText(raw) else null
@@ -236,7 +246,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         t.filter = ""
         t.previewPath = null
         if (Smb.isSmb(dir.path)) { t.entries = emptyList(); t.error = null; t.loading = true } // no stale list while the new one loads
-        if (record) { nat("hist_record", t.id, dir.path); if (!Smb.isSmb(dir.path)) nat("bm", "recent", dir.path) }
+        if (record) { nat("hist_record", t.id, dir.path); if (!Smb.isSmb(dir.path) && dir != storageRoot) nat("bm", "recent", dir.path) }
         reload(t)
         saveSession()
     }
@@ -248,7 +258,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     fun back(t: TabState) = historyStep(t, -1)
     fun forward(t: TabState) = historyStep(t, 1)
 
-    fun canGoUp(t: TabState) = t.archiveTop != null || t.dir != rootOf(t)
+    fun canGoUp(t: TabState) = t.archiveTop != null || !isStorage(t)
     /** Goes to the parent folder; at the top of an archive, back to the folder it was opened from. */
     fun up(t: TabState): Boolean {
         val top = t.archiveTop
@@ -260,7 +270,8 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
             } else go(t, t.dir.parentFile ?: top)
             return true
         }
-        if (t.dir == rootOf(t)) return false
+        if (isStorage(t)) return false
+        if (t.dir == rootOf(t)) { go(t, storageRoot); return true }
         go(t, t.dir.parentFile ?: root)
         return true
     }
@@ -274,6 +285,10 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     fun inArchive(t: TabState) = t.archiveTop != null
 
     fun open(t: TabState, e: Entry) {
+        if (isStorage(t)) {
+            if (e.name.startsWith("smb: ")) openServer(e.name.removePrefix("smb: ")) else volumes.firstOrNull { it.first == e.name }?.let { go(t, it.second) }
+            return
+        }
         val f = File(t.dir, e.name)
         when {
             e.folder -> go(t, f)
@@ -302,6 +317,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         panes.forEach { p ->
             val t = p.tab
             if (isSmb(t)) return@forEach
+            if (isStorage(t)) { reload(t); return@forEach }
             if (!t.dir.isDirectory) {
                 var d: File? = t.dir
                 while (d != null && !d.isDirectory) d = d.parentFile
@@ -414,6 +430,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     fun startOp(kind: Int) {
         val src = source
         if (src.selected.isEmpty()) return
+        if (isStorage(src) || isStorage(target)) { toast("Open a storage volume first"); return }
         if (kind != 0 && inArchive(src)) { toast("An archive is read-only"); return }
         if (kind != 2 && inArchive(target)) { toast("An archive is read-only"); return }
         val sources = paths(src)
@@ -463,6 +480,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     }
 
     fun mkdir(name: String): String {
+        if (isStorage(tab)) return "Open a storage volume first"
         if (inArchive(tab)) return "An archive is read-only"
         if (isSmb(tab)) {
             val t = tab; val p = Vfs.join(t.dir.path, name)
@@ -476,6 +494,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
 
     fun rename(newName: String): String {
         val t = source
+        if (isStorage(t)) return "Cannot rename a storage volume"
         if (inArchive(t)) return "An archive is read-only"
         if (isSmb(t)) {
             val p = File(t.dir, t.selected.first()).path
