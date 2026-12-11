@@ -39,6 +39,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import kotlinx.coroutines.launch
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
@@ -66,7 +68,10 @@ class MainActivity : ComponentActivity() {
         Native.init(filesDir.path, filesDir.resolve("config").path, cacheDir.path)
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         setContent {
-            MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) {
+            val dark = isSystemInDarkTheme()
+            val scheme = if (Build.VERSION.SDK_INT >= 31) { if (dark) dynamicDarkColorScheme(this) else dynamicLightColorScheme(this) }
+                else if (dark) darkColorScheme() else lightColorScheme()
+            MaterialTheme(colorScheme = scheme) {
                 Surface(Modifier.fillMaxSize()) { Root(this) { controller = it } }
             }
         }
@@ -115,7 +120,6 @@ fun Screen(c: Controller) {
     val phone = cfg.smallestScreenWidthDp < 600
     var dialog by remember { mutableStateOf<Dlg?>(null) }
     var menu by remember { mutableStateOf(false) }
-    val showTasks = c.tasks.isNotEmpty()
 
     LaunchedEffect(Unit) { var n = 0; while (true) { c.poll(); if (++n % 14 == 0) c.refreshVisible(); delay(150) } }
     BackHandler(enabled = c.canGoUp(c.tab)) { c.up(c.tab) }
@@ -143,10 +147,16 @@ fun Screen(c: Controller) {
             NavBtn("◀", "Back", ft.histState[0] == '1') { c.back(ft) }
             NavBtn("▶", "Forward", ft.histState[1] == '1') { c.forward(ft) }
             NavBtn("▲", "Parent folder", c.canGoUp(ft)) { c.up(ft) }
-            Spacer(Modifier.weight(1f))
-            if (showTasks) TextButton(onClick = { dialog = Dlg.Tasks }, modifier = Modifier.heightIn(min = 48.dp)) {
-                Text(if (c.tasks.any { it.active }) "Tasks (${c.tasks.count { it.active }})" else "Tasks")
+            var bmMenu by remember { mutableStateOf(false) }
+            Box {
+                NavBtn(if (c.isBookmarked(ft)) "★" else "☆", "Bookmark this folder (long press: bookmarks)", true, onLong = { bmMenu = true }) { c.toggleBookmark(ft); c.toast(if (c.isBookmarked(ft)) "Bookmarked" else "Bookmark removed") }
+                DropdownMenu(bmMenu, { bmMenu = false }) {
+                    val list = c.bookmarks("f")
+                    if (list.isEmpty()) DropdownMenuItem({ Text("No bookmarks yet") }, {}, enabled = false)
+                    list.forEach { f -> DropdownMenuItem({ Text(f[0].substringAfterLast('/').ifEmpty { "/" } + "  –  " + f[0], maxLines = 1) }, { bmMenu = false; c.go(ft, File(f[0])) }) }
+                }
             }
+            Spacer(Modifier.weight(1f))
             Box {
                 TextButton(onClick = { menu = true }, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "More actions" }) { Text("⋮") }
                 DropdownMenu(menu, { menu = false }) {
@@ -163,7 +173,7 @@ fun Screen(c: Controller) {
                 }
             }
         }
-        tasksStrip(c)
+        tasksStrip(c) { dialog = Dlg.Tasks }
         // The preview area takes the place of the unfocused (smaller) pane.
         val slot: @Composable (Int, Modifier) -> Unit = { i, mod ->
             if (c.preview && i != c.focus) PreviewArea(c, mod) else PaneView(c, i, mod) { dialog = it }
@@ -194,7 +204,7 @@ fun Screen(c: Controller) {
     }
 
     c.smbAsk?.let { SmbDialog(c, it) }
-    c.job?.let { JobDialog(it) }
+    c.xfers.firstOrNull { it.state == "running" && !it.hidden }?.let { JobDialog(it) }
     c.pending?.let { p ->
         ConflictDialog(p) { choice ->
             c.pending = null
@@ -208,7 +218,6 @@ fun Screen(c: Controller) {
         Dlg.Delete -> DeleteDialog(c) { dialog = null }
         Dlg.Find -> FindDialog(c) { dialog = null }
         Dlg.Compare -> CompareDialog(c) { dialog = null }
-        Dlg.MultiRename -> MultiRenameDialog(c) { dialog = null }
         Dlg.Bookmarks -> BookmarksDialog(c) { dialog = null }
         Dlg.Servers -> ServersDialog(c) { dialog = null }
         Dlg.Sessions -> SessionsDialog(c) { dialog = null }
@@ -223,10 +232,19 @@ fun Screen(c: Controller) {
 fun Controller.toastIf(text: String?) { if (text != null) toast(text) }
 
 @Composable
-fun tasksStrip(c: Controller) {
-    c.tasks.filter { it.state == "running" || it.state == "waiting" }.forEach {
-        Text("${it.title}: ${it.state} ${it.text}", style = MaterialTheme.typography.bodySmall)
-        if (it.state == "running") LinearProgressIndicator(progress = { it.fraction }, modifier = Modifier.fillMaxWidth())
+fun tasksStrip(c: Controller, open: () -> Unit) {
+    val core = c.tasks.filter { it.state == "running" || it.state == "waiting" }
+    val x = c.xfers.filter { it.active }
+    if (core.isEmpty() && x.isEmpty()) return
+    Column(Modifier.fillMaxWidth().clickable(onClick = open)) {
+        core.forEach {
+            Text("${it.title}: ${it.state} ${it.text}", style = MaterialTheme.typography.bodySmall, maxLines = 1)
+            if (it.state == "running") LinearProgressIndicator(progress = { it.fraction }, modifier = Modifier.fillMaxWidth())
+        }
+        x.forEach {
+            Text("${it.title}: ${it.state} ${it.text}", style = MaterialTheme.typography.bodySmall, maxLines = 1)
+            if (it.state == "running") LinearProgressIndicator(progress = { it.fraction }, modifier = Modifier.fillMaxWidth())
+        }
     }
 }
 
@@ -240,9 +258,14 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
     var pmenu by remember { mutableStateOf(false) }
     var tmenu by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf(false) }
+    val shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp)
+    var ctx by remember { mutableStateOf<String?>(null) }
     Column(
         modifier
-            .border(if (focused) 2.dp else 1.dp, if (focused) accent else MaterialTheme.colorScheme.outlineVariant)
+            .shadow(if (focused) 6.dp else 0.dp, shape)
+            .clip(shape)
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .border(if (focused) 2.5.dp else 1.dp, if (focused) accent else MaterialTheme.colorScheme.outlineVariant, shape)
             .clickable { c.focus = index }
     ) {
         // tabs and the pane menu
@@ -252,8 +275,14 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                 FilterChip(
                     selected = i == pane.current,
                     onClick = { c.focus = index; if (i == pane.current && pane.tabs.size > 1) c.closeTab(pane, i) else { pane.current = i; c.saveSession() } },
-                    label = { Text((c.volumes.firstOrNull { it.second == tab.dir }?.first ?: tab.dir.name.ifEmpty { "/" }) + if (i == pane.current && pane.tabs.size > 1) "  ✕" else "", maxLines = 1) },
-                    modifier = Modifier.padding(horizontal = 2.dp).heightIn(min = 48.dp),
+                    label = {
+                        val shown = if (c.isSmb(tab)) "smb://" + tab.dir.path.removePrefix(Smb.PREFIX) else tab.dir.path
+                        val vol = if (!c.tabFull) c.volumes.firstOrNull { it.second == tab.dir }?.first else null
+                        // the caption is built by the shared core (folder name, or the full path cut as chosen)
+                        val text = vol ?: nat("caption", shown, if (c.tabFull) 1 else 0, 20, c.tabLines, c.tabCut)
+                        Text(text + if (i == pane.current && pane.tabs.size > 1) "  ✕" else "", maxLines = c.tabLines + 0, style = MaterialTheme.typography.labelLarge)
+                    },
+                    modifier = Modifier.padding(horizontal = 2.dp).heightIn(min = 48.dp).widthIn(max = 170.dp),
                 )
             }
             item {
@@ -265,8 +294,14 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
             DropdownMenu(pmenu, { pmenu = false }) {
                 @Composable fun item(label: String, enabled: Boolean = true, run: () -> Unit) = DropdownMenuItem({ Text(label) }, { pmenu = false; run() }, enabled = enabled)
                 item(if (c.preview) "☑ Preview area" else "☐ Preview area") { c.preview = !c.preview }
+                item("Task queue" + (c.tasks.count { it.active } + c.xfers.count { it.active }).let { if (it > 0) " ($it)" else "" } + "…") { show(Dlg.Tasks) }
                 item("Reopen closed tab") { c.reopenTab(pane) }
                 item("Reset split") { c.splitReset++ }
+                HorizontalDivider()
+                listOf("Tab caption: folder name", "Tab caption: full path, cut in the middle", "Tab caption: full path, cut at the start").forEachIndexed { i, n ->
+                    item((if (c.captionChoice == i) "● " else "○ ") + n) { c.setCaptionChoice(i) }
+                }
+                item("Caption lines: ${c.tabLines} (tap for more)") { pmenu = true; c.setCaptionLines(c.tabLines % 6 + 1) }
             }
         }
         }
@@ -288,23 +323,6 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                     item("Select none", any) { c.selectNone(t) }
                     HorizontalDivider()
                     item("New folder…") { show(Dlg.MkDir) }
-                    item("Rename…", one) { show(Dlg.Rename) }
-                    item("Multi-rename…", any && !one) { show(Dlg.MultiRename) }
-                    item("View file", one && t.entries.firstOrNull { it.name == sel.first() }?.folder == false) { show(Dlg.Viewer(File(t.dir, sel.first()).path)) }
-                    item("Share…", any) { c.toastIf(OpenFile.share(c.context, sel.map { File(t.dir, it) }.filter { it.isFile })) }
-                    item("Create zip (into other pane)", any) { c.zipSelected() }
-                    item("Extract (into other pane)", any) { c.extractSelected() }
-                    item("Add to zip selected in other pane", any) { c.addToZip() }
-                    item("SHA-256 of selection", any) {
-                        val files = sel.map { File(t.dir, it) }.filter { it.isFile }.map { it.path }
-                        c.runTool("sums", *files.toTypedArray()) { r -> show(Dlg.Result("SHA-256", r.lines().filter { it.isNotEmpty() }.joinToString("\n\n") { l -> val f = l.split('\t'); "${File(f.getOrElse(1) { "" }).name}\n${f[0]}" })) }
-                    }
-                    item("Write SHA256SUMS here", any) {
-                        c.runTool("sums_write", t.dir.path, *sel.map { File(t.dir, it).path }.toTypedArray()) { c.reloadAll() }
-                    }
-                    item("Verify selected .sha256 / SHA256SUMS", one) {
-                        c.runTool("verify", File(t.dir, sel.first()).path) { r -> show(Dlg.Result("Verification", r.ifBlank { "Nothing to verify" })) }
-                    }
                     HorizontalDivider()
                     SORT_NAMES.forEachIndexed { i, n -> item((if (t.sort == i) "● " else "○ ") + "Sort by $n") { t.sort = i; c.reload(t) } }
                     item(if (t.desc) "☑ Descending" else "☐ Descending") { t.desc = !t.desc; c.reload(t) }
@@ -337,7 +355,7 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                     Modifier.fillMaxWidth().heightIn(min = 48.dp)
                         .background(if (sel) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
                         .combinedClickable(
-                            onLongClick = { c.focus = index; c.toggle(t, e.name) },
+                            onLongClick = { c.focus = index; if (e.name !in t.selected) t.selected = setOf(e.name); ctx = e.name },
                             onClick = {
                                 // The first tap on the other pane only moves the focus there (the pane grows).
                                 if (c.focus != index) { c.focus = index; return@combinedClickable }
@@ -353,7 +371,9 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                         (if (e.folder) "📁 " else "📄 ") + e.name + if (e.folder) "" else "   ${nat("size_text", e.size)}",
                         Modifier.weight(1f), maxLines = 1,
                     )
+                    if (ctx == e.name) EntryMenu(c, index, e, { ctx = null }, show)
                 }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
             }
         }
         ScrollBar(listState, Modifier.align(Alignment.CenterEnd))
@@ -372,7 +392,14 @@ fun Thumb(file: File, size: Int, modifier: Modifier = Modifier.size(40.dp), scal
             BitmapFactory.decodeFile(file.path, o)
             var sample = 1
             while (o.outWidth / (sample * 2) >= size * 2 && o.outHeight / (sample * 2) >= size * 2) sample *= 2
-            BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
+            val raw = BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
+            // honour the camera's EXIF rotation, otherwise photos come out sideways or upside down
+            val deg = try {
+                when (android.media.ExifInterface(file.path).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)) {
+                    3 -> 180f; 6 -> 90f; 8 -> 270f; else -> 0f
+                }
+            } catch (e: Exception) { 0f }
+            if (raw != null && deg != 0f) Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, android.graphics.Matrix().apply { postRotate(deg) }, true) else raw
         }
     }
     bmp?.let { Image(it.asImageBitmap(), contentDescription = file.name, modifier = modifier, contentScale = scale) }
@@ -443,15 +470,16 @@ fun AddressEdit(c: Controller, t: TabState, onDone: () -> Unit, modifier: Modifi
             keyboardActions = androidx.compose.foundation.text.KeyboardActions(onGo = { err = c.openTyped(t, text.text); if (err == null) onDone() }),
             modifier = Modifier.weight(1f).focusRequester(fr).semantics { contentDescription = "Address" },
         )
-        NavBtn("✕", "Cancel address editing", true, onDone)
+        NavBtn("✕", "Cancel address editing", true, onClick = onDone)
     }
 }
 
 /** A compact toolbar button: 30 dp wide so the address line gets the room, still 48 dp high. */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun NavBtn(label: String, description: String, enabled: Boolean, onClick: () -> Unit) {
+fun NavBtn(label: String, description: String, enabled: Boolean, onLong: (() -> Unit)? = null, onClick: () -> Unit) {
     Box(
-        Modifier.width(30.dp).height(48.dp).clickable(enabled = enabled, onClick = onClick).semantics { contentDescription = description },
+        Modifier.width(30.dp).height(48.dp).combinedClickable(enabled = enabled, onLongClick = onLong, onClick = onClick).semantics { contentDescription = description },
         contentAlignment = Alignment.Center,
     ) { Text(label, color = MaterialTheme.colorScheme.primary.copy(alpha = if (enabled) 1f else 0.35f)) }
 }
@@ -514,5 +542,39 @@ fun PreviewArea(c: Controller, modifier: Modifier) {
     Box(modifier.border(1.dp, MaterialTheme.colorScheme.outlineVariant), contentAlignment = Alignment.Center) {
         if (p == null) Text("Tap an image to preview it", style = MaterialTheme.typography.bodySmall)
         else Thumb(File(p), 1200, Modifier.fillMaxSize(), ContentScale.Fit)
+    }
+}
+
+/** The context menu of a file or folder (or of the whole selection when the entry is part of it). */
+@Composable
+fun EntryMenu(c: Controller, index: Int, e: Entry, close: () -> Unit, show: (Dlg) -> Unit) {
+    val t = c.panes[index].tab
+    val sel = t.selected
+    val one = sel.size == 1
+    val files = sel.map { File(t.dir, it) }
+    val smb = c.isSmb(t)
+    DropdownMenu(true, close) {
+        @Composable fun item(label: String, enabled: Boolean = true, run: () -> Unit) =
+            DropdownMenuItem({ Text(label) }, { close(); c.focus = index; run() }, enabled = enabled)
+        val n = if (sel.size > 1) " (${sel.size})" else ""
+        item("Copy to other pane$n") { c.startOp(0) }
+        item("Move to other pane$n") { c.startOp(1) }
+        item("Delete$n…") { show(Dlg.Delete) }
+        HorizontalDivider()
+        item("Rename…", one) { show(Dlg.Rename) }
+        item("View file", one && !e.folder && !smb) { show(Dlg.Viewer(File(t.dir, e.name).path)) }
+        item("Share…", !smb && files.any { it.isFile }) { c.toastIf(OpenFile.share(c.context, files.filter { it.isFile })) }
+        item("Select none") { c.selectNone(t) }
+        if (!smb) {
+            HorizontalDivider()
+            item("Create zip (into other pane)") { c.zipSelected() }
+            item("Extract (into other pane)", one && !e.folder) { c.extractSelected() }
+            item("Add to zip selected in other pane") { c.addToZip() }
+            item("SHA-256 of selection", files.any { it.isFile }) {
+                c.runTool("sums", *files.filter { it.isFile }.map { it.path }.toTypedArray()) { r -> show(Dlg.Result("SHA-256", r.lines().filter { it.isNotEmpty() }.joinToString("\n\n") { l -> val f = l.split('\t'); "${File(f.getOrElse(1) { "" }).name}\n${f[0]}" })) }
+            }
+            item("Write SHA256SUMS here") { c.runTool("sums_write", t.dir.path, *files.map { it.path }.toTypedArray()) { c.reloadAll() } }
+            item("Verify .sha256 / SHA256SUMS", one && !e.folder) { c.runTool("verify", File(t.dir, e.name).path) { r -> show(Dlg.Result("Verification", r.ifBlank { "Nothing to verify" })) } }
+        }
     }
 }

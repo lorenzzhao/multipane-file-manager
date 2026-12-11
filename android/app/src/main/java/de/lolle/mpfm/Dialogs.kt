@@ -21,7 +21,6 @@ sealed class Dlg {
     data object Delete : Dlg()
     data object Find : Dlg()
     data object Compare : Dlg()
-    data object MultiRename : Dlg()
     data object Bookmarks : Dlg()
     data object Servers : Dlg()
     data object Sessions : Dlg()
@@ -99,8 +98,15 @@ fun TasksDialog(c: Controller, onClose: () -> Unit) {
         onDismissRequest = onClose,
         title = { Text("Tasks") },
         text = {
-            if (c.tasks.isEmpty()) Text("No tasks")
+            if (c.tasks.isEmpty() && c.xfers.isEmpty()) Text("No tasks")
             else LazyColumn {
+                items(c.xfers.reversed(), key = { "x" + System.identityHashCode(it) }) { j ->
+                    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                        Text("${j.title}: ${j.state} ${j.text}")
+                        if (j.state == "running") LinearProgressIndicator(progress = { j.fraction }, modifier = Modifier.fillMaxWidth())
+                        if (j.active) TextButton(onClick = { j.cancel = true }) { Text("Cancel") }
+                    }
+                }
                 items(c.tasks.reversed(), key = { it.id }) { t ->
                     Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
                         Text("${t.title}: ${t.state} ${t.text}")
@@ -110,7 +116,7 @@ fun TasksDialog(c: Controller, onClose: () -> Unit) {
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { nat("clear_finished"); c.poll() }) { Text("Clear finished") } },
+        confirmButton = { TextButton(onClick = { nat("clear_finished"); c.xfers.removeAll { !it.active }; c.poll() }) { Text("Clear finished") } },
         dismissButton = { TextButton(onClick = onClose) { Text("Close") } },
     )
 }
@@ -219,48 +225,6 @@ fun CompareDialog(c: Controller, onClose: () -> Unit) {
             }) { Text("Compare") }
         },
         dismissButton = { TextButton(onClick = onClose) { Text("Close") } },
-    )
-}
-
-@Composable
-fun MultiRenameDialog(c: Controller, onClose: () -> Unit) {
-    val t = c.source
-    val names = remember { t.selected.sorted() }
-    var template by remember { mutableStateOf("[N].[E]") }
-    var find by remember { mutableStateOf("") }
-    var replace by remember { mutableStateOf("") }
-    var start by remember { mutableStateOf("1") }
-    var step by remember { mutableStateOf("1") }
-    var case by remember { mutableIntStateOf(0) }
-    var error by remember { mutableStateOf("") }
-    val preview = remember(template, find, replace, start, step, case) {
-        nat("mr_preview", template, find, replace, start, step, case, *names.toTypedArray()).lines()
-    }
-    AlertDialog(
-        onDismissRequest = onClose,
-        title = { Text("Rename ${names.size} items") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                OutlinedTextField(template, { template = it }, label = { Text("Template ([N] name, [E] extension, [C] counter)") })
-                OutlinedTextField(find, { find = it }, label = { Text("Find") }, singleLine = true)
-                OutlinedTextField(replace, { replace = it }, label = { Text("Replace with") }, singleLine = true)
-                Row {
-                    OutlinedTextField(start, { start = it.filter(Char::isDigit) }, label = { Text("Start") }, singleLine = true, modifier = Modifier.weight(1f), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                    Spacer(Modifier.width(8.dp))
-                    OutlinedTextField(step, { step = it.filter(Char::isDigit) }, label = { Text("Step") }, singleLine = true, modifier = Modifier.weight(1f), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                }
-                Row { listOf("Keep case", "lower", "UPPER").forEachIndexed { i, l -> FilterChip(case == i, { case = i }, { Text(l) }, Modifier.padding(end = 6.dp)) } }
-                names.forEachIndexed { i, n -> Text("$n → ${preview.getOrElse(i) { "" }}", style = MaterialTheme.typography.bodySmall) }
-                if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = {
-                val r = nat("mr_apply", t.dir.path, names.size, *names.toTypedArray(), *preview.toTypedArray())
-                if (isError(r)) error = errorText(r) else { t.selected = emptySet(); c.reload(t); onClose() }
-            }) { Text("Rename") }
-        },
-        dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } },
     )
 }
 
@@ -441,9 +405,10 @@ fun ServersDialog(c: Controller, onClose: () -> Unit) {
 @Composable
 fun JobDialog(j: XferJob) {
     AlertDialog(
-        onDismissRequest = {},
+        onDismissRequest = { j.hidden = true },
         title = { Text(j.title) },
         text = { Column { Text(j.text, maxLines = 1); Spacer(Modifier.height(8.dp)); LinearProgressIndicator(progress = { j.fraction }, modifier = Modifier.fillMaxWidth()) } },
-        confirmButton = { TextButton(onClick = { j.cancel = true }) { Text("Cancel") } },
+        confirmButton = { TextButton(onClick = { j.hidden = true }) { Text("Hide") } },
+        dismissButton = { TextButton(onClick = { j.cancel = true }) { Text("Cancel") } },
     )
 }

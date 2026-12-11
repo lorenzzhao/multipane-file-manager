@@ -94,8 +94,13 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     var smbError by mutableStateOf("")
     /** The configured servers (see the servers dialog); a saved one opens without asking again. */
     var servers by mutableStateOf(listOf<SmbLogin>())
-    /** A running copy/move/delete that involves network folders. */
-    var job by mutableStateOf<XferJob?>(null)
+    /** Copy/move/delete jobs that involve network folders: a queue that runs one job at a time in the background. */
+    val xfers = mutableStateListOf<XferJob>()
+    private val xferQueue = java.util.concurrent.Executors.newSingleThreadExecutor()
+    /** How tab captions look (same settings as the Linux version). */
+    var tabFull by mutableStateOf(false)
+    var tabCut by mutableStateOf("middle")
+    var tabLines by mutableIntStateOf(1)
     var focus by mutableIntStateOf(0)
     /** The preview area replaces the smaller (unfocused) pane. */
     var preview by mutableStateOf(false)
@@ -130,9 +135,21 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
                 "verify_after_copy" -> verify = f[1] == "1"
                 "restore_session" -> restore = f[1] == "1"
                 "auto_clear_finished" -> autoClear = f[1] == "1"
+                "tab_full_path" -> tabFull = f[1] == "1"
+                "tab_caption_ellipsis" -> tabCut = f[1]
+                "tab_caption_lines" -> tabLines = f[1].toIntOrNull() ?: 1
             }
         }
     }
+
+    /** Tab caption style: 0 folder name, 1 full path cut in the middle, 2 full path cut at the start. */
+    val captionChoice get() = if (!tabFull) 0 else if (tabCut == "start") 2 else 1
+    fun setCaptionChoice(i: Int) {
+        tabFull = i != 0
+        nat("cfg_set", "tab_full_path", if (tabFull) "1" else "0")
+        if (i != 0) { tabCut = if (i == 2) "start" else "middle"; nat("cfg_text", "tab_caption_ellipsis", tabCut) }
+    }
+    fun setCaptionLines(n: Int) { tabLines = n; nat("cfg_int", "tab_caption_lines", n) }
 
     fun setSetting(key: String, on: Boolean) {
         when (key) {
@@ -301,17 +318,22 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     /** Runs `work` on a thread with a progress dialog; reloads the panes afterwards. */
     fun runXfer(title: String, work: (XferJob) -> Unit, after: () -> Unit = {}) {
         val j = XferJob(title)
-        job = j
-        Thread {
+        xfers.add(j)
+        Transfers.sync(context, true)
+        xferQueue.execute {
+            if (j.cancel) { j.state = "cancelled"; ui.post { toast("Cancelled") }; return@execute }
+            j.state = "running"
             val err = try { work(j); null } catch (e: Throwable) { Smb.friendly(e) }
+            j.state = if (err != null) "failed" else if (j.cancel) "cancelled" else "done"
+            j.text = err ?: j.text
             ui.post {
-                job = null
                 err?.let { toast(it) }
                 if (j.cancel) toast("Cancelled")
                 reloadAll()
                 after()
+                if (autoClear && j.state == "done") xfers.remove(j)
             }
-        }.start()
+        }
     }
 
     /** Downloads a file of a network folder to the cache and hands it to the app chooser. */
@@ -514,7 +536,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
             if (autoClear) nat("clear_finished")
             tasks.filter { it.state == "failed" && it.id !in waiting }.forEach { toast("${it.title} failed: " + errorText(nat("result", it.id))) }
         }
-        if (tasks.none { it.active }) Transfers.sync(context, false)
+        if (tasks.none { it.active } && xfers.none { it.active }) Transfers.sync(context, false)
     }
 
     // ---- free space and status ---------------------------------------------------------------------------
@@ -567,7 +589,9 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     fun renameNamed(from: String, to: String): String { val r = nat("sessions", "rename", from, to); return if (isError(r)) errorText(r) else "" }
 
     // ---- bookmarks ---------------------------------------------------------------------------------------
-    fun isBookmarked(t: TabState) = nat("bm_list").lines().contains("f\t${t.dir.path}")
-    fun toggleBookmark(t: TabState) { nat("bm", if (isBookmarked(t)) "remove" else "add", t.dir.path) }
+    /** Bumped whenever the bookmarks change, so that the star in the toolbar follows. */
+    var bmVersion by mutableIntStateOf(0)
+    fun isBookmarked(t: TabState): Boolean { bmVersion; return nat("bm_list").lines().contains("f\t${t.dir.path}") }
+    fun toggleBookmark(t: TabState) { nat("bm", if (isBookmarked(t)) "remove" else "add", t.dir.path); bmVersion++ }
     fun bookmarks(kind: String) = nat("bm_list").lines().filter { it.startsWith("$kind\t") }.map { it.split('\t').drop(1) }
 }

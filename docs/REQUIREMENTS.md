@@ -51,7 +51,6 @@ Linux: checked with `cargo test --workspace` (196 tests) and the 184-check headl
 | ID | Requirement | Linux | Android |
 |---|---|---|---|
 | CR-40 | Find files by name pattern, content and size. | ✔ | ◇ |
-| CR-41 | Multi-rename with template, counter, find/replace and case. | ✔ | ◇ |
 | CR-42 | Compare two folders and one-way sync that never deletes. | ✔ | ◇ |
 | CR-43 | SHA-256 checksums: write and verify `SHA256SUMS`. | ✔ | ✔ |
 | CR-44 | Browse zip, 7z and tar archives read-only; extract; create a zip; add to a zip. RAR and password-protected 7z are not supported. | ✔ | ✔ |
@@ -117,14 +116,17 @@ Linux: checked with `cargo test --workspace` (196 tests) and the 184-check headl
 | AN-13 | Opening a file shall hand it to the matching app through the system (`ACTION_VIEW` via a content URI). Sharing files should use the system share sheet. | ✔ open (system chooser appeared); ◇ share |
 | AN-14 | Add rename, new folder, sort order, hidden files and filter with touch-friendly controls; a conflict prompt (skip / keep both / overwrite) shall replace the fixed keep-both policy. | ✔ rename, new folder, conflict prompt; ◇ sort, hidden files, filter |
 | AN-15 | Settings, bookmarks and sessions shall live in the app's private storage (via `set_base_dirs`) and use the same TOML formats as Linux. | ✔ session in the app-private folder; ◇ settings, bookmarks, saved sessions |
-| AN-16 | Archives (browse, extract, create zip), find, checksums, compare/sync and multi-rename shall be offered through the shared `core-tools`, with touch-friendly dialogs. | ✔ zip, archive browse, checksum; ◇ extract, find, compare/sync, multi-rename (core tested) |
+| AN-16 | Archives (browse, extract, create zip), find, checksums and compare/sync shall be offered through the shared `core-tools`, with touch-friendly dialogs. | ✔ zip, archive browse, checksum; ◇ extract, find, compare/sync (core tested) |
 | AN-17 | The UI shall follow the system theme (light/dark), support TalkBack (content descriptions) and respect the system font size. | ◐ follows the system light/dark theme; content descriptions set; TalkBack not tried |
 | AN-18 | Touch targets shall be at least 48 dp and one-handed use on a phone shall be possible (main actions in reach). | ◐ rows and buttons are at least 48 dp; one-handed use not judged |
 | AN-19 | **Testing:** Rust logic via `cargo test` on the host; the app on the headless emulator (`-no-window`) driven by `adb`/`uiautomator`; a final check on a real phone over USB. Tests use only the app's own test folders under shared storage and remove them afterwards. | ◐ bridge tests on the host (10), emulator driven by adb/uiautomator; phone check outstanding |
 | AN-20 | **Packaging:** a debug-signed APK for own devices; a signed release APK needs the owner's keystore (kept outside the repository). The APK shall carry the licence and third-party notices. The Android code lives on `feature/android` and reaches `main` only when the owner decides. | ◐ debug APK with licence and third-party notices (About dialog verified); release keystore outstanding |
 | AN-21 | **Sash:** the divider between the two panes can be dragged (double tap resets it); the chosen share applies to whichever pane has the focus, so the focus still alternates which pane is bigger. | ✔ |
 | AN-22 | **Preview area:** when switched on (pane menu) it takes the place of the smaller, unfocused pane and shows the image last tapped in the focused pane. | ✔ |
-| AN-23 | **Menus:** three menus without duplicates and without entries that have an obvious control elsewhere (new tab, tab switching, address editing). *Global* (top row): find, compare, connect to / manage servers, bookmarks, sessions, settings. *Pane* (tabs line): preview area, reopen closed tab, reset split. *Tab* (path bar): select all/none, new folder, rename, multi-rename, view, share, zip/extract, checksums, sort, hidden files, thumbnails, filter, bookmark. | ✔ |
+| AN-23 | **Menus:** four menus without duplicates and without entries that have an obvious control elsewhere (new tab, tab switching, address editing). *Global* (top row ⋮): find, compare, connect to / manage servers, bookmarks manager, sessions, settings. *Pane* (tabs line ⋮): preview area, task queue, reopen closed tab, reset split, tab caption style and lines (as on Linux). *Tab* (path bar ⋮): select all/none, new folder, sort, hidden files, thumbnails, filter. *Context menu* (long press on an entry, or on the selection): copy, move, delete, rename, view, share, zip/extract, checksums. | ✔ |
+| AN-24 | **Task queue:** copy/move/delete on network folders run as queued background jobs (one at a time, foreground service); the progress popup has Hide and Cancel, and every job is listed with the core tasks in the task queue (pane menu, or a tap on the progress strip). | ✔ |
+| AN-25 | **Bookmark button** in the command row: a tap bookmarks (or un-bookmarks) the folder of the focused tab, a long press lists the bookmarks for quick access. | ✔ |
+| AN-26 | Opening an `.apk` hands it to the system installer (needs the "Install unknown apps" permission, which the app asks for); photos honour their EXIF rotation. | ✔ |
 
 ## Open points
 - Whether Android needs SMB/SFTP in a later version (Rust library) and whether `core-vfs` becomes the storage abstraction for it.

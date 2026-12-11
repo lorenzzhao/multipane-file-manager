@@ -1,6 +1,6 @@
 [package]
 name = "core-tools"
-description = "Search, multi-rename, compare/sync, checksums, archives and preview for multipane-file-manager"
+description = "Search, compare/sync, checksums, archives and preview for multipane-file-manager"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

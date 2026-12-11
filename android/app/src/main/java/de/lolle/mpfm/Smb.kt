@@ -212,6 +212,11 @@ private object Secret {
 /** Progress and cancel flag of a running copy/move/delete that involves network folders. */
 class XferJob(val title: String) {
     @Volatile var cancel = false
+    /** queued, running, done, failed or cancelled. */
+    var state by androidx.compose.runtime.mutableStateOf("queued")
+    /** True while the progress popup is hidden; the job goes on in the background. */
+    var hidden by androidx.compose.runtime.mutableStateOf(false)
+    val active get() = state == "queued" || state == "running"
     var text by androidx.compose.runtime.mutableStateOf("")
     var fraction by androidx.compose.runtime.mutableFloatStateOf(0f)
 }

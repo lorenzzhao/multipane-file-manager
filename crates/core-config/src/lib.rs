@@ -175,7 +175,6 @@ impl Default for Config {
             ("view", "F3"),
             ("edit", "F4"),
             ("find", "<Alt>F7"),
-            ("multi_rename", "<Control>m"),
             ("compare", "<Control><Shift>d"),
             ("checksum", "<Control>g"),
             ("bookmark_add", "<Control>d"),

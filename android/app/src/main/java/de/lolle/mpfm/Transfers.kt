@@ -53,7 +53,7 @@ object OpenFile {
     private fun mime(f: File) = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase()) ?: "*/*"
 
     /** Null when an app opened the file, else a message. */
-    fun view(context: Context, f: File): String? = try {
+    fun view(context: Context, f: File): String? = if (f.extension.equals("apk", true)) installApk(context, f) else try {
         val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri(context, f), mime(f))
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         // the system's own app chooser, so the user picks (and can remember) the app
@@ -63,6 +63,25 @@ object OpenFile {
         "No app can open ${f.name}"
     } catch (e: Exception) {
         "Cannot open ${f.name}: ${e.message}"
+    }
+
+    /** An APK goes straight to the system installer; the app first needs the "install unknown apps" permission. */
+    private fun installApk(context: Context, f: File): String? {
+        if (Build.VERSION.SDK_INT >= 26 && !context.packageManager.canRequestPackageInstalls()) {
+            context.startActivity(
+                Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, android.net.Uri.parse("package:${context.packageName}"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            )
+            return "Allow \"Install unknown apps\" for Multipane File Manager, then tap the APK again"
+        }
+        return try {
+            val i = Intent(Intent.ACTION_VIEW).setDataAndType(uri(context, f), "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(i)
+            null
+        } catch (e: Exception) {
+            "Cannot install ${f.name}: ${e.message}"
+        }
     }
 
     fun share(context: Context, files: List<File>): String? = try {

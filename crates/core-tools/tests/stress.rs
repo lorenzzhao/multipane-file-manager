@@ -5,7 +5,7 @@
 #![cfg(unix)]
 
 use core_ops::{copy, Conflict, OpError};
-use core_tools::{address, archive, checksum, compare, find, preview, rename};
+use core_tools::{address, archive, checksum, compare, find, preview};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::ffi::OsStringExt;
@@ -95,44 +95,6 @@ fn find_compare_and_zip_handle_deep_trees_on_a_worker_stack() {
         archive::extract(&zip, &out, &no_cancel(), &mut |_| {}).expect("extract a deep zip");
         assert!(out.join("x.txt").exists());
     });
-    cleanup(&root);
-}
-
-// --------------------------------------------------------------------- rename
-
-#[test]
-fn counter_overflow_and_absurd_widths_do_not_crash_or_blow_up() {
-    let names: Vec<String> = (0..5).map(|i| format!("f{i}.txt")).collect();
-    let spec = rename::RenameSpec { template: "[C]-[N].[E]".into(), start: u64::MAX - 1, step: u64::MAX, ..rename::RenameSpec::default() };
-    let out = rename::preview(&names, &spec);
-    assert_eq!(out.len(), 5); // must not panic (debug builds trap on overflow)
-
-    for width in ["99999999999999999999", "18446744073709551615", "4294967296", "100000000"] {
-        let spec = rename::RenameSpec { template: format!("x[C:{width}]"), ..rename::RenameSpec::default() };
-        let t = Instant::now();
-        let out = rename::preview(&names, &spec);
-        assert!(t.elapsed() < Duration::from_secs(1), "width {width} was slow");
-        assert!(out.iter().all(|n| n.len() < 1024), "width {width} produced a huge name ({} bytes)", out[0].len());
-    }
-}
-
-#[test]
-fn rename_plans_survive_hostile_names() {
-    let root = scratch("rename");
-    for name in ["a", "b"] {
-        fs::write(root.join(name), name).unwrap();
-    }
-    let old = vec!["a".to_owned(), "b".to_owned()];
-    for evil in ["../x", "x/y", "..", ".", "", "a\0b", "/abs"] {
-        let new = vec![evil.to_owned(), "ok".to_owned()];
-        assert!(rename::plan_renames(&root, &old, &new).is_err(), "{evil:?} must be rejected");
-    }
-    // A name that is too long for the file system fails at apply time, and rolls back.
-    let long = "x".repeat(300);
-    let plan = rename::plan_renames(&root, &old, &[long, "ok".to_owned()]).unwrap();
-    assert!(rename::apply_renames(&plan).is_err());
-    assert_eq!(fs::read_to_string(root.join("a")).unwrap(), "a");
-    assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "b");
     cleanup(&root);
 }
 

@@ -13,7 +13,7 @@ use core_app::tabs::{can_close_tab, cycle_index, ClosedTab, ClosedTabs};
 use core_app::tasks::{spawn_worker, Job, Msg, TaskList, TaskState, TaskView};
 use core_config::{Bookmarks, Config, PaneSession, PairSession, Session, Sessions};
 use core_ops::{Conflict, OpError, Options};
-use core_tools::{archive, checksum, compare, find, preview, rename};
+use core_tools::{archive, checksum, compare, find, preview};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -480,7 +480,7 @@ impl Engine {
                 self.submit("Opening archive", job, slot).to_string()
             }
 
-            // ---- viewer and multi-rename (immediate) ---------------------------------------
+            // ---- viewer (immediate) ---------------------------------------
             // preview path maxbytes -> "T" or "H", then "1" if truncated, newline, the text
             "preview" => match preview::read_preview(Path::new(arg(0)), arg(1).parse().unwrap_or(65536)) {
                 Ok(d) => {
@@ -493,46 +493,36 @@ impl Engine {
                 Err(e) => err(e),
             },
             "is_image" => preview::is_image(Path::new(arg(0))).to_string(),
-            // mr_preview template find replace start step case(0 keep,1 lower,2 upper) names...
-            "mr_preview" => {
-                let spec = rename::RenameSpec {
-                    template: arg(0).to_owned(),
-                    find: arg(1).to_owned(),
-                    replace: arg(2).to_owned(),
-                    start: arg(3).parse().unwrap_or(1),
-                    step: arg(4).parse().unwrap_or(1),
-                    case: match arg(5) {
-                        "1" => rename::CaseMode::Lower,
-                        "2" => rename::CaseMode::Upper,
-                        _ => rename::CaseMode::Keep,
-                    },
-                };
-                let names: Vec<String> = a.iter().skip(6).cloned().collect();
-                rename::preview(&names, &spec).join("\n")
-            }
-            // mr_apply folder n olds... news...
-            "mr_apply" => {
-                let n: usize = arg(1).parse().unwrap_or(0);
-                let olds: Vec<String> = a.iter().skip(2).take(n).cloned().collect();
-                let news: Vec<String> = a.iter().skip(2 + n).take(n).cloned().collect();
-                match rename::plan_renames(Path::new(arg(0)), &olds, &news).and_then(|plan| rename::apply_renames(&plan)) {
-                    Ok(()) => String::new(),
-                    Err(e) => err(e),
-                }
-            }
 
             // ---- settings, bookmarks, sessions ---------------------------------------------
             "cfg_get" => {
                 let c = settings_path().and_then(|p| Config::load(&p).ok()).unwrap_or_default();
                 format!(
-                    "show_hidden\t{}\nverify_after_copy\t{}\nrestore_session\t{}\nauto_clear_finished\t{}",
-                    c.show_hidden as u8, c.verify_after_copy as u8, c.restore_session as u8, c.auto_clear_finished as u8
+                    "show_hidden\t{}\nverify_after_copy\t{}\nrestore_session\t{}\nauto_clear_finished\t{}\ntab_full_path\t{}\ntab_caption_ellipsis\t{}\ntab_caption_lines\t{}",
+                    c.show_hidden as u8, c.verify_after_copy as u8, c.restore_session as u8, c.auto_clear_finished as u8,
+                    c.tab_full_path as u8, c.tab_caption_ellipsis.as_str(), c.tab_caption_lines
                 )
             }
             "cfg_set" => match settings_path() {
                 Some(p) => Config::save_setting(&p, arg(0), flag(a, 1)).map_or_else(err, |_| String::new()),
                 None => err("no settings folder"),
             },
+            // cfg_text key value / cfg_int key value
+            "cfg_text" => match settings_path() {
+                Some(p) => Config::save_text(&p, arg(0), arg(1)).map_or_else(err, |_| String::new()),
+                None => err("no settings folder"),
+            },
+            "cfg_int" => match settings_path() {
+                Some(p) => Config::save_int(&p, arg(0), arg(1).parse().unwrap_or(1)).map_or_else(err, |_| String::new()),
+                None => err("no settings folder"),
+            },
+            // caption shown(path) full(0/1) widthChars lines cut(middle/start): the tab caption as the Linux version builds it
+            "caption" => {
+                let text = core_app::listing::tab_caption(arg(0), flag(a, 1), false);
+                let cut = if arg(4) == "start" { core_app::caption::Cut::Start } else { core_app::caption::Cut::Middle };
+                let width: i32 = arg(2).parse().unwrap_or(0);
+                if !flag(a, 1) { text } else { core_app::caption::fit(&|t: &str| t.chars().count() as i32, &text, width, arg(3).parse().unwrap_or(1), cut) }
+            }
             "bm_list" => {
                 let b = Bookmarks::default_path().map(|p| Bookmarks::load(&p)).unwrap_or_default();
                 let mut lines: Vec<String> = b.bookmarks.iter().map(|f| format!("f\t{}", clean(f))).collect();

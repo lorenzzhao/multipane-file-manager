@@ -1,4 +1,4 @@
-//! UI-independent tools: find, multi-rename, directory compare/sync,
+//! UI-independent tools: find, directory compare/sync,
 //! checksums, archives and file preview.
 
 pub mod address;

@@ -31,7 +31,6 @@ Panes come in left/right pairs; pairs are stacked vertically (up to 8).
 - SFTP / SMB / FTP via GVfs (see Requirements)
 - Zip, 7z and tar archives: Enter browses them (read-only copy), extract; create a zip or add files to an existing zip
 - Find files by name pattern, content and size
-- Multi-rename with template, counter, find/replace, case
 - Compare folders and one-way sync (never deletes)
 - SHA-256 checksums, write and verify `SHA256SUMS`
 - Quick viewer (F3): text, hex or image
@@ -44,7 +43,7 @@ Panes come in left/right pairs; pairs are stacked vertically (up to 8).
 | `crates/core-vfs` | UI-independent `Vfs` trait and local backend (not yet used by the GUI) |
 | `crates/core-config` | TOML settings, bookmarks, user-action expansion |
 | `crates/core-ops` | Copy, move, delete, trash with progress, cancel, conflict policy, hashing |
-| `crates/core-tools` | Find, multi-rename, compare/sync, checksums, archives, preview |
+| `crates/core-tools` | Find, compare/sync, checksums, archives, preview |
 | `crates/core-app` | Toolkit-independent application logic: tabs, history, task queue, commands, dialog texts, layout rules (shared by any front end) |
 | `crates/app-gtk` | GTK4 front end, binary `mpfm` |
 
@@ -86,7 +85,6 @@ mount dialog; never put one in the address.
 | Delete | move to trash |
 | Shift+Delete | delete permanently (asks first) |
 | F2 | rename (single selection) |
-| Ctrl+M | multi-rename (no menu entry) |
 | F3 | view file |
 | F4 | edit the selected file in the text editor |
 | Ctrl+O | open with... |
@@ -124,7 +122,7 @@ auto_clear_finished = false  # successful tasks leave the task queue at once
 parent_dir = "<Alt>Up"
 # action names: toggle_hidden, parent_dir, switch_pane, copy, move, make_dir,
 # prev_pane, new_pair, close_pair, delete, delete_permanent, rename, new_tab, close_tab, next_tab, prev_tab,
-# filter, view, find, multi_rename, compare, checksum, bookmark_add, bookmarks,
+# filter, view, find, compare, checksum, bookmark_add, bookmarks,
 # mounts, connect, open_with, user_actions, pack, extract, add_to_archive,
 # focus_address, settings, quit, shortcuts
 
@@ -164,7 +162,7 @@ all tasks with progress, Cancel and Show. A pair with unfinished tasks cannot be
 - The self-test and screenshot modes run as separate, non-unique instances and
   never open windows in a running copy of the app.
 - Screenshots: `MPFM_SCREENSHOT=/some/folder cargo run -p app-gtk` renders the
-  main window (two and three rows of pairs) and the find, multi-rename,
+  main window (two and three rows of pairs) and the find,
   bookmarks and viewer dialogs to PNG files using a demo folder, without
   needing the window to be visible. Window decorations are not included.
 - Copies keep modification times and permissions, so a copy compares as

@@ -153,19 +153,13 @@ fn zip_extract_and_browse() {
 }
 
 #[test]
-fn viewer_and_multi_rename() {
+fn viewer() {
     let d = temp("view");
     std::fs::write(d.join("t.txt"), "hello").unwrap();
     std::fs::write(d.join("b.bin"), [0u8, 1, 2]).unwrap();
-    std::fs::write(d.join("one.txt"), "").unwrap();
     let mut e = Engine::default();
     assert!(call(&mut e, "preview", &[&s(&d.join("t.txt")), "100"]).starts_with("T0\nhello"));
     assert!(call(&mut e, "preview", &[&s(&d.join("b.bin")), "100"]).starts_with('H'));
-    let new = call(&mut e, "mr_preview", &["photo_[N]", "", "", "1", "1", "0", "one.txt"]);
-    assert!(!new.is_empty(), "{new}");
-    let r = call(&mut e, "mr_apply", &[&s(&d), "1", "one.txt", &new]);
-    assert_eq!(r, "", "{new}");
-    assert!(d.join(&new).exists());
     let _ = std::fs::remove_dir_all(d);
 }
 
