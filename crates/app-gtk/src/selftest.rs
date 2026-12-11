@@ -395,13 +395,19 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             while let Some(c) = child {
                 child = c.next_sibling();
                 if let Ok(p) = c.downcast::<gtk::Popover>() {
-                    let mut item = p.child().and_then(|b| b.first_child());
-                    while let Some(i) = item {
-                        item = i.next_sibling();
-                        if let Ok(b) = i.downcast::<gtk::Button>() {
-                            labels.extend(b.label().map(|l| l.to_string()));
+                    // The menu sits in a scrolled window: collect the buttons below it.
+                    fn collect(w: &gtk::Widget, out: &mut Vec<String>) {
+                        if let Some(b) = w.downcast_ref::<gtk::Button>() {
+                            out.extend(b.label().map(|l| l.to_string()));
                         }
-                        // popdown below: nothing else to do with the popover
+                        let mut child = w.first_child();
+                        while let Some(c) = child {
+                            child = c.next_sibling();
+                            collect(&c, out);
+                        }
+                    }
+                    if let Some(w) = p.child() {
+                        collect(&w, &mut labels);
                     }
                     p.popdown();
                 }
