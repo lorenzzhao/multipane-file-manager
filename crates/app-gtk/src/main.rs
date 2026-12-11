@@ -167,7 +167,6 @@ fn perform(action: Action, ctx: &ActionCtx) {
             | Action::Delete
             | Action::MakeDir
             | Action::Rename
-            | Action::MultiRename
             | Action::Pack
             | Action::Extract
             | Action::AddToArchive
@@ -265,7 +264,6 @@ fn perform(action: Action, ctx: &ActionCtx) {
         Action::TogglePreview => src.set_preview(!src.preview()),
         Action::View => tools_ui::view_file(ctx),
         Action::Find => tools_ui::find_dialog(ctx),
-        Action::MultiRename => tools_ui::multi_rename(ctx),
         Action::Compare => tools_ui::compare_panes(ctx),
         Action::Checksum => tools_ui::checksums(ctx),
         Action::BookmarkAdd => places_ui::add_bookmark(ctx),

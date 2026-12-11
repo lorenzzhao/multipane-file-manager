@@ -40,7 +40,6 @@ pub enum Action {
     Filter,
     View,
     Find,
-    MultiRename,
     Compare,
     Checksum,
     BookmarkAdd,
@@ -100,11 +99,10 @@ const fn info(action: Action, name: &'static str, label: &'static str, menu: Men
     ActionInfo { action, name, label, menu, group }
 }
 
-pub const ACTIONS: [ActionInfo; 52] = [
+pub const ACTIONS: [ActionInfo; 51] = [
     // File
     info(Action::MakeDir, "make_dir", "New folder", Menu::File, 0),
     info(Action::Rename, "rename", "Rename", Menu::File, 0),
-    info(Action::MultiRename, "multi_rename", "Multi-rename...", Menu::Hidden, 0),
     info(Action::View, "view", "View file", Menu::File, 0),
     info(Action::OpenWith, "open_with", "Open with...", Menu::File, 0),
     info(Action::ClipCut, "clip_cut", "Cut", Menu::File, 5),

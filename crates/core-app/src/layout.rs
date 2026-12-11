@@ -9,6 +9,15 @@ pub fn half_position(width: i32) -> i32 {
     ((width - PAIR_SASH) / 2).max(0)
 }
 
+/// Share of the space the focused pane gets on a small (phone) screen, where the panes are stacked or
+/// side by side without a sash; larger screens keep both panes equal.
+pub const PHONE_FOCUS_SHARE: f32 = 0.68;
+
+/// The share of the space (0..1) that the focused pane of a pair gets.
+pub fn focused_share(phone: bool) -> f32 {
+    if phone { PHONE_FOCUS_SHARE } else { 0.5 }
+}
+
 /// True if `pos` lies on the sash between the two children (a few pixels of
 /// slack, so it is easy to hit).
 pub fn sash_hit(start_end: f64, end_start: f64, pos: f64) -> bool {
@@ -81,6 +90,12 @@ mod tests {
         assert!(sash_hit(100.0, 106.0, 109.0));
         assert!(!sash_hit(100.0, 106.0, 90.0));
         assert!(!sash_hit(100.0, 106.0, 120.0));
+    }
+
+    #[test]
+    fn a_phone_gives_the_focused_pane_the_bigger_share() {
+        assert!(focused_share(true) > 0.5 && focused_share(true) < 1.0);
+        assert_eq!(focused_share(false), 0.5);
     }
 
     #[test]

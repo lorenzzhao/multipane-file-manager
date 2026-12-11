@@ -1,0 +1,19 @@
+[package]
+name = "android-bridge"
+description = "JNI bridge that exposes the toolkit-free core crates to the Kotlin/Compose Android front end"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+core-app = { path = "../core-app" }
+core-config = { path = "../core-config" }
+core-ops = { path = "../core-ops", default-features = false }
+core-tools = { path = "../core-tools", default-features = false }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"

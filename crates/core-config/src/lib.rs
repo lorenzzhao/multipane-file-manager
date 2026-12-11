@@ -42,16 +42,41 @@ pub fn cache_base_from(get: Env, windows: bool) -> Option<PathBuf> {
         .or_else(|| home_dir_from(get, windows).map(|h| h.join(".cache")))
 }
 
+/// Folders a host that has no `HOME`/`XDG_*` environment (Android) sets once at startup.
+#[derive(Clone, Debug)]
+pub struct BaseDirs {
+    pub home: PathBuf,
+    pub config: PathBuf,
+    pub cache: PathBuf,
+}
+
+static BASE_DIRS: std::sync::OnceLock<BaseDirs> = std::sync::OnceLock::new();
+
+/// Makes `home_dir`, `config_base` and `cache_base` return these folders instead of reading the
+/// environment. Only the first call has an effect; returns false if folders were already set.
+pub fn set_base_dirs(dirs: BaseDirs) -> bool {
+    BASE_DIRS.set(dirs).is_ok()
+}
+
 pub fn home_dir() -> Option<PathBuf> {
-    home_dir_from(&|n| std::env::var_os(n), cfg!(windows))
+    match BASE_DIRS.get() {
+        Some(dirs) => Some(dirs.home.clone()),
+        None => home_dir_from(&|n| std::env::var_os(n), cfg!(windows)),
+    }
 }
 
 pub fn config_base() -> Option<PathBuf> {
-    config_base_from(&|n| std::env::var_os(n), cfg!(windows))
+    match BASE_DIRS.get() {
+        Some(dirs) => Some(dirs.config.clone()),
+        None => config_base_from(&|n| std::env::var_os(n), cfg!(windows)),
+    }
 }
 
 pub fn cache_base() -> Option<PathBuf> {
-    cache_base_from(&|n| std::env::var_os(n), cfg!(windows))
+    match BASE_DIRS.get() {
+        Some(dirs) => Some(dirs.cache.clone()),
+        None => cache_base_from(&|n| std::env::var_os(n), cfg!(windows)),
+    }
 }
 
 /// A user-defined command run on the selection. The command is an argument
@@ -150,7 +175,6 @@ impl Default for Config {
             ("view", "F3"),
             ("edit", "F4"),
             ("find", "<Alt>F7"),
-            ("multi_rename", "<Control>m"),
             ("compare", "<Control><Shift>d"),
             ("checksum", "<Control>g"),
             ("bookmark_add", "<Control>d"),
