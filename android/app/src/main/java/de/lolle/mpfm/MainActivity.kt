@@ -151,9 +151,9 @@ fun Screen(c: Controller) {
             var bmMenu by remember { mutableStateOf(false) }
             Box {
                 val marked = c.isBookmarked(ft)
-                NavBtn(if (marked) "★" else "☆", "Bookmarks", !c.isStorage(ft)) { bmMenu = true }
+                NavBtn(if (marked) "★" else "☆", "Bookmarks", true) { bmMenu = true }
                 DropdownMenu(bmMenu, { bmMenu = false }) {
-                    DropdownMenuItem({ Text("Bookmark current folder") }, { bmMenu = false; c.toggleBookmark(ft); c.toast("Bookmarked") }, enabled = !marked)
+                    DropdownMenuItem({ Text("Bookmark current folder") }, { bmMenu = false; c.toggleBookmark(ft); c.toast("Bookmarked") }, enabled = !marked && !c.isStorage(ft))
                     DropdownMenuItem({ Text("Remove bookmark") }, { bmMenu = false; c.toggleBookmark(ft); c.toast("Bookmark removed") }, enabled = marked)
                     DropdownMenuItem({ Text("Bookmark manager…") }, { bmMenu = false; dialog = Dlg.Bookmarks })
                     HorizontalDivider()
@@ -358,7 +358,7 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                     item(if (t.thumbs) "☑ Thumbnails" else "☐ Thumbnails") { t.thumbs = !t.thumbs }
                     item(if (t.filterOpen) "Hide filter" else "Filter…") { t.filterOpen = !t.filterOpen; if (!t.filterOpen) t.filter = "" }
                     HorizontalDivider()
-                    item(if (c.isBookmarked(t)) "★ Remove bookmark" else "☆ Bookmark folder") { c.toggleBookmark(t) }
+                    if (!c.isStorage(t)) item(if (c.isBookmarked(t)) "★ Remove bookmark" else "☆ Bookmark folder") { c.toggleBookmark(t) }
                 }
             }
         }
