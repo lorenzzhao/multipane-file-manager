@@ -6,6 +6,7 @@ pub mod archive;
 pub mod checksum;
 pub mod compare;
 pub mod find;
+pub mod regex;
 pub mod preview;
 pub mod rename;
 

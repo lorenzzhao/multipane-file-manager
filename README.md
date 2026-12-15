@@ -30,7 +30,7 @@ Panes come in left/right pairs; pairs are stacked vertically (up to 8).
 - File and folder icons; right-click menu on files; Ctrl+C / Ctrl+X / Ctrl+V with the desktop clipboard (works with other file managers)
 - SFTP / SMB / FTP via GVfs (see Requirements)
 - Zip, 7z and tar archives: Enter browses them (read-only copy), extract; create a zip or add files to an existing zip
-- Find files by name pattern, content and size
+- Search tab: names, contents or both; match case, whole word, regular expression; size range
 - Compare folders and one-way sync (never deletes)
 - SHA-256 checksums, write and verify `SHA256SUMS`
 - Quick viewer (F3): text, hex or image
@@ -88,7 +88,7 @@ mount dialog; never put one in the address.
 | F3 | view file |
 | F4 | edit the selected file in the text editor |
 | Ctrl+O | open with... |
-| Alt+F7 | find files |
+| Ctrl+S | search (opens a search tab) |
 | Ctrl+Shift+D | compare the two folders of the current pair, then sync |
 | Ctrl+G | SHA-256 of selection, or verify a `.sha256` / `SHA256SUMS` file |
 | Ctrl+Shift+P | create zip from selection (into the other pane) |

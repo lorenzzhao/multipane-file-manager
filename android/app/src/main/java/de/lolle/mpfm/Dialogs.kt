@@ -19,7 +19,6 @@ sealed class Dlg {
     data object MkDir : Dlg()
     data object Rename : Dlg()
     data object Delete : Dlg()
-    data object Find : Dlg()
     data object Compare : Dlg()
     data object Bookmarks : Dlg()
     data object Servers : Dlg()
@@ -146,50 +145,6 @@ fun SettingsDialog(c: Controller, onAbout: () -> Unit, onClose: () -> Unit) {
 }
 
 @Composable
-fun FindDialog(c: Controller, onClose: () -> Unit) {
-    var name by remember { mutableStateOf("") }
-    var content by remember { mutableStateOf("") }
-    var minSize by remember { mutableStateOf("") }
-    var maxSize by remember { mutableStateOf("") }
-    var results by remember { mutableStateOf<List<String>?>(null) }
-    var busy by remember { mutableStateOf(false) }
-    val root = c.tab.dir
-    AlertDialog(
-        onDismissRequest = onClose,
-        title = { Text("Find in ${root.name.ifEmpty { "/" }}") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                OutlinedTextField(name, { name = it }, label = { Text("Name (* and ? allowed)") }, singleLine = true)
-                OutlinedTextField(content, { content = it }, label = { Text("Text inside") }, singleLine = true)
-                Row {
-                    OutlinedTextField(minSize, { minSize = it.filter(Char::isDigit) }, label = { Text("Min bytes") }, singleLine = true, modifier = Modifier.weight(1f), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                    Spacer(Modifier.width(8.dp))
-                    OutlinedTextField(maxSize, { maxSize = it.filter(Char::isDigit) }, label = { Text("Max bytes") }, singleLine = true, modifier = Modifier.weight(1f), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                }
-                if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().padding(top = 8.dp))
-                results?.let { r ->
-                    Text("${r.size} found (tap to open its folder)", Modifier.padding(top = 8.dp))
-                    r.take(200).forEach { p ->
-                        Text(p.removePrefix(root.path + "/"), Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable {
-                            c.go(c.tab, File(p).parentFile ?: root); onClose()
-                        }.padding(vertical = 12.dp), style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(enabled = !busy, onClick = {
-                busy = true
-                c.runTool("find", root.path, name, content, 0, minSize, maxSize, if (c.showHidden) 1 else 0) {
-                    results = it.lines().filter { l -> l.isNotEmpty() }; busy = false
-                }
-            }) { Text("Find") }
-        },
-        dismissButton = { TextButton(onClick = onClose) { Text("Close") } },
-    )
-}
-
-@Composable
 fun CompareDialog(c: Controller, onClose: () -> Unit) {
     val left = c.panes[0].tab.dir
     val right = c.panes[1].tab.dir
@@ -310,7 +265,7 @@ fun SessionsDialog(c: Controller, onClose: () -> Unit) {
 fun AboutDialog(c: Controller, onClose: () -> Unit) {
     val lines = remember {
         fun asset(n: String) = c.context.assets.open(n).bufferedReader().use { it.readText() }
-        ("Multipane File Manager 0.9.7 (MIT licence)\n\n" + asset("LICENSE") + "\n\n" + asset("THIRD_PARTY_NOTICES.md")).lines()
+        ("Multipane File Manager 0.9.8 (MIT licence)\n\n" + asset("LICENSE") + "\n\n" + asset("THIRD_PARTY_NOTICES.md")).lines()
     }
     AlertDialog(
         onDismissRequest = onClose,

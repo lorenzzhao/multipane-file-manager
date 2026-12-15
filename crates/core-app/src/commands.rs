@@ -149,7 +149,7 @@ pub const ACTIONS: [ActionInfo; 51] = [
     info(Action::Mounts, "mounts", "Places and devices...", Menu::Go, 2),
     info(Action::Connect, "connect", "Connect to server...", Menu::Go, 2),
     // Tools
-    info(Action::Find, "find", "Find files...", Menu::Tools, 0),
+    info(Action::Find, "find", "Search...", Menu::Tools, 0),
     info(Action::Compare, "compare", "Compare folders...", Menu::Tools, 0),
     info(Action::Checksum, "checksum", "Checksums...", Menu::Tools, 0),
     info(Action::UserActions, "user_actions", "Custom actions...", Menu::Tools, 1),

@@ -18,6 +18,7 @@ mod queue;
 mod sessions_ui;
 mod settings_ui;
 mod screenshot;
+mod search_ui;
 mod selftest;
 mod stress;
 mod tools_ui;
@@ -263,7 +264,7 @@ fn perform(action: Action, ctx: &ActionCtx) {
         Action::ToggleThumbs => src.set_thumbs(!src.thumbs()),
         Action::TogglePreview => src.set_preview(!src.preview()),
         Action::View => tools_ui::view_file(ctx),
-        Action::Find => tools_ui::find_dialog(ctx),
+        Action::Find => ctx.panes[ctx.active].start_search(),
         Action::Compare => tools_ui::compare_panes(ctx),
         Action::Checksum => tools_ui::checksums(ctx),
         Action::BookmarkAdd => places_ui::add_bookmark(ctx),

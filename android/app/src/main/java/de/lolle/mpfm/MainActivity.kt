@@ -36,6 +36,8 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -172,7 +174,6 @@ fun Screen(c: Controller) {
                     item("Add pane pair on the right") { c.addPair(1) }
                     item("Close this pane pair", c.pairs.size > 1) { c.closePair() }
                     HorizontalDivider()
-                    item("Find files…") { dialog = Dlg.Find }
                     item("Compare folders…") { dialog = Dlg.Compare }
                     HorizontalDivider()
                     item("Connect to server…") { c.connectDialog() }
@@ -241,7 +242,6 @@ fun Screen(c: Controller) {
         Dlg.MkDir -> TextDialog("New folder", "", "Name", { dialog = null }) { c.mkdir(it) }
         Dlg.Rename -> TextDialog("Rename", src.selected.firstOrNull() ?: "", "New name", { dialog = null }) { c.rename(it) }
         Dlg.Delete -> DeleteDialog(c) { dialog = null }
-        Dlg.Find -> FindDialog(c) { dialog = null }
         Dlg.Compare -> CompareDialog(c) { dialog = null }
         Dlg.Bookmarks -> BookmarksDialog(c) { dialog = null }
         Dlg.Servers -> ServersDialog(c) { dialog = null }
@@ -300,8 +300,9 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                 val shown = if (c.isSmb(tab)) "smb://" + tab.dir.path.removePrefix(Smb.PREFIX) else tab.dir.path
                 val vol = if (!c.tabFull) c.volumes.firstOrNull { it.second == tab.dir }?.first else null
                 // the caption is built by the shared core (folder name, or the full path cut as chosen)
-                val text = if (c.isStorage(tab)) "Storage" else vol ?: nat("caption", shown, if (c.tabFull) 1 else 0, 20, c.tabLines, c.tabCut)
-                TabItem(text, i == pane.current, focused, pane.tabs.size > 1, c.tabLines,
+                val caption = if (c.isStorage(tab)) "Storage" else vol ?: nat("caption", shown, if (c.tabFull) 1 else 0, 20, c.tabLines, c.tabCut)
+                val text = if (tab.search != null) "search: $caption" else caption
+                TabItem(text, i == pane.current, focused, pane.tabs.size > 1, c.tabLines, search = tab.search != null,
                     onClick = { c.focus = index; if (i != pane.current) { pane.current = i; c.saveSession() } },
                     onClose = { c.focus = index; c.closeTab(pane, i) })
             }
@@ -347,10 +348,12 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                     val any = sel.isNotEmpty()
                     @Composable fun item(label: String, enabled: Boolean = true, run: () -> Unit) =
                         DropdownMenuItem({ Text(label) }, { tmenu = false; c.focus = index; run() }, enabled = enabled)
+                    item("Search…") { c.openSearch(pane) }
+                    HorizontalDivider()
                     item("Select all") { c.selectAll(t) }
                     item("Select none", any) { c.selectNone(t) }
                     HorizontalDivider()
-                    item("New folder…") { show(Dlg.MkDir) }
+                    if (t.search == null) item("New folder…") { show(Dlg.MkDir) }
                     HorizontalDivider()
                     SORT_NAMES.forEachIndexed { i, n -> item((if (t.sort == i) "● " else "○ ") + "Sort by $n") { t.sort = i; c.reload(t) } }
                     item(if (t.desc) "☑ Descending" else "☐ Descending") { t.desc = !t.desc; c.reload(t) }
@@ -362,6 +365,7 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                 }
             }
         }
+        t.search?.let { SearchBar(c, t, it) }
         if (t.filterOpen) {
             OutlinedTextField(t.filter, { t.filter = it }, singleLine = true, label = { Text("Filter") }, modifier = Modifier.fillMaxWidth())
         }
@@ -375,7 +379,7 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
             }
             val shown = t.shown
             if (shown.isEmpty() && t.error == null) item {
-                Text(if (t.loading) "Loading…" else if (t.filter.isNotEmpty()) "Nothing matches the filter" else "This folder is empty", Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+                Text(t.search?.let { sr -> if (sr.error != null) "Fix the search text" else when { sr.state == "running" -> "Searching…"; sr.state == "idle" -> "Type to search in ${sr.root.name.ifEmpty { "/" }}"; else -> "Nothing found" } } ?: if (t.loading) "Loading…" else if (t.filter.isNotEmpty()) "Nothing matches the filter" else "This folder is empty", Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
             }
             items(shown, key = { it.name }) { e ->
                 val sel = e.name in t.selected
@@ -586,6 +590,7 @@ fun EntryMenu(c: Controller, index: Int, e: Entry, close: () -> Unit, show: (Dlg
         item("Rename…", one) { show(Dlg.Rename) }
         item("View file", one && !e.folder && !smb) { show(Dlg.Viewer(File(t.dir, e.name).path)) }
         item("Share…", !smb && files.any { it.isFile }) { c.toastIf(OpenFile.share(c.context, files.filter { it.isFile })) }
+        if (t.search != null) item("Show in folder", one) { c.showInFolder(t, e) }
         item("Select none") { c.selectNone(t) }
         if (!smb) {
             HorizontalDivider()
@@ -601,11 +606,13 @@ fun EntryMenu(c: Controller, index: Int, e: Entry, close: () -> Unit, show: (Dlg
     }
 }
 
-/** A tab: the selected one has the colour of the address line under it, so that both look like one piece. */
+val SearchBlue = Color(0xFF1E88E5)
+
+/** A tab: the selected one has the colour of the address line under it, so that both look like one piece. A search tab is blue. */
 @Composable
-fun TabItem(text: String, selected: Boolean, paneFocused: Boolean, canClose: Boolean, lines: Int, onClick: () -> Unit, onClose: () -> Unit) {
+fun TabItem(text: String, selected: Boolean, paneFocused: Boolean, canClose: Boolean, lines: Int, onClick: () -> Unit, onClose: () -> Unit, search: Boolean = false) {
     val cs = MaterialTheme.colorScheme
-    val bg = if (!selected) Color.Transparent else if (paneFocused) cs.primaryContainer else cs.surface
+    val bg = if (search) SearchBlue.copy(alpha = if (selected) 0.32f else 0.14f) else if (!selected) Color.Transparent else if (paneFocused) cs.primaryContainer else cs.surface
     Row(
         Modifier.padding(start = 3.dp, top = 4.dp).heightIn(min = 44.dp).widthIn(max = 170.dp)
             .clip(androidx.compose.foundation.shape.RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp))
@@ -615,7 +622,7 @@ fun TabItem(text: String, selected: Boolean, paneFocused: Boolean, canClose: Boo
         Text(
             text, maxLines = lines, style = MaterialTheme.typography.labelLarge,
             fontWeight = if (selected) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal,
-            color = if (selected) (if (paneFocused) cs.onPrimaryContainer else cs.onSurface) else cs.onSurfaceVariant,
+            color = if (search) (if (isSystemInDarkTheme()) Color(0xFF90CAF9) else Color(0xFF0D47A1)) else if (selected) (if (paneFocused) cs.onPrimaryContainer else cs.onSurface) else cs.onSurfaceVariant,
         )
         if (selected && canClose) Box(Modifier.size(36.dp).clickable(onClick = onClose).semantics { contentDescription = "Close tab" }, contentAlignment = Alignment.Center) {
             Text("✕", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
@@ -632,4 +639,69 @@ fun PairMarker(modifier: Modifier, count: Int, left: Boolean) {
         modifier.width(8.dp).height(if (count > 1) 56.dp else 40.dp).background(MaterialTheme.colorScheme.primary.copy(alpha = 0.55f), shape)
             .semantics { contentDescription = if (left) "Pane pair to the left" else "Pane pair to the right" },
     )
+}
+
+
+/** A small on/off button for the search options; shows its state with a filled background. */
+@Composable
+fun OptionChip(label: androidx.compose.ui.text.AnnotatedString, on: Boolean, description: String, onClick: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val shape = androidx.compose.foundation.shape.RoundedCornerShape(8.dp)
+    Box(
+        Modifier.padding(horizontal = 1.dp).size(width = 38.dp, height = 36.dp).clip(shape)
+            .background(if (on) cs.primaryContainer else Color.Transparent)
+            .border(1.dp, if (on) cs.primary else Color.Transparent, shape)
+            .clickable(onClick = onClick).semantics { contentDescription = description + if (on) ", on" else ", off" },
+        contentAlignment = Alignment.Center,
+    ) { Text(label, style = MaterialTheme.typography.labelLarge, color = if (on) cs.onPrimaryContainer else cs.onSurfaceVariant) }
+}
+
+@Composable
+fun ScopeChip(label: String, on: Boolean, onClick: () -> Unit) {
+    FilterChip(on, onClick, label = { Text(label) }, modifier = Modifier.padding(end = 6.dp))
+}
+
+/** The search tab's input: text field with the three option toggles, scope chips, size range. */
+@Composable
+fun SearchBar(c: Controller, t: TabState, s: SearchState) {
+    val focus = remember { androidx.compose.ui.focus.FocusRequester() }
+    LaunchedEffect(c.searchFocus) { focus.requestFocus() }
+    // a short pause after typing, then (re)start the search with the new text or options
+    LaunchedEffect(s.text, s.scope, s.regex, s.word, s.matchCase, s.minSize, s.maxSize, s.hidden) { delay(350); c.runSearch(t) }
+    LaunchedEffect(s.id) {
+        while (s.id != 0L) {
+            c.pollSearch(t)
+            if (s.state != "running") break
+            delay(250)
+        }
+    }
+    Column(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp)) {
+        OutlinedTextField(
+            s.text, { s.text = it }, singleLine = true, isError = s.error != null,
+            label = { Text("Search in ${s.root.name.ifEmpty { "/" }}") },
+            supportingText = s.error?.let { m -> { Text(m) } },
+            modifier = Modifier.fillMaxWidth().focusRequester(focus),
+            trailingIcon = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OptionChip(androidx.compose.ui.text.AnnotatedString("Aa"), s.matchCase, "Match case") { s.matchCase = !s.matchCase }
+                    OptionChip(androidx.compose.ui.text.buildAnnotatedString { pushStyle(androidx.compose.ui.text.SpanStyle(textDecoration = androidx.compose.ui.text.style.TextDecoration.Underline)); append("ab"); pop() }, s.word, "Whole word") { s.word = !s.word }
+                    OptionChip(androidx.compose.ui.text.AnnotatedString(".*"), s.regex, "Regular expression") { s.regex = !s.regex }
+                    Spacer(Modifier.width(4.dp))
+                }
+            },
+            keyboardOptions = KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
+        )
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.horizontalScroll(rememberScrollState())) {
+            listOf("Names", "Contents", "Both").forEachIndexed { i, n -> ScopeChip(n, s.scope == i) { s.scope = i } }
+            ScopeChip(if (s.moreOpen) "More ▴" else "More ▾", s.moreOpen || s.minSize.isNotEmpty() || s.maxSize.isNotEmpty()) { s.moreOpen = !s.moreOpen }
+            if (s.state == "running") TextButton(onClick = { c.stopSearch(t) }) { Text("Stop") }
+        }
+        if (s.state == "running") LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (s.moreOpen) Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(s.minSize, { s.minSize = it.filter(Char::isDigit) }, label = { Text("Min bytes") }, singleLine = true, modifier = Modifier.weight(1f), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+            Spacer(Modifier.width(8.dp))
+            OutlinedTextField(s.maxSize, { s.maxSize = it.filter(Char::isDigit) }, label = { Text("Max bytes") }, singleLine = true, modifier = Modifier.weight(1f), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+            Checkbox(s.hidden, { s.hidden = it }); Text("Hidden")
+        }
+    }
 }

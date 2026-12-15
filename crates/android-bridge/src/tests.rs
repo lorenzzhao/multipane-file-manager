@@ -109,12 +109,34 @@ fn find_checksums_compare_sync() {
     std::fs::write(d.join("l/sub/note.txt"), "needle here").unwrap();
     std::fs::write(d.join("l/other.bin"), "abc").unwrap();
     let mut e = Engine::default();
-    let id = call(&mut e, "find", &[&s(&d.join("l")), "*.txt", "", "0", "", "", "0"]);
-    assert_eq!(finish(&mut e, &id), "done");
-    assert!(call(&mut e, "result", &[&id]).contains("note.txt"));
-    let id = call(&mut e, "find", &[&s(&d.join("l")), "", "NEEDLE", "0", "", "", "0"]);
-    finish(&mut e, &id);
-    assert!(call(&mut e, "result", &[&id]).contains("note.txt"));
+    // searching runs on its own thread; poll until it is done
+    let search = |e: &mut Engine, args: &[&str]| -> Vec<String> {
+        let id = call(e, "search_start", args);
+        assert!(!id.starts_with('!'), "{id}");
+        for _ in 0..200 {
+            let r = call(e, "search_poll", &[&id, "0"]);
+            let mut lines = r.lines();
+            if lines.next() != Some("running") {
+                call(e, "search_drop", &[&id]);
+                return lines.map(str::to_owned).collect();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("search did not finish");
+    };
+    let l = s(&d.join("l"));
+    // root text scope regex word case min max hidden
+    let hits = search(&mut e, &[&l, "*.txt", "0", "0", "0", "0", "", "", "0"]);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].ends_with("note.txt"));
+    let hits = search(&mut e, &[&l, "NEEDLE", "1", "0", "0", "0", "", "", "0"]);
+    assert!(hits[0].ends_with("note.txt"));
+    let hits = search(&mut e, &[&l, r"ne+dle\s", "1", "1", "0", "1", "", "", "0"]);
+    assert!(hits[0].ends_with("note.txt"));
+    assert!(search(&mut e, &[&l, "needl", "1", "0", "1", "0", "", "", "0"]).is_empty(), "whole word");
+    assert_eq!(call(&mut e, "search_check", &["(", "0", "1", "0", "0"]).starts_with('!'), true);
+    assert_eq!(call(&mut e, "search_check", &["(", "0", "0", "0", "0"]), "", "plain text is always valid");
+    assert!(call(&mut e, "search_start", &[&l, "(", "0", "1", "0", "0", "", "", "0"]).starts_with('!'));
     let id = call(&mut e, "sums", &[&s(&d.join("l/other.bin"))]);
     finish(&mut e, &id);
     assert!(call(&mut e, "result", &[&id]).starts_with("ba7816bf"), "sha256 of abc");

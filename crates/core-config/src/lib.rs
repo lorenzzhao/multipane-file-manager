@@ -174,7 +174,7 @@ impl Default for Config {
             ("filter", "<Control>f"),
             ("view", "F3"),
             ("edit", "F4"),
-            ("find", "<Alt>F7"),
+            ("find", "<Control>s"),
             ("compare", "<Control><Shift>d"),
             ("checksum", "<Control>g"),
             ("bookmark_add", "<Control>d"),

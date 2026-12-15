@@ -6,7 +6,7 @@ Structure: **Part 1** holds the requirements common to all platforms. **Part 2**
 (`app-gtk` for Linux, `android/` with the `android-bridge` crate for Android).
 
 Wording: **shall** = required, **should** = wanted. Status: ✔ implemented and checked, ◇ implemented but not yet exercised on a device (its core logic is unit-tested), ◐ partly, ○ planned, – not applicable.
-Linux: checked with `cargo test --workspace` (196 tests) and the 184-check headless self-test on 2026-12-10. Android: checked on the x86_64 emulator and with the bridge tests (branch `feature/android`); nothing has run on a real phone yet.
+Linux: checked with `cargo test --workspace` (196 tests) and the 190-check headless self-test on 2026-12-15. Android: checked on the x86_64 emulator and with the bridge tests (branch `feature/android`); nothing has run on a real phone yet.
 
 ## Part 1 – Common requirements (all platforms)
 
@@ -51,7 +51,7 @@ Linux: checked with `cargo test --workspace` (196 tests) and the 184-check headl
 ### 1.4 Tools
 | ID | Requirement | Linux | Android |
 |---|---|---|---|
-| CR-40 | Find files by name pattern, content and size. | ✔ | ◇ |
+| CR-40 | **Search** opens a new tab (Linux: Ctrl+S; Android: tab menu → Search…) for the folder of the current tab. Its caption is "search: <folder>" and it is highlighted blue. The tab has a text field and these controls: toggles for **match case**, **whole word** and **regular expression** (shown on the field, on/off visible); a **scope** selector (names, contents, both); an optional **size range** and hidden files. The search runs while typing (after a short pause), finds files in subfolders, and lists the hits with their path below the folder; at most 5000 hits. Plain text means "contains" (in names `*` and `?` are wildcards). Names and folders are compared by name, contents only for text files up to 32 MiB. An invalid regular expression turns the field red with the reason and shows no hits. The hits behave like rows of a folder (open, copy, move, delete, rename, share); moving to a folder (breadcrumb, "..", an opened folder) turns the tab into a normal tab. The matcher for regular expressions is in `core-tools` (linear run time, no back-references or look-around). | ✔ | ✔ |
 | CR-42 | Compare two folders and one-way sync that never deletes. | ✔ | ◇ |
 | CR-43 | SHA-256 checksums: write and verify `SHA256SUMS`. | ✔ | ✔ |
 | CR-44 | Browse zip, 7z and tar archives read-only; extract; create a zip; add to a zip. RAR and password-protected 7z are not supported. | ✔ | ✔ |

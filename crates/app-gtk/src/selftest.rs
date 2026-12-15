@@ -460,6 +460,74 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         }));
     }
     {
+        // Ctrl+S: a search tab with names / contents / regular expression / whole word, and leaving it.
+        let (layout, dir) = (layout.clone(), dir.clone());
+        let mut phase = 0;
+        let mut ticks = 0;
+        steps.push_back(step("search tab", 200, move |r| {
+            let pane = layout.panes()[0].clone();
+            let tab = pane.current();
+            let hits = |tab: &crate::pane::Tab| {
+                let mut h = tab.search_hit_names();
+                h.sort();
+                h
+            };
+            let settled = |tab: &crate::pane::Tab| tab.search_run() == Some(crate::pane::SearchRun::Done) || tab.search_run() == Some(crate::pane::SearchRun::Idle);
+            ticks += 1;
+            match phase {
+                0 => {
+                    tab.navigate(dir.clone());
+                    pane.start_search();
+                    let tab = pane.current();
+                    r.check("Ctrl+S opens a search tab", tab.in_search() && tab.search_run() == Some(crate::pane::SearchRun::Idle), || format!("{:?}", tab.search_run()));
+                    r.check("the search tab's caption starts with 'search: '", tab.caption_text().starts_with("search: "), || tab.caption_text());
+                    tab.search_bar().unwrap().set_text("inner");
+                    phase = 1;
+                    ticks = 0;
+                    false
+                }
+                1 if !(settled(&tab) && !tab.search_hit_names().is_empty()) && ticks < 40 => false,
+                1 => {
+                    r.check("searching names finds sub/inner.txt", hits(&tab) == ["sub/inner.txt"], || format!("{:?}", hits(&tab)));
+                    let bar = tab.search_bar().unwrap();
+                    bar.set_scope(1); // contents
+                    bar.set_text("ALPHA");
+                    phase = 2;
+                    ticks = 0;
+                    false
+                }
+                2 if !(settled(&tab) && tab.search_hit_names().iter().any(|n| n == "A.txt")) && ticks < 40 => false,
+                2 => {
+                    r.check("searching contents (case folded) finds A.txt but not b.txt", hits(&tab).iter().any(|n| n == "A.txt") && !hits(&tab).iter().any(|n| n == "b.txt" || n == "sub/inner.txt"), || format!("{:?}", hits(&tab)));
+                    let bar = tab.search_bar().unwrap();
+                    bar.set_regex(true);
+                    bar.set_text("^br.v[o]$");
+                    bar.set_whole_word(true);
+                    phase = 3;
+                    ticks = 0;
+                    false
+                }
+                3 if !(settled(&tab) && tab.search_hit_names().iter().any(|n| n == "b.txt")) && ticks < 40 => false,
+                3 => {
+                    r.check("a regular expression over contents finds b.txt", hits(&tab) == ["b.txt"], || format!("{:?}", hits(&tab)));
+                    tab.search_bar().unwrap().set_text("(");
+                    phase = 4;
+                    ticks = 0;
+                    false
+                }
+                4 if ticks < 8 => false, // the 350 ms pause before the search restarts
+                4 => {
+                    r.check("an invalid regular expression shows an error and no hits", tab.search_bar().unwrap().shows_error() && tab.search_hit_names().is_empty(), || format!("{:?}", tab.search_hit_names()));
+                    tab.navigate(dir.clone());
+                    r.check("navigating turns the search tab into a normal tab", !tab.in_search() && tab.caption_text() == tab.caption_text().trim_start_matches("search: "), || tab.caption_text());
+                    layout.panes()[0].close_tab_at(layout.panes()[0].tab_count() - 1);
+                    true
+                }
+                _ => true,
+            }
+        }));
+    }
+    {
         // The toggle for hidden files at the right end of the menu bar follows the setting.
         let (window, state, make_ctx) = (window.clone(), state.clone(), make_ctx.clone());
         steps.push_back(step("hidden toggle", 1, move |r| {
@@ -2012,8 +2080,11 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             };
             match phase {
                 0 => {
-                    let _ = fs::create_dir_all(&share);
-                    fs::write(&file, "x").unwrap();
+                    // Where GVfs mounts its FUSE folder over the private runtime folder, nothing can be created.
+                    if fs::create_dir_all(&share).is_err() || fs::write(&file, "x").is_err() {
+                        r.check("network share test skipped: the runtime folder's gvfs is read-only here", true, String::new);
+                        return true;
+                    }
                     tab.navigate(share.clone());
                     phase = 1;
                     false

@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 #[cfg(target_os = "android")]
@@ -153,6 +154,34 @@ pub struct Engine {
     running: Option<(u64, Receiver<Msg>)>,
     history: HashMap<u64, History<String>>,
     closed: HashMap<u64, ClosedTabs<String>>,
+    searches: HashMap<u64, Search>,
+    next_search: u64,
+}
+
+/// The most hits one search collects; it stops there so a broad pattern cannot fill the memory.
+const SEARCH_LIMIT: usize = 5000;
+
+/// A running or finished search tab: runs on its own thread, independent of the one-job-at-a-time queue.
+struct Search {
+    hits: Arc<Mutex<Vec<String>>>,
+    /// `None` while running, then "done", "stopped", "limit" or "!message".
+    state: Arc<Mutex<Option<String>>>,
+    cancel: Arc<AtomicBool>,
+}
+
+fn search_query(a: &[String]) -> find::Query {
+    // text scope regex word case min max hidden
+    let arg = |i: usize| a.get(i).map_or("", |s| s.as_str());
+    find::Query {
+        text: arg(0).to_owned(),
+        scope: find::Scope::from_index(arg(1).parse().unwrap_or(0)),
+        regex: flag(a, 2),
+        whole_word: flag(a, 3),
+        case_sensitive: flag(a, 4),
+        min_size: arg(5).parse().ok(),
+        max_size: arg(6).parse().ok(),
+        include_hidden: flag(a, 7),
+    }
 }
 
 impl Engine {
@@ -327,30 +356,72 @@ impl Engine {
             "result" => self.tasks.get(arg(0).parse().unwrap_or(0)).and_then(|t| t.payload.lock().ok().map(|s| s.clone())).unwrap_or_default(),
 
             // ---- tools (task queue) --------------------------------------------------------
-            // find root name content case min max hidden   (content/min/max empty = off)
-            "find" => {
-                let q = find::Query {
-                    name: arg(1).to_owned(),
-                    content: Some(arg(2).to_owned()).filter(|c| !c.is_empty()),
-                    case_sensitive: flag(a, 3),
-                    min_size: arg(4).parse().ok(),
-                    max_size: arg(5).parse().ok(),
-                    include_hidden: flag(a, 6),
-                };
+            // search_check text scope regex word case  -> "" or "!message" (is the regular expression valid?)
+            "search_check" => match find::validate(&search_query(a)) {
+                Ok(()) => String::new(),
+                Err(m) => err(m),
+            },
+            // search_start root text scope regex word case min max hidden  -> search id
+            "search_start" => {
                 let root = PathBuf::from(arg(0));
-                let slot = Slot::default();
-                let out = slot.clone();
-                let job: Job = Box::new(move |cancel, _| {
-                    let mut text = String::new();
-                    let mut n = 0u64;
-                    find::find(&root, &q, cancel, &mut |p| {
-                        n += 1;
-                        let _ = writeln!(text, "{}", clean(&p.to_string_lossy()));
-                    })?;
-                    put(&out, text);
-                    Ok(core_ops::Summary { processed: n, ..Default::default() })
+                let q = search_query(&a[1.min(a.len())..]);
+                if let Err(m) = find::validate(&q) {
+                    return err(m);
+                }
+                self.next_search += 1;
+                let id = self.next_search;
+                let search = Search { hits: Arc::default(), state: Arc::default(), cancel: Arc::default() };
+                let (hits, state, cancel) = (search.hits.clone(), search.state.clone(), search.cancel.clone());
+                self.searches.insert(id, search);
+                std::thread::spawn(move || {
+                    let mut limit = false;
+                    let result = find::find(&root, &q, &cancel, &mut |p| {
+                        if let Ok(mut h) = hits.lock() {
+                            if h.len() >= SEARCH_LIMIT {
+                                limit = true;
+                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                            } else {
+                                h.push(clean(&p.to_string_lossy()));
+                            }
+                        }
+                    });
+                    let text = match result {
+                        Ok(()) => "done".to_owned(),
+                        Err(core_ops::OpError::Cancelled) if limit => "limit".to_owned(),
+                        Err(core_ops::OpError::Cancelled) => "stopped".to_owned(),
+                        Err(e) => err(e),
+                    };
+                    if let Ok(mut s) = state.lock() {
+                        *s = Some(text);
+                    }
                 });
-                self.submit("Finding files", job, slot).to_string()
+                id.to_string()
+            }
+            // search_poll id from  -> first line the state (running/done/stopped/limit/!message), then the hits from index `from`
+            "search_poll" => {
+                let Some(search) = self.searches.get(&arg(0).parse().unwrap_or(0)) else { return err("no such search") };
+                let from = arg(1).parse::<usize>().unwrap_or(0);
+                let state = search.state.lock().ok().and_then(|s| s.clone());
+                let mut out = state.unwrap_or_else(|| "running".to_owned());
+                if let Ok(h) = search.hits.lock() {
+                    for p in h.iter().skip(from) {
+                        out.push('\n');
+                        out.push_str(p);
+                    }
+                }
+                out
+            }
+            "search_stop" => {
+                if let Some(s) = self.searches.get(&arg(0).parse().unwrap_or(0)) {
+                    s.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                String::new()
+            }
+            "search_drop" => {
+                if let Some(s) = self.searches.remove(&arg(0).parse().unwrap_or(0)) {
+                    s.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                String::new()
             }
             // sums files...  -> "hash TAB path" lines (errors "!message TAB path")
             "sums" => {

@@ -5,15 +5,13 @@ use crate::ops_ui::{self, Job};
 use crate::pane::{open_with_default, ActionCtx, AppState, Tab};
 use core_config::{expand_command, UserAction};
 use core_ops::{OpError, Progress, Summary};
-use core_tools::{archive, checksum, compare, find, preview, rename};
+use core_tools::{archive, checksum, compare, preview, rename};
 use gtk::prelude::*;
 use gtk::{gdk, glib};
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+
+use std::sync::{Arc, Mutex};
 
 use core_app::dialogs::file_name_of;
 
@@ -81,159 +79,6 @@ pub fn open_with(ctx: &ActionCtx) {
 }
 
 // ------------------------------------------------------------------ find
-
-enum FindMsg {
-    Hit(PathBuf),
-    Done(Result<(), OpError>),
-}
-
-const FIND_RESULT_LIMIT: usize = 5000;
-
-/// Alt+F7: search below the current folder; Enter on a result opens its folder.
-pub fn find_dialog(ctx: &ActionCtx) {
-    let tab = ctx.src();
-    let root = tab.cwd.borrow().clone();
-    let win = ops_ui::dialog_window(&ctx.window, &format!("Find in {}", root.display()), 760, 560, false);
-    let vbox = ops_ui::padded_box(8);
-
-    let name = gtk::Entry::builder().placeholder_text("Name: *.rs, report?.txt or part of a name").hexpand(true).build();
-    let content = gtk::Entry::builder().placeholder_text("Containing text (optional)").hexpand(true).build();
-    let min = gtk::Entry::builder().placeholder_text("Min KiB").width_chars(8).build();
-    let max = gtk::Entry::builder().placeholder_text("Max KiB").width_chars(8).build();
-    let case = gtk::CheckButton::with_label("Match case");
-    let hidden = gtk::CheckButton::with_label("Hidden");
-    let button = gtk::Button::with_label("Search");
-    button.add_css_class("suggested-action");
-    let options = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    for w in [min.upcast_ref::<gtk::Widget>(), max.upcast_ref(), case.upcast_ref(), hidden.upcast_ref(), button.upcast_ref()] {
-        options.append(w);
-    }
-    let status = gtk::Label::new(None);
-    status.set_xalign(0.0);
-    let list = gtk::ListBox::new();
-    let scrolled = gtk::ScrolledWindow::builder().child(&list).vexpand(true).build();
-    for w in [name.upcast_ref::<gtk::Widget>(), content.upcast_ref(), options.upcast_ref(), scrolled.upcast_ref(), status.upcast_ref()] {
-        vbox.append(w);
-    }
-    win.set_child(Some(&vbox));
-    ops_ui::close_on_escape(&win);
-
-    let results: Rc<RefCell<Vec<PathBuf>>> = Rc::default();
-    let running: Rc<RefCell<Option<Arc<AtomicBool>>>> = Rc::default();
-    let focus_target = name.clone();
-
-    {
-        let running = running.clone();
-        win.connect_destroy(move |_| {
-            if let Some(cancel) = running.borrow().as_ref() {
-                cancel.store(true, Ordering::Relaxed);
-            }
-        });
-    }
-    for entry in [&name, &content] {
-        let button = button.clone();
-        entry.connect_activate(move |_| button.emit_clicked());
-    }
-
-    {
-        let (results, running, list, status) = (results.clone(), running.clone(), list.clone(), status.clone());
-        let root = root.clone();
-        let button_inner = button.clone();
-        button.connect_clicked(move |_| {
-            if let Some(cancel) = running.borrow().as_ref() {
-                cancel.store(true, Ordering::Relaxed); // second click = stop
-                return;
-            }
-            while let Some(child) = list.first_child() {
-                list.remove(&child);
-            }
-            results.borrow_mut().clear();
-            status.set_text("Searching...");
-            button_inner.set_label("Stop");
-
-            let kib = |entry: &gtk::Entry| entry.text().trim().parse::<u64>().ok().map(|k| k.saturating_mul(1024));
-            let query = find::Query {
-                name: name.text().trim().to_owned(),
-                content: Some(content.text().to_string()).filter(|c| !c.is_empty()),
-                case_sensitive: case.is_active(),
-                min_size: kib(&min),
-                max_size: kib(&max),
-                include_hidden: hidden.is_active(),
-            };
-            let cancel = Arc::new(AtomicBool::new(false));
-            *running.borrow_mut() = Some(cancel.clone());
-            let (tx, rx) = mpsc::channel::<FindMsg>();
-            {
-                let root = root.clone();
-                std::thread::spawn(move || {
-                    let result = find::find(&root, &query, &cancel, &mut |p| {
-                        let _ = tx.send(FindMsg::Hit(p.to_path_buf()));
-                    });
-                    let _ = tx.send(FindMsg::Done(result));
-                });
-            }
-
-            let (results, running, list, status, button) =
-                (results.clone(), running.clone(), list.clone(), status.clone(), button_inner.clone());
-            let root = root.clone();
-            glib::timeout_add_local(Duration::from_millis(60), move || {
-                for _ in 0..500 {
-                    match rx.try_recv() {
-                        Ok(FindMsg::Hit(path)) => {
-                            if results.borrow().len() >= FIND_RESULT_LIMIT {
-                                if let Some(cancel) = running.borrow().as_ref() {
-                                    cancel.store(true, Ordering::Relaxed);
-                                }
-                                continue;
-                            }
-                            let shown = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().into_owned();
-                            let label = gtk::Label::new(Some(&shown));
-                            label.set_xalign(0.0);
-                            label.set_ellipsize(gtk::pango::EllipsizeMode::Start);
-                            list.append(&label);
-                            results.borrow_mut().push(path);
-                        }
-                        Ok(FindMsg::Done(result)) => {
-                            *running.borrow_mut() = None;
-                            button.set_label("Search");
-                            let n = results.borrow().len();
-                            status.set_text(&match result {
-                                Ok(()) if n >= FIND_RESULT_LIMIT => format!("{n} results (limit reached, refine the search)"),
-                                Ok(()) => format!("{n} results"),
-                                Err(OpError::Cancelled) => format!("Stopped, {n} results so far"),
-                                Err(e) => e.to_string(),
-                            });
-                            return glib::ControlFlow::Break;
-                        }
-                        Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-                        Err(mpsc::TryRecvError::Disconnected) => {
-                            *running.borrow_mut() = None;
-                            button.set_label("Search");
-                            return glib::ControlFlow::Break;
-                        }
-                    }
-                }
-                glib::ControlFlow::Continue
-            });
-        });
-    }
-
-    {
-        let weak = win.downgrade();
-        list.connect_row_activated(move |_, row| {
-            let Some(path) = results.borrow().get(row.index() as usize).cloned() else { return };
-            let target = if path.is_dir() { Some(path) } else { path.parent().map(Path::to_path_buf) };
-            if let Some(target) = target {
-                tab.navigate(target);
-            }
-            if let Some(win) = weak.upgrade() {
-                win.destroy();
-            }
-        });
-    }
-    win.present();
-    focus_target.grab_focus();
-}
 
 // --------------------------------------------------------------- compare
 

@@ -420,7 +420,27 @@ enum Location {
 }
 
 /// One folder view (a tab inside a pane).
+/// How the search of a search tab is going.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SearchRun {
+    Idle,
+    Running,
+    Done,
+    Stopped,
+    Limit,
+}
+
+/// What a tab owns while it shows search results instead of a folder.
+struct SearchTab {
+    bar: Rc<crate::search_ui::SearchBar>,
+    /// The hits, as `FileInfo`s named by their path below the search folder.
+    store: gio::ListStore,
+    run: Cell<SearchRun>,
+}
+
 pub struct Tab {
+    /// Set while the tab shows the results of a search (see `search_ui.rs`).
+    search: RefCell<Option<Rc<SearchTab>>>,
     pub root: gtk::Box,
     pub title: gtk::Label,
     pub view: gtk::ColumnView,
@@ -672,6 +692,7 @@ impl Tab {
         style_caption(&title, &state);
 
         let tab = Rc::new(Tab {
+            search: RefCell::new(None),
             root,
             title,
             view,
@@ -1403,7 +1424,7 @@ impl Tab {
     /// this updates sizes and times in place and reloads the folder if names differ (twice in
     /// a row, so a change the monitor is still handling does not count).
     fn sync_listing(self: &Rc<Self>) {
-        if self.syncing.get() || self.is_virtual() || self.list.is_loading() || self.list.error().is_some() || !self.root.is_mapped() {
+        if self.syncing.get() || self.in_search() || self.is_virtual() || self.list.is_loading() || self.list.error().is_some() || !self.root.is_mapped() {
             return;
         }
         self.syncing.set(true);
@@ -1527,6 +1548,9 @@ impl Tab {
     /// complete the view shows a copy of the old rows, then it switches over in one step (an
     /// empty list in between would make the pane blink).
     fn reload_listing(self: &Rc<Self>) {
+        if self.in_search() {
+            return; // the hits are not a folder; a new search is started from the search bar
+        }
         let had_focus = self.list_has_focus();
         let selected = self.selected_names();
         let scroll = self.view.vadjustment().map_or(0.0, |a| a.value());
@@ -1585,6 +1609,98 @@ impl Tab {
         }
     }
 
+    // ---- search tab -----------------------------------------------------------------------------
+
+    pub fn in_search(&self) -> bool {
+        self.search.borrow().is_some()
+    }
+
+    /// Turns this tab into a search tab for the folder it shows: the list shows the hits, the search bar
+    /// sits above it. The hits are named by their path below the folder, so the file operations work on
+    /// them like on rows of a folder.
+    pub fn begin_search(self: &Rc<Self>) {
+        if self.in_search() || self.is_virtual() {
+            return;
+        }
+        let store = gio::ListStore::new::<gio::FileInfo>();
+        let bar = crate::search_ui::SearchBar::new(self, self.cwd.borrow().clone());
+        self.root.insert_child_after(&bar.widget, Some(&self.address));
+        self.filtered.set_model(Some(&store));
+        *self.search.borrow_mut() = Some(Rc::new(SearchTab { bar: bar.clone(), store, run: Cell::new(SearchRun::Idle) }));
+        if let Some(label_box) = self.title.parent() {
+            label_box.add_css_class("search-tab");
+        }
+        self.update_title();
+        self.update_status();
+        bar.focus();
+    }
+
+    /// Back to showing the folder (the search is dropped).
+    pub fn leave_search(self: &Rc<Self>) {
+        let Some(search) = self.search.borrow_mut().take() else { return };
+        search.bar.shutdown();
+        self.root.remove(&search.bar.widget);
+        self.filtered.set_model(Some(&self.list));
+        if let Some(label_box) = self.title.parent() {
+            label_box.remove_css_class("search-tab");
+        }
+        self.update_title();
+        self.update_status();
+    }
+
+    pub fn search_bar(&self) -> Option<Rc<crate::search_ui::SearchBar>> {
+        self.search.borrow().as_ref().map(|s| s.bar.clone())
+    }
+
+    /// The names of the hits, relative to the search folder (for tests).
+    pub fn search_hit_names(&self) -> Vec<String> {
+        let Some(s) = &*self.search.borrow() else { return Vec::new() };
+        (0..s.store.n_items()).filter_map(|i| s.store.item(i).and_downcast::<gio::FileInfo>()).map(|i| i.name().to_string_lossy().into_owned()).collect()
+    }
+
+    pub fn search_run(&self) -> Option<SearchRun> {
+        self.search.borrow().as_ref().map(|s| s.run.get())
+    }
+
+    pub fn focus_search(&self) {
+        if let Some(s) = &*self.search.borrow() {
+            s.bar.focus();
+        }
+    }
+
+    /// Empties the hit list (a new search starts).
+    pub fn search_reset(&self) {
+        if let Some(s) = &*self.search.borrow() {
+            s.store.remove_all();
+        }
+        self.update_status();
+    }
+
+    pub fn search_set_run(&self, run: SearchRun) {
+        if let Some(s) = &*self.search.borrow() {
+            s.run.set(run);
+        }
+        self.update_status();
+    }
+
+    /// Adds hits to the list; each is shown with its path below the search folder.
+    pub fn search_push(&self, paths: &[PathBuf]) {
+        let Some(search) = self.search.borrow().clone() else { return };
+        let root = self.cwd.borrow().clone();
+        let infos: Vec<glib::Object> = paths
+            .iter()
+            .filter_map(|p| {
+                let info = gio::File::for_path(p).query_info(ATTRIBUTES, gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS, gio::Cancellable::NONE).ok()?;
+                let rel = p.strip_prefix(&root).unwrap_or(p);
+                info.set_name(rel);
+                info.set_display_name(&rel.to_string_lossy());
+                Some(info.upcast())
+            })
+            .collect();
+        search.store.splice(search.store.n_items(), 0, &infos);
+        self.update_status();
+    }
+
     pub fn is_virtual(&self) -> bool {
         self.virtual_uri.borrow().is_some()
     }
@@ -1601,7 +1717,8 @@ impl Tab {
     /// label) if the setting asks for it. The tooltip always has the full address.
     pub fn update_title(&self) {
         let shown = self.shown_location();
-        *self.caption.borrow_mut() = tab_caption(&shown, self.state.tab_full_path.get(), cfg!(windows));
+        let caption = tab_caption(&shown, self.state.tab_full_path.get(), cfg!(windows));
+        *self.caption.borrow_mut() = if self.in_search() { format!("search: {caption}") } else { caption };
         self.caption_key.set((-1, 0, 0, 0));
         style_caption(&self.title, &self.state);
         self.refit_caption();
@@ -1680,11 +1797,27 @@ impl Tab {
             }
         }
         let free = self.free_space.get();
-        self.status.set_text(&status_text(items, selected, bytes, free));
-        let loading = self.list.is_loading();
-        let error = self.list.error();
+        let search = self.search.borrow().clone();
+        self.status.set_text(&match &search {
+            Some(s) => match s.run.get() {
+                SearchRun::Running => format!("{items} found, searching…"),
+                SearchRun::Stopped => format!("{items} found (stopped)"),
+                SearchRun::Limit => format!("{items} found (limit reached, refine the search)"),
+                SearchRun::Idle => "Type to search".to_owned(),
+                SearchRun::Done => format!("{items} found"),
+            },
+            None => status_text(items, selected, bytes, free),
+        });
+        let loading = !search.is_some() && self.list.is_loading();
+        let error = if search.is_some() { None } else { self.list.error() };
         let text = if items == 0 && !loading {
-            if error.is_some() {
+            if let Some(s) = &search {
+                Some(match s.run.get() {
+                    SearchRun::Running => "Searching…",
+                    SearchRun::Idle => "Type what to look for. Names, contents or both; the options sit at the end of the field.",
+                    _ => "Nothing found.",
+                })
+            } else if error.is_some() {
                 Some("This folder cannot be read. Check that it still exists and that you may open it.")
             } else if self.filter_entry.is_visible() && !self.filter_entry.text().is_empty() {
                 Some("No names match the filter.")
@@ -1719,6 +1852,7 @@ impl Tab {
 
     /// Lists the shares of an SMB server (`smb://server/`) in this pane, like a folder.
     pub fn show_uri(self: &Rc<Self>, uri: String) {
+        self.leave_search();
         let had_focus = self.list_has_focus();
         self.list.set_monitored(false);
         *self.fs_monitor.borrow_mut() = None;
@@ -1775,6 +1909,7 @@ impl Tab {
     }
 
     pub fn navigate(self: &Rc<Self>, target: PathBuf) {
+        self.leave_search();
         let had_focus = self.list_has_focus();
         *self.virtual_uri.borrow_mut() = None;
         self.list.set_monitored(true);
@@ -2087,6 +2222,20 @@ impl Pane {
     /// Opens a tab and moves the keyboard focus into it.
     pub fn add_tab(self: &Rc<Self>, path: PathBuf) {
         self.add_tab_with_focus(path, true);
+    }
+
+    /// Ctrl+S: a search tab for the folder of the current tab (or the search field of the current search tab).
+    pub fn start_search(self: &Rc<Self>) {
+        let current = self.current();
+        if current.in_search() {
+            current.focus_search();
+            return;
+        }
+        if current.is_virtual() {
+            return;
+        }
+        self.add_tab_with_focus(current.cwd.borrow().clone(), false);
+        self.current().begin_search();
     }
 
     /// Building a layout must not move the focus: every pane would queue a
@@ -2791,6 +2940,10 @@ fn pane_css(p: &Palette) -> String {
         /* The sash between the panes of a pair is as wide as the button strip that sits on it. */
         paned.pair-row > separator {{ min-width: {PAIR_SASH}px; background-color: alpha(currentColor, 0.06); }}
         .tab-label {{ padding: 3px 12px; }}
+        /* A search tab is blue, so that it is not mistaken for a folder. */
+        .tab-label.search-tab {{ background-color: alpha(#3584e4, 0.22); border-radius: 6px 6px 0 0; }}
+        .tab-label.search-tab label {{ color: #1a5fb4; font-weight: bold; }}
+        .search-bar {{ padding: 4px 6px; border-bottom: 1px solid alpha(currentColor, 0.15); }}
         .pair-strip button, .pair-strip menubutton > button {{ min-height: 0; min-width: 0; padding: 4px 2px; margin: 0; }}
         .pair-strip separator {{ margin: 3px 4px; }}
 

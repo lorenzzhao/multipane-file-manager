@@ -161,8 +161,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>, out_dir: &Path) {
             }
         })
     }));
-    let dialogs: [(&str, Action, &str, &str); 6] = [
-        ("Find in", Action::Find, "2-find.png", "find"),
+    let dialogs: [(&str, Action, &str, &str); 5] = [
         ("Bookmarks manager", Action::Bookmarks, "4-bookmarks.png", "bookmarks"),
         ("Session manager", Action::SessionManager, "10-sessions.png", "sessions"),
         ("budget.csv", Action::View, "5-viewer.png", "view"),

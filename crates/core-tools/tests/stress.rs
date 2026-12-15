@@ -77,7 +77,7 @@ fn find_compare_and_zip_handle_deep_trees_on_a_worker_stack() {
     on_worker_stack(move || {
         // find
         let mut hits = 0;
-        find::find(&a2, &find::Query { name: "needle".into(), ..find::Query::default() }, &no_cancel(), &mut |_| hits += 1).unwrap();
+        find::find(&a2, &find::Query { text: "needle".into(), ..find::Query::default() }, &no_cancel(), &mut |_| hits += 1).unwrap();
         assert_eq!(hits, 1);
         // compare
         let diffs = compare::compare_dirs(&a2, &b2, false, &no_cancel()).unwrap();
@@ -292,8 +292,8 @@ fn find_scales_and_does_not_follow_symlink_loops() {
 
     let t = Instant::now();
     let (mut by_name, mut by_content) = (0, 0);
-    find::find(&root, &find::Query { name: "file1*.txt".into(), ..find::Query::default() }, &no_cancel(), &mut |_| by_name += 1).unwrap();
-    find::find(&root, &find::Query { content: Some("needle3".into()), ..find::Query::default() }, &no_cancel(), &mut |_| by_content += 1).unwrap();
+    find::find(&root, &find::Query { text: "file1*.txt".into(), ..find::Query::default() }, &no_cancel(), &mut |_| by_name += 1).unwrap();
+    find::find(&root, &find::Query { text: "needle3".into(), scope: find::Scope::Contents, ..find::Query::default() }, &no_cancel(), &mut |_| by_content += 1).unwrap();
     eprintln!("find over 20k files: {:?}", t.elapsed());
     assert_eq!(by_name, 100 * 111); // file1, file10-19, file100-199
     assert!(by_content >= 100 * 28);

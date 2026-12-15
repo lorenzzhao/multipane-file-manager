@@ -11,7 +11,29 @@ class PendingOp(val kind: Int, val sources: List<String>, val dest: String, val 
 
 val SORT_NAMES = listOf("Name", "Size", "Modified")
 
+/** A search shown as a tab: the query, the options and how the search is going. The hits are the tab's entries. */
+class SearchState(val root: File, showHidden: Boolean) {
+    var text by mutableStateOf("")
+    /** 0 = names, 1 = contents, 2 = both. */
+    var scope by mutableIntStateOf(0)
+    var regex by mutableStateOf(false)
+    var word by mutableStateOf(false)
+    var matchCase by mutableStateOf(false)
+    var minSize by mutableStateOf("")
+    var maxSize by mutableStateOf("")
+    var hidden by mutableStateOf(showHidden)
+    var moreOpen by mutableStateOf(false)
+    /** Why the regular expression is invalid; the field turns red. */
+    var error by mutableStateOf<String?>(null)
+    /** idle, running, done, stopped or limit. */
+    var state by mutableStateOf("idle")
+    /** The bridge's id of the running search (0 = none) and how many hits were taken over. */
+    var id = 0L
+    var seen = 0
+}
+
 class TabState(val id: Long, start: File) {
+    var search by mutableStateOf<SearchState?>(null)
     var dir by mutableStateOf(start)
     var sort by mutableIntStateOf(0)
     var desc by mutableStateOf(false)
@@ -212,6 +234,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     fun closeTab(pane: PaneState, index: Int = pane.current) {
         if (nat("can_close_tab", pane.tabs.size, index) != "true") { toast("The last tab stays"); return }
         val t = pane.tabs[index]
+        stopSearch(t)
         nat("closed_push", pane.index, t.dir.path, index, t.sortKey)
         nat("hist_drop", t.id)
         pane.tabs.removeAt(index)
@@ -254,6 +277,12 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     }
 
     fun reload(t: TabState) {
+        if (t.search != null) { // keep the hits that still exist (after delete, move or rename)
+            t.entries = t.entries.filter { File(t.dir, it.name).exists() }
+            t.selected = t.selected.filter { n -> t.entries.any { it.name == n } }.toSet()
+            t.histState = nat("hist_state", t.id)
+            return
+        }
         if (isStorage(t)) {
             t.error = null
             t.entries = volumes.map { Entry(it.first, true, 0, 0) } + servers.map { Entry("smb: ${it.host}", true, 0, 0) }
@@ -272,6 +301,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     fun reloadAll() = allPanes.forEach { p -> p.tabs.forEach { reload(it) } }
 
     fun go(t: TabState, dir: File, record: Boolean = true) {
+        if (t.search != null) { stopSearch(t); t.search = null } // navigating turns the search tab into a normal tab
         t.dir = dir
         t.selected = emptySet()
         t.filter = ""
@@ -301,10 +331,69 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
             } else go(t, t.dir.parentFile ?: top)
             return true
         }
+        if (t.search != null) { go(t, t.dir); return true } // closes the search, shows its folder
         if (isStorage(t)) return false
         if (t.dir == rootOf(t)) { go(t, storageRoot); return true }
         go(t, t.dir.parentFile ?: root)
         return true
+    }
+
+    // ---- search tab ---------------------------------------------------------------------------
+    /** Bumped to move the cursor into the search field of the current search tab. */
+    var searchFocus by mutableIntStateOf(0)
+
+    /** Opens a search tab next to the current tab, searching the folder the current tab shows. */
+    fun openSearch(pane: PaneState) {
+        val t = pane.tab
+        if (t.search != null) { searchFocus++; return }
+        if (isStorage(t) || isSmb(t) || inArchive(t)) { toast("Search works in folders on this device"); return }
+        val st = newTab(pane, t.dir, t.sortKey, pane.current + 1) ?: return
+        st.search = SearchState(t.dir, showHidden)
+        st.entries = emptyList() // the hits only; the folder's own listing stays out
+        searchFocus++
+    }
+
+    fun stopSearch(t: TabState) {
+        val s = t.search ?: return
+        if (s.id != 0L) { nat("search_drop", s.id); s.id = 0 }
+        if (s.state == "running") s.state = "stopped"
+    }
+
+    /** (Re)starts the search from the current text and options; a blank text shows no results. */
+    fun runSearch(t: TabState) {
+        val s = t.search ?: return
+        stopSearch(t)
+        t.entries = emptyList(); t.selected = emptySet(); s.seen = 0
+        val sizes = s.minSize.isNotEmpty() || s.maxSize.isNotEmpty()
+        val flags = arrayOf(s.scope, if (s.regex) 1 else 0, if (s.word) 1 else 0, if (s.matchCase) 1 else 0)
+        val check = nat("search_check", s.text, *flags)
+        s.error = if (isError(check)) errorText(check) else null
+        if (s.error != null || (s.text.isEmpty() && !sizes)) { s.state = "idle"; return }
+        val id = nat("search_start", s.root.path, s.text, *flags, s.minSize, s.maxSize, if (s.hidden) 1 else 0)
+        if (isError(id)) { s.error = errorText(id); s.state = "idle"; return }
+        s.id = id.toLong(); s.state = "running"
+    }
+
+    /** Takes over the hits found since the last call. */
+    fun pollSearch(t: TabState) {
+        val s = t.search ?: return
+        if (s.id == 0L) return
+        val lines = nat("search_poll", s.id, s.seen).lines()
+        if (isError(lines[0])) { s.state = "idle"; s.error = errorText(lines[0]); return }
+        val hits = lines.drop(1).filter { it.isNotEmpty() }
+        if (hits.isNotEmpty()) {
+            val prefix = s.root.path.trimEnd('/') + "/"
+            t.entries = t.entries + hits.map { p -> val f = File(p); Entry(p.removePrefix(prefix), f.isDirectory, f.length(), f.lastModified()) }
+            s.seen += hits.size
+        }
+        s.state = lines[0]
+    }
+
+    /** Leaves the search tab's result list: shows the folder of a hit, with the hit selected. */
+    fun showInFolder(t: TabState, e: Entry) {
+        val f = File(t.dir, e.name)
+        go(t, f.parentFile ?: t.dir)
+        t.selected = setOf(f.name)
     }
 
     fun leaveArchive(t: TabState) {
@@ -462,6 +551,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         val src = source
         if (src.selected.isEmpty()) return
         if (isStorage(src) || isStorage(target)) { toast("Open a storage volume first"); return }
+        if (target.search != null) { toast("Results of a search cannot receive files; open a folder there"); return }
         if (kind != 0 && inArchive(src)) { toast("An archive is read-only"); return }
         if (kind != 2 && inArchive(target)) { toast("An archive is read-only"); return }
         val sources = paths(src)
@@ -593,6 +683,15 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     fun freeSpace(t: TabState): Long = try { StatFs(t.dir.path).availableBytes } catch (e: Exception) { -1 }
 
     fun status(t: TabState): String {
+        t.search?.let { s ->
+            val n = t.entries.size
+            return when (s.state) {
+                "running" -> "$n found, searching…"
+                "stopped" -> "$n found (stopped)"
+                "limit" -> "$n found (limit reached, refine the search)"
+                else -> if (s.text.isEmpty() && s.minSize.isEmpty() && s.maxSize.isEmpty()) "Type to search" else "$n found"
+            }
+        }
         val bytes = t.entries.filter { it.name in t.selected }.sumOf { it.size }
         return nat("status", t.shown.size, t.selected.size, bytes, freeSpace(t))
     }
