@@ -1,5 +1,6 @@
 package de.lolle.mpfm
 
+import kotlin.concurrent.thread
 import android.content.Context
 import android.os.StatFs
 import android.widget.Toast
@@ -472,8 +473,20 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         }
     }
 
-    /** Downloads a file of a network folder to the cache and hands it to the app chooser. */
+    /**
+     * Hands a file of a network folder to the app chooser. Videos and music are read by the player
+     * straight from the server; other files are downloaded to the cache first.
+     */
     fun openRemote(path: String) {
+        if (StreamProvider.streams(Vfs.name(path))) {
+            thread {
+                val size = runCatching { Vfs.size(path) }
+                ui.post {
+                    size.onSuccess { s -> StreamProvider.view(context, path, s)?.let { toast(it) } }.onFailure { toast(Smb.friendly(it)) }
+                }
+            }
+            return
+        }
         val dir = File(context.cacheDir, "smb-open")
         dir.deleteRecursively(); dir.mkdirs()
         val out = File(dir, Vfs.name(path))
@@ -676,7 +689,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
             if (autoClear) nat("clear_finished")
             tasks.filter { it.state == "failed" && it.id !in waiting }.forEach { toast("${it.title} failed: " + errorText(nat("result", it.id))) }
         }
-        if (tasks.none { it.active } && xfers.none { it.active }) Transfers.sync(context, false)
+        if (tasks.none { it.active } && xfers.none { it.active } && !StreamProvider.busy()) Transfers.sync(context, false)
     }
 
     // ---- free space and status ---------------------------------------------------------------------------

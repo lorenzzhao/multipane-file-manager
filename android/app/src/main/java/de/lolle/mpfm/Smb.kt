@@ -151,6 +151,18 @@ object Smb {
         }
     }
 
+    /** A network file opened for reading at any position (streaming). */
+    class Reader(private val file: com.hierynomus.smbj.share.File) : java.io.Closeable {
+        /** Fills up to `count` bytes of `into` from `offset` on; returns the number read, or -1 at the end. */
+        fun read(into: ByteArray, position: Long, offset: Int, count: Int) = file.read(into, position, offset, count)
+        override fun close() { file.close() }
+    }
+
+    fun reader(path: String): Reader {
+        val (sh, rel) = diskShare(path)
+        return Reader(sh.openFile(rel, EnumSet.of(AccessMask.GENERIC_READ), null, SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OPEN, null))
+    }
+
     fun output(path: String): OutputStream {
         val (sh, rel) = diskShare(path)
         val f = sh.openFile(rel, EnumSet.of(AccessMask.GENERIC_WRITE), null, SMB2ShareAccess.ALL, SMB2CreateDisposition.FILE_OVERWRITE_IF, null)
