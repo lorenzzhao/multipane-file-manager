@@ -784,6 +784,14 @@ impl Tab {
         *tab_cell.borrow_mut() = Rc::downgrade(&tab);
         tab.update_parent_row();
 
+        // The tab says (and shows in green) that its list is filtered.
+        let weak = Rc::downgrade(&tab);
+        tab.filter_entry.connect_changed(move |_| {
+            if let Some(tab) = weak.upgrade() {
+                tab.update_title();
+            }
+        });
+
         // Enter / double click opens a folder, an archive or a file.
         let weak = Rc::downgrade(&tab);
         tab.view.connect_activate(move |_, position| {
@@ -1631,9 +1639,6 @@ impl Tab {
         self.root.insert_child_after(&bar.widget, Some(&self.address));
         self.filtered.set_model(Some(&store));
         *self.search.borrow_mut() = Some(Rc::new(SearchTab { bar: bar.clone(), store, run: Cell::new(SearchRun::Idle) }));
-        if let Some(label_box) = self.title.parent() {
-            label_box.add_css_class("search-tab");
-        }
         self.update_title();
         self.update_status();
         bar.focus();
@@ -1645,9 +1650,6 @@ impl Tab {
         search.bar.shutdown();
         self.root.remove(&search.bar.widget);
         self.filtered.set_model(Some(&self.list));
-        if let Some(label_box) = self.title.parent() {
-            label_box.remove_css_class("search-tab");
-        }
         self.update_title();
         self.update_status();
     }
@@ -1722,7 +1724,22 @@ impl Tab {
     pub fn update_title(&self) {
         let shown = self.shown_location();
         let caption = tab_caption(&shown, self.state.tab_full_path.get(), cfg!(windows));
-        *self.caption.borrow_mut() = if self.in_search() { format!("search: {caption}") } else { caption };
+        let mark = if self.in_search() {
+            Some(("search-tab", "search: "))
+        } else if !self.filter_entry.text().is_empty() {
+            Some(("filter-tab", "filter: "))
+        } else {
+            None
+        };
+        if let Some(label_box) = self.title.parent() {
+            for class in ["search-tab", "filter-tab"] {
+                label_box.remove_css_class(class);
+            }
+            if let Some((class, _)) = mark {
+                label_box.add_css_class(class);
+            }
+        }
+        *self.caption.borrow_mut() = format!("{}{caption}", mark.map_or("", |(_, prefix)| prefix));
         self.caption_key.set((-1, 0, 0, 0));
         style_caption(&self.title, &self.state);
         self.refit_caption();
@@ -2944,9 +2961,18 @@ fn pane_css(p: &Palette) -> String {
         /* The sash between the panes of a pair is as wide as the button strip that sits on it. */
         paned.pair-row > separator {{ min-width: {PAIR_SASH}px; background-color: alpha(currentColor, 0.06); }}
         .tab-label {{ padding: 3px 12px; }}
-        /* A search tab is blue, so that it is not mistaken for a folder. */
-        .tab-label.search-tab {{ background-color: alpha(#3584e4, 0.22); border-radius: 6px 6px 0 0; }}
-        .tab-label.search-tab label {{ color: #1a5fb4; font-weight: bold; }}
+        /* A search tab is blue and a filtered one green, so that neither is mistaken for the whole
+           folder. The colours are opaque: the accent colour under the selected tab (orange on
+           Ubuntu) must not shine through. */
+        .tab-label.search-tab, .tab-label.filter-tab {{ border-radius: 5px 5px 0 0; font-weight: bold; }}
+        .tab-label.search-tab {{ background-color: #d3e4f9; color: #15508f; }}
+        .tab-label.filter-tab {{ background-color: #d2efdc; color: #155c36; }}
+        .pane-frame > header.top > tabs > tab:checked .tab-label.search-tab {{ background-color: #9cc2f0; color: #0b2e54; }}
+        .pane-frame > header.top > tabs > tab:checked .tab-label.filter-tab {{ background-color: #99d9b1; color: #0a3a20; }}
+        .pane-frame.pane-active > header.top > tabs > tab:checked .tab-label.search-tab {{ background-color: #1c71d8; color: #ffffff; }}
+        .pane-frame.pane-active > header.top > tabs > tab:checked .tab-label.filter-tab {{ background-color: #1f7f4c; color: #ffffff; }}
+        .tab-label.search-tab label, .tab-label.filter-tab label,
+        .tab-label.search-tab button, .tab-label.filter-tab button {{ color: inherit; }}
         .search-bar {{ padding: 4px 6px; border-bottom: 1px solid alpha(currentColor, 0.15); }}
         .pair-strip button, .pair-strip menubutton > button {{ min-height: 0; min-width: 0; padding: 4px 2px; margin: 0; }}
         .pair-strip separator {{ margin: 3px 4px; }}

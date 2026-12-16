@@ -192,6 +192,12 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                 return false;
             }
             r.check("quick filter 'a.t' leaves only A.txt", true, String::new);
+            let marked = tab.title.parent().is_some_and(|p| p.has_css_class("filter-tab"));
+            r.check(
+                "the tab of a filtered list is green and says 'filter: '",
+                marked && tab.caption_text().starts_with("filter: "),
+                || format!("class={marked} caption={}", tab.caption_text()),
+            );
             true
         }));
     }
@@ -210,6 +216,12 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                 return false;
             }
             r.check("clearing the filter restores the listing", true, String::new);
+            let marked = tab.title.parent().is_some_and(|p| p.has_css_class("filter-tab"));
+            r.check(
+                "without a filter the tab is a normal one again",
+                !marked && !tab.caption_text().starts_with("filter: "),
+                || format!("class={marked} caption={}", tab.caption_text()),
+            );
             true
         }));
     }

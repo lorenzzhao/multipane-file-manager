@@ -301,8 +301,9 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                 val vol = if (!c.tabFull) c.volumes.firstOrNull { it.second == tab.dir }?.first else null
                 // the caption is built by the shared core (folder name, or the full path cut as chosen)
                 val caption = if (c.isStorage(tab)) "Storage" else vol ?: nat("caption", shown, if (c.tabFull) 1 else 0, 20, c.tabLines, c.tabCut)
-                val text = if (tab.search != null) "search: $caption" else caption
-                TabItem(text, i == pane.current, focused, pane.tabs.size > 1, c.tabLines, search = tab.search != null,
+                val filtered = tab.search == null && tab.filter.isNotEmpty()
+                val text = if (tab.search != null) "search: $caption" else if (filtered) "filter: $caption" else caption
+                TabItem(text, i == pane.current, focused, pane.tabs.size > 1, c.tabLines, search = tab.search != null, filtered = filtered,
                     onClick = { c.focus = index; if (i != pane.current) { pane.current = i; c.saveSession() } },
                     onClose = { c.focus = index; c.closeTab(pane, i) })
             }
@@ -607,12 +608,14 @@ fun EntryMenu(c: Controller, index: Int, e: Entry, close: () -> Unit, show: (Dlg
 }
 
 val SearchBlue = Color(0xFF1E88E5)
+val FilterGreen = Color(0xFF2E9E5B)
 
-/** A tab: the selected one has the colour of the address line under it, so that both look like one piece. A search tab is blue. */
+/** A tab: the selected one has the colour of the address line under it, so that both look like one piece. A search tab is blue, a filtered one green. */
 @Composable
-fun TabItem(text: String, selected: Boolean, paneFocused: Boolean, canClose: Boolean, lines: Int, onClick: () -> Unit, onClose: () -> Unit, search: Boolean = false) {
+fun TabItem(text: String, selected: Boolean, paneFocused: Boolean, canClose: Boolean, lines: Int, onClick: () -> Unit, onClose: () -> Unit, search: Boolean = false, filtered: Boolean = false) {
     val cs = MaterialTheme.colorScheme
-    val bg = if (search) SearchBlue.copy(alpha = if (selected) 0.32f else 0.14f) else if (!selected) Color.Transparent else if (paneFocused) cs.primaryContainer else cs.surface
+    val mark = if (search) SearchBlue else if (filtered) FilterGreen else null
+    val bg = if (mark != null) mark.copy(alpha = if (selected) 0.32f else 0.14f) else if (!selected) Color.Transparent else if (paneFocused) cs.primaryContainer else cs.surface
     Row(
         Modifier.padding(start = 3.dp, top = 4.dp).heightIn(min = 44.dp).widthIn(max = 170.dp)
             .clip(androidx.compose.foundation.shape.RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp))
@@ -622,7 +625,7 @@ fun TabItem(text: String, selected: Boolean, paneFocused: Boolean, canClose: Boo
         Text(
             text, maxLines = lines, style = MaterialTheme.typography.labelLarge,
             fontWeight = if (selected) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal,
-            color = if (search) (if (isSystemInDarkTheme()) Color(0xFF90CAF9) else Color(0xFF0D47A1)) else if (selected) (if (paneFocused) cs.onPrimaryContainer else cs.onSurface) else cs.onSurfaceVariant,
+            color = if (search) (if (isSystemInDarkTheme()) Color(0xFF90CAF9) else Color(0xFF0D47A1)) else if (filtered) (if (isSystemInDarkTheme()) Color(0xFFA5D6A7) else Color(0xFF1B5E20)) else if (selected) (if (paneFocused) cs.onPrimaryContainer else cs.onSurface) else cs.onSurfaceVariant,
         )
         if (selected && canClose) Box(Modifier.size(36.dp).clickable(onClick = onClose).semantics { contentDescription = "Close tab" }, contentAlignment = Alignment.Center) {
             Text("✕", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)

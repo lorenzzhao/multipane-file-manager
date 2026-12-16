@@ -28,7 +28,7 @@ Linux: checked with `cargo test --workspace` (196 tests) and the 190-check headl
 |---|---|---|---|
 | CR-10 | The list shall show folders first, then files, sorted by name (case-insensitive), size or modified time, ascending or descending. The order is the one of `core-app::listing`. | ✔ | ◇ |
 | CR-11 | Hidden files shall be switchable (the default of `core-config` is to show them). | ✔ | ◇ |
-| CR-12 | A quick filter shall narrow the current listing; typing a name jumps to it. | ✔ | ◇ |
+| CR-12 | A quick filter shall narrow the current listing; typing a name jumps to it. While a filter is active its tab is prefixed "filter: " and green (a search tab: "search: " and blue). | ✔ | ◇ |
 | CR-13 | A status line shall show item count, selection size and free space. | ✔ | ✔ |
 | CR-14 | Empty or unreadable folders shall explain themselves. | ✔ | ✔ |
 | CR-15 | Photos: optional thumbnails and a preview area. | ✔ | ◇ |
