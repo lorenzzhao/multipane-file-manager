@@ -152,6 +152,25 @@ fn gvfs_location(path: &Path) -> Option<(String, String, bool)> {
     Some((base, rest, kind == "smb-share"))
 }
 
+/// The server location to mount so that `path`, a folder below GVfs' FUSE folder `gvfs_dir`,
+/// exists again (GVfs mounts last only until log-out), with the path below that location: the
+/// share `smb://h/s` for SMB, the server or device otherwise. `None` for any other path.
+pub fn gvfs_mount_uri(path: &Path, gvfs_dir: &Path) -> Option<(String, PathBuf)> {
+    if !is_on_gvfs_mount(path, gvfs_dir) {
+        return None;
+    }
+    let (mut base, rest, is_smb) = gvfs_location(path)?;
+    if is_smb {
+        base = base.replace(' ', "%20");
+        // A share mounted under a user name keeps it: `smb-share:server=h,share=s,user=u`.
+        let mount = path.strip_prefix(gvfs_dir).ok()?.components().next()?.as_os_str().to_str()?;
+        if let Some(user) = mount.split(',').find_map(|f| f.strip_prefix("user=")) {
+            base = base.replacen("smb://", &format!("smb://{user}@"), 1);
+        }
+    }
+    Some((base, PathBuf::from(rest.trim_start_matches('/'))))
+}
+
 /// True if `path` is inside a location GVfs shows through its FUSE folder `gvfs_dir` (network
 /// shares, phones, cameras). Such locations have no trash: GVfs offers none, and the FUSE folder
 /// cannot hold a `.Trash-<uid>` folder.
@@ -335,6 +354,20 @@ fn windows_prefix_at(text: &str, index: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_saved_fuse_path_names_the_share_to_mount() {
+        use super::gvfs_mount_uri;
+        let g = Path::new("/run/user/1000/gvfs");
+        let got = |p: &str| gvfs_mount_uri(Path::new(p), g);
+        let want = |uri: &str, rest: &str| Some((uri.to_owned(), std::path::PathBuf::from(rest)));
+        assert_eq!(got("/run/user/1000/gvfs/smb-share:server=nas,share=docs/a b/c"), want("smb://nas/docs", "a b/c"));
+        assert_eq!(got("/run/user/1000/gvfs/smb-share:server=nas,share=my share"), want("smb://nas/my%20share", ""));
+        assert_eq!(got("/run/user/1000/gvfs/smb-share:server=nas,share=docs,user=me/x"), want("smb://me@nas/docs", "x"));
+        assert_eq!(got("/run/user/1000/gvfs/sftp:host=box,user=me/srv"), want("sftp://me@box", "srv"));
+        assert_eq!(got("/home/me/gvfs/smb-share:server=nas,share=docs"), None);
+        assert_eq!(got("/run/user/1000/gvfs"), None);
+    }
+
     #[test]
     fn smb_address_maps_to_the_fuse_folder() {
         use super::smb_uri_fuse_path;

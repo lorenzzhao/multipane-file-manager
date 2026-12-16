@@ -1323,6 +1323,10 @@ impl Tab {
                     self.view.grab_focus();
                 }
             }
+            // A favorite or recent folder on a share that is not mounted (any more): mount it.
+            Some(path) if crate::places_ui::mount_and_open(&window, self.clone(), &path) => {
+                self.view.grab_focus();
+            }
             _ => ops_ui::show_error(&window, &format!("No such folder: {}", text.trim())),
         }
     }

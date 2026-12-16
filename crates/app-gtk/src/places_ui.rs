@@ -121,6 +121,11 @@ fn browse_server(window: &gtk::ApplicationWindow, tab: Rc<crate::pane::Tab>, add
 /// Mounts the server location `address` through GVfs and shows it in `tab`.
 pub fn connect_to(window: &gtk::ApplicationWindow, tab: Rc<crate::pane::Tab>, address: &str) {
     let address = as_uri(address.trim());
+    // The address bar shows folders with their spaces (`smb://server/share/my folder`).
+    let address = match address.split_once("://").and_then(|(scheme, rest)| Some((scheme, rest.split_once('/')?))) {
+        Some((scheme, (host, path))) => format!("{scheme}://{host}/{}", path.replace(' ', "%20")),
+        None => address,
+    };
     if !is_server_address(&address) || address.contains(char::is_whitespace) {
         return ops_ui::show_error(window, "Use an address starting with sftp://, smb://, ftp://, mtp:// or gphoto2://");
     }
@@ -142,6 +147,41 @@ pub fn connect_to(window: &gtk::ApplicationWindow, tab: Rc<crate::pane::Tab>, ad
             return;
         }
         wait_for_local_path(file_after, address, window, tab, 0);
+    });
+}
+
+/// Opens `path`, a folder below GVfs' FUSE folder that does not exist because its share or
+/// server is not mounted: mounts it (asking for a login if needed), then shows the folder.
+/// False if `path` is no such location, so there is nothing to mount.
+pub fn mount_and_open(window: &gtk::ApplicationWindow, tab: Rc<crate::pane::Tab>, path: &std::path::Path) -> bool {
+    let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("gvfs")) else { return false };
+    let Some((uri, rest)) = core_tools::address::gvfs_mount_uri(path, &dir) else { return false };
+    let file = gio::File::for_uri(&uri);
+    let operation = gtk::MountOperation::new(Some(window));
+    let (file_after, window, path) = (file.clone(), window.clone(), path.to_path_buf());
+    file.mount_enclosing_volume(gio::MountMountFlags::NONE, Some(&operation), gio::Cancellable::NONE, move |result| {
+        match result {
+            Err(e) if !e.matches(gio::IOErrorEnum::AlreadyMounted) => ops_ui::show_error(&window, &e.to_string()),
+            _ => wait_for_folder(file_after, uri, rest, path, window, tab, 0),
+        }
+    });
+    true
+}
+
+/// Opens the folder `rest` of the freshly mounted `uri` as soon as GVfs-FUSE shows it.
+fn wait_for_folder(file: gio::File, uri: String, rest: PathBuf, path: PathBuf, window: gtk::ApplicationWindow, tab: Rc<crate::pane::Tab>, tries: u32) {
+    let root = local_path(&file, &uri);
+    // GVfs may name the mount folder differently than last time (user name, letter case).
+    let found = [Some(path.clone()), root.as_ref().map(|r| r.join(&rest))].into_iter().flatten().find(|p| p.is_dir());
+    if let Some(found) = found {
+        return tab.navigate(found);
+    }
+    // The share is there but not the folder, or it never appeared.
+    if root.is_some_and(|r| r.is_dir()) || tries >= 30 {
+        return ops_ui::show_error(&window, &format!("No such folder: {}", core_tools::address::display_address(&path)));
+    }
+    glib::timeout_add_local_once(std::time::Duration::from_millis(200), move || {
+        wait_for_folder(file, uri, rest, path, window, tab, tries + 1);
     });
 }
 
