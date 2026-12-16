@@ -24,7 +24,7 @@ class TransferService : Service() {
         val n = Notification.Builder(this, "transfers")
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle("Multipane File Manager")
-            .setContentText("File operations are running")
+            .setContentText("Transferring or playing files")
             .setOngoing(true)
             .build()
         if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) else startForeground(1, n)
@@ -34,6 +34,8 @@ class TransferService : Service() {
 
 object Transfers {
     private var running = false
+    /** True while file jobs run (kept current by the controller's poll), so a finished stream does not end their service. */
+    var working = false
 
     fun sync(context: Context, on: Boolean) {
         val intent = Intent(context, TransferService::class.java)

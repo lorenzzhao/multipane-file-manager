@@ -46,11 +46,14 @@ class StreamProvider : ContentProvider() {
         // a thread per open file: a slow read of one must not hold up another
         val thread = HandlerThread("smb-stream").apply { start() }
         open.incrementAndGet()
+        usedAt = SystemClock.elapsedRealtime()
+        opened = true
         val callback = object : ProxyFileDescriptorCallback() {
             override fun onGetSize() = item.size
 
             override fun onRead(offset: Long, size: Int, data: ByteArray): Int {
                 var done = 0
+                usedAt = SystemClock.elapsedRealtime()
                 try {
                     while (done < size) {
                         val n = source.read(data, offset + done, done, size - done)
@@ -66,6 +69,7 @@ class StreamProvider : ContentProvider() {
             override fun onRelease() {
                 runCatching { source.close() }
                 open.decrementAndGet()
+                usedAt = SystemClock.elapsedRealtime()
                 thread.quitSafely()
             }
         }
@@ -83,10 +87,32 @@ class StreamProvider : ContentProvider() {
         /** Only files offered here can be read, and only by the app the user picked. */
         private val items = ConcurrentHashMap<String, Item>()
         private val open = AtomicInteger()
-        @Volatile private var offeredAt = 0L
+        /** The last offer, open, read or close. */
+        @Volatile private var usedAt = 0L
+        /** True once a player has opened the file offered last. */
+        @Volatile private var opened = false
 
-        /** True while a player reads, and for a while after an offer (the user is still picking an app). */
-        fun busy() = open.get() > 0 || (offeredAt != 0L && SystemClock.elapsedRealtime() - offeredAt < 5 * 60_000)
+        /**
+         * True while the service should keep the app alive for a player: while it reads (a paused or
+         * finished player that keeps the file open counts for ten minutes), briefly after it closed the
+         * file (players close and reopen), and while the user is still picking one.
+         */
+        fun busy(): Boolean {
+            if (usedAt == 0L) return false
+            val idle = SystemClock.elapsedRealtime() - usedAt
+            return idle < if (open.get() > 0) 10 * 60_000L else if (opened) 15_000L else 2 * 60_000L
+        }
+
+        private val main = Handler(android.os.Looper.getMainLooper())
+
+        /**
+         * Ends the service once no player needs it. This does not rely on the screen's poll loop, which
+         * stands still or is gone while the player is in front.
+         */
+        private fun watch(context: Context) {
+            main.removeCallbacksAndMessages(null)
+            main.postDelayed({ if (busy()) watch(context) else if (!Transfers.working) Transfers.sync(context, false) }, 5_000)
+        }
 
         private fun mime(name: String) = MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substringAfterLast('.', "").lowercase()) ?: "*/*"
 
@@ -100,9 +126,11 @@ class StreamProvider : ContentProvider() {
             items[id] = Item(path, size)
             val uri = Uri.Builder().scheme("content").authority("${context.packageName}.stream").appendPath(id).appendPath(name).build()
             val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime(name)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            offeredAt = SystemClock.elapsedRealtime()
+            usedAt = SystemClock.elapsedRealtime()
+            opened = false
             // the app must stay alive in the background while the player reads through it
             Transfers.sync(context, true)
+            watch(context.applicationContext)
             context.startActivity(Intent.createChooser(view, name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             null
         } catch (e: android.content.ActivityNotFoundException) {

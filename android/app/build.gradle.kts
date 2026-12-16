@@ -12,8 +12,8 @@ android {
         applicationId = "de.lolle.mpfm"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.9.10"
+        versionCode = 8
+        versionName = "0.9.11"
         ndk { abiFilters += listOf("x86_64", "arm64-v8a") }
     }
 

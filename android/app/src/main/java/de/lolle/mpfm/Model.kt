@@ -689,7 +689,8 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
             if (autoClear) nat("clear_finished")
             tasks.filter { it.state == "failed" && it.id !in waiting }.forEach { toast("${it.title} failed: " + errorText(nat("result", it.id))) }
         }
-        if (tasks.none { it.active } && xfers.none { it.active } && !StreamProvider.busy()) Transfers.sync(context, false)
+        Transfers.working = tasks.any { it.active } || xfers.any { it.active }
+        if (!Transfers.working && !StreamProvider.busy()) Transfers.sync(context, false)
     }
 
     // ---- free space and status ---------------------------------------------------------------------------
