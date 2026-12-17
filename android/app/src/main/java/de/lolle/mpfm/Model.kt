@@ -256,8 +256,14 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     private fun reloadSmb(t: TabState) {
         val dir = t.dir.path
         t.loading = true
+        // a restored tab or a bookmark: log in with the saved server first
+        val host = Smb.split(dir).first
+        val saved = servers.firstOrNull { it.host.equals(host, true) }
         Thread {
-            val r = runCatching { Smb.list(dir) }
+            val r = runCatching {
+                saved?.let { s -> Smb.ensure(s)?.let { throw java.io.IOException(it) } }
+                Smb.list(dir)
+            }
             ui.post {
                 if (t.dir.path != dir) return@post
                 t.loading = false
@@ -716,7 +722,13 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     }.toTypedArray()
 
     private var restoring = false
-    fun saveSession() { if (!restoring && allPanes.all { it.tabs.isNotEmpty() }) nat("session_save", *stateArgs()) }
+    /** Which pane pair and which of its panes had the focus. */
+    private val focusPrefs get() = context.getSharedPreferences("focus", Context.MODE_PRIVATE)
+    fun saveSession() {
+        if (restoring || allPanes.any { it.tabs.isEmpty() }) return
+        nat("session_save", *stateArgs())
+        focusPrefs.edit().putInt("pair", pairIndex).putInt("pane", focus).apply()
+    }
 
     private fun applySession(text: String): Boolean {
         val lines = text.lines().filter { it.isNotEmpty() }.map { it.split('\t') }.filter { it.size >= 4 }
@@ -731,7 +743,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
                 val mine = lines.filter { it[0] == (if (i == 0) "L" else "R") + k }
                 p.tabs.clear()
                 mine.forEach { f ->
-                    val dir = File(f[2]).takeIf { it.isDirectory && inVolume(it) } ?: root
+                    val dir = File(f[2]).takeIf { Smb.isSmb(it.path) || (it.isDirectory && inVolume(it)) } ?: root
                     newTab(p, dir, f[3])
                 }
                 if (p.tabs.isEmpty()) newTab(p, root)
@@ -745,10 +757,17 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
 
     fun restoreSession() {
         scanVolumes()
+        // read before restoring the tabs, which saves the session again
+        val pair = focusPrefs.getInt("pair", 0)
+        val pane = focusPrefs.getInt("pane", 0)
         if (!(restore && applySession(nat("session_load", root.path)))) {
             restoring = true
             panes.forEach { p -> p.tabs.clear(); newTab(p, root) }
             restoring = false
+        }
+        if (restore) {
+            pairIndex = pair.coerceIn(0, pairs.lastIndex)
+            focus = pane.coerceIn(0, 1)
         }
     }
 

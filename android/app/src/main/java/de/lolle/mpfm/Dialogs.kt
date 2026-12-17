@@ -265,7 +265,7 @@ fun SessionsDialog(c: Controller, onClose: () -> Unit) {
 fun AboutDialog(c: Controller, onClose: () -> Unit) {
     val lines = remember {
         fun asset(n: String) = c.context.assets.open(n).bufferedReader().use { it.readText() }
-        ("Multipane File Manager 0.9.11 (MIT licence)\n\n" + asset("LICENSE") + "\n\n" + asset("THIRD_PARTY_NOTICES.md")).lines()
+        ("Multipane File Manager 0.9.12 (MIT licence)\n\n" + asset("LICENSE") + "\n\n" + asset("THIRD_PARTY_NOTICES.md")).lines()
     }
     AlertDialog(
         onDismissRequest = onClose,

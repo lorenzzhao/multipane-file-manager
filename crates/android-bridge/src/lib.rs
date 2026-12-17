@@ -134,6 +134,12 @@ fn session_lines(s: &Session) -> String {
     s.pairs.iter().enumerate().flat_map(|(i, pair)| [pane_state_lines(&format!("L{i}"), &pair.left), pane_state_lines(&format!("R{i}"), &pair.right)]).collect::<Vec<_>>().join("\n")
 }
 
+/// A folder a saved tab may come back to: an existing one, or a network folder (the app's
+/// `/smb/host/share` paths), which is connected to when the tab is shown.
+fn is_restorable(d: &str) -> bool {
+    d.starts_with("/smb/") || Path::new(d).is_dir()
+}
+
 fn session_from_args(a: &[String]) -> Session {
     // a: per pair leftCurrent, leftTabs, leftSorts, rightCurrent, rightTabs, rightSorts
     let get = |i: usize| a.get(i).map_or("", |s| s.as_str());
@@ -626,7 +632,7 @@ impl Engine {
             // session_load home -> lines "L|R TAB current TAB path TAB sort"
             "session_load" => {
                 let Some(s) = Session::default_path().and_then(|p| Session::load(&p)) else { return String::new() };
-                session_lines(&s.sanitized(arg(0), |d| Path::new(d).is_dir()))
+                session_lines(&s.sanitized(arg(0), is_restorable))
             }
             "sessions_list" => Sessions::default_path().map(|p| Sessions::load(&p)).unwrap_or_default().sessions.iter().map(|s| clean(&s.name)).collect::<Vec<_>>().join("\n"),
             // sessions op(put|get|remove|rename) name [args...]
@@ -640,7 +646,7 @@ impl Engine {
                         }
                     }
                     "get" => {
-                        return all.get(arg(1)).map(|s| session_lines(&s.sanitized(arg(2), |d| Path::new(d).is_dir()))).unwrap_or_default();
+                        return all.get(arg(1)).map(|s| session_lines(&s.sanitized(arg(2), is_restorable))).unwrap_or_default();
                     }
                     "remove" => all.remove(arg(1)),
                     "rename" => {

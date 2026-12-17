@@ -243,3 +243,9 @@ fn settings_bookmarks_and_sessions_live_in_the_injected_folders() {
     assert_eq!(call(&mut e, "sessions_list", &[]), "");
     let _ = std::fs::remove_dir_all(base);
 }
+
+#[test]
+fn network_tabs_survive_a_restore() {
+    assert!(crate::is_restorable("/smb/nas.invalid/share/dir"));
+    assert!(!crate::is_restorable("/no/such/folder"));
+}
