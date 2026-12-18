@@ -310,6 +310,8 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                 TextButton(onClick = { c.focus = index; c.newTab(pane) }, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "New tab" }) { Text("+") }
             }
         }
+        SortBtn("🕘", "Sort by date", t.sort == 2, t.desc) { c.focus = index; c.toggleSort(t, 2) }
+        SortBtn("📏", "Sort by size", t.sort == 1, t.desc) { c.focus = index; c.toggleSort(t, 1) }
         Box {
             NavBtn("⋮", "Pane menu", true) { c.focus = index; pmenu = true }
             DropdownMenu(pmenu, { pmenu = false }) {
@@ -399,10 +401,14 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (t.thumbs && !e.folder) Thumb(File(t.dir, e.name), 40)
-                    Text(
-                        (if (e.folder) "📁 " else "📄 ") + e.name + if (e.folder) "" else "   ${nat("size_text", e.size)}",
-                        Modifier.weight(1f), maxLines = 1,
-                    )
+                    Column(Modifier.weight(1f)) {
+                        Text((if (e.folder) "📁 " else "📄 ") + e.name, maxLines = 1)
+                        val sub = listOfNotNull(
+                            if (e.folder) null else nat("size_text", e.size),
+                            if (e.modified > 0) java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT).format(java.util.Date(e.modified * 1000)) else null,
+                        ).joinToString("  ·  ")
+                        if (sub.isNotEmpty()) Text(sub, maxLines = 1, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
                     if (ctx == e.name) EntryMenu(c, index, e, { ctx = null }, show)
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
@@ -629,6 +635,22 @@ fun TabItem(text: String, selected: Boolean, paneFocused: Boolean, canClose: Boo
         if (selected && canClose) Box(Modifier.size(36.dp).clickable(onClick = onClose).semantics { contentDescription = "Close tab" }, contentAlignment = Alignment.Center) {
             Text("✕", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
         }
+    }
+}
+
+/** Header button that sorts by one column: a tap selects it, a further tap flips the direction; the arrow shows the active order. */
+@Composable
+fun SortBtn(icon: String, description: String, active: Boolean, desc: Boolean, onClick: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        Modifier.height(48.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
+            .background(if (active) cs.primaryContainer else Color.Transparent)
+            .clickable(onClick = onClick).padding(horizontal = 5.dp)
+            .semantics { contentDescription = description + if (active) (if (desc) ", descending" else ", ascending") else "" },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(icon, style = MaterialTheme.typography.bodyMedium)
+        if (active) Text(if (desc) "▼" else "▲", style = MaterialTheme.typography.labelSmall)
     }
 }
 

@@ -283,6 +283,13 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         }.start()
     }
 
+    /** Header sort buttons: sorts by `column` (newest or largest first); tapping it again flips the direction. */
+    fun toggleSort(t: TabState, column: Int) {
+        if (t.sort == column) t.desc = !t.desc else { t.sort = column; t.desc = true }
+        reload(t)
+        saveSession()
+    }
+
     fun reload(t: TabState) {
         if (t.search != null) { // keep the hits that still exist (after delete, move or rename)
             t.entries = t.entries.filter { File(t.dir, it.name).exists() }
@@ -390,7 +397,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         val hits = lines.drop(1).filter { it.isNotEmpty() }
         if (hits.isNotEmpty()) {
             val prefix = s.root.path.trimEnd('/') + "/"
-            t.entries = t.entries + hits.map { p -> val f = File(p); Entry(p.removePrefix(prefix), f.isDirectory, f.length(), f.lastModified()) }
+            t.entries = t.entries + hits.map { p -> val f = File(p); Entry(p.removePrefix(prefix), f.isDirectory, f.length(), f.lastModified() / 1000) }
             s.seen += hits.size
         }
         s.state = lines[0]
