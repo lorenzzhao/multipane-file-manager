@@ -397,6 +397,8 @@ mod tests {
         assert_eq!(super::smb_share_uri("smb://nas", "my share"), "smb://nas/my%20share");
     }
 
+    // GVfs mounts exist on Linux only, and a folder name with ':' is not valid on Windows.
+    #[cfg(unix)]
     #[test]
     fn smb_address_finds_a_mount_folder_with_user_and_other_case() {
         let dir = std::env::temp_dir().join(format!("mpfm-gvfs-{}", std::process::id()));
