@@ -207,8 +207,8 @@ scripts/headless.sh [command ...]             # the self-test (or any command) w
 
 ## Packaging
 
-Release files: a Linux `tar.gz` and `.deb` (they use the GTK of the system) and a Windows `zip` (bundles GTK and its
-libraries). How they are built: `packaging/README.md`. Every package carries `LICENSE` and a generated
+Release files: a Linux `tar.gz` and `.deb` (they use the GTK of the system) a Windows `zip` (bundles GTK and its
+libraries) and a debug-signed Android `apk` (install it on your own devices only). How they are built: `packaging/README.md`. Every package carries `LICENSE` and a generated
 `THIRD_PARTY_NOTICES.md` for the exact dependencies of that build.
 
 ## License
