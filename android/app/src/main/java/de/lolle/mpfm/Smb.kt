@@ -79,9 +79,9 @@ object Smb {
         null
     } catch (e: Exception) { friendly(e) }
 
-    /** Blocking: connects with `saved` unless the host is connected already. Returns an error text or null. */
+    /** Blocking: connects with `saved` unless the host is connected already (`force` reconnects anyway, for a connection that went stale). Returns an error text or null. */
     @Synchronized
-    fun ensure(saved: SmbLogin): String? = if (isConnected(saved.host)) null else connect(saved)
+    fun ensure(saved: SmbLogin, force: Boolean = false): String? = if (!force && isConnected(saved.host)) null else connect(saved)
 
     private fun listShares(host: String): List<Entry> {
         val conn = conns[host.lowercase()]?.takeIf { it.connection.isConnected } ?: throw java.io.IOException("Not connected to $host")

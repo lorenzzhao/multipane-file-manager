@@ -79,8 +79,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        controller?.visible = true
+    }
+
     override fun onStop() {
         super.onStop()
+        controller?.visible = false
         controller?.saveSession()
     }
 }
@@ -371,10 +377,10 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
         if (t.filterOpen) {
             OutlinedTextField(t.filter, { t.filter = it }, singleLine = true, label = { Text("Filter") }, modifier = Modifier.fillMaxWidth())
         }
-        t.error?.let { Text(it, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(6.dp)) }
+        t.error?.let { Text(it + if (c.isSmb(t)) " – tap to retry" else "", color = MaterialTheme.colorScheme.error, modifier = Modifier.fillMaxWidth().clickable(enabled = c.isSmb(t)) { c.focus = index; c.retrySmb(t) }.padding(6.dp)) }
         // list
         val listState = rememberLazyListState()
-        Box(Modifier.weight(1f)) {
+        Box(Modifier.weight(1f).then(if (t.error != null && c.isSmb(t)) Modifier.clickable { c.focus = index; c.retrySmb(t) } else Modifier)) {
         LazyColumn(Modifier.fillMaxSize(), state = listState) {
             if (c.canGoUp(t)) item {
                 Text("📁 ..", Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable { c.focus = index; c.up(t) }.padding(12.dp))

@@ -145,6 +145,25 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         saveSession()
     }
     private val ui = android.os.Handler(android.os.Looper.getMainLooper())
+    /** False while the app is in the background: no automatic retries then. */
+    var visible = true
+
+    /** A network tab that failed to load: reconnects and reloads it (a tap, the timer or a new network). */
+    fun retrySmb(t: TabState) {
+        if (isSmb(t) && t.error != null && !t.loading) reloadSmb(t, force = true)
+    }
+    private fun retryAllSmb() = allPanes.forEach { p -> p.tabs.forEach { retrySmb(it) } }
+    private val retryTimer = object : Runnable {
+        override fun run() { if (visible) retryAllSmb(); ui.postDelayed(this, 20_000) }
+    }
+    init {
+        ui.postDelayed(retryTimer, 20_000)
+        runCatching {
+            context.getSystemService(android.net.ConnectivityManager::class.java).registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) { ui.post { if (visible) retryAllSmb() } }
+            })
+        }
+    }
     /** Set while the connect dialog is open: the address typed (or empty) and the tab that will show the share. */
     var smbAsk by mutableStateOf<SmbAddress?>(null)
     var smbTab: TabState? = null
@@ -253,7 +272,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         pane.current = nat("cycle", pane.current, step, pane.tabs.size).toIntOrNull() ?: 0
     }
 
-    private fun reloadSmb(t: TabState) {
+    private fun reloadSmb(t: TabState, force: Boolean = false) {
         val dir = t.dir.path
         t.loading = true
         // a restored tab or a bookmark: log in with the saved server first
@@ -261,7 +280,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         val saved = servers.firstOrNull { it.host.equals(host, true) }
         Thread {
             val r = runCatching {
-                saved?.let { s -> Smb.ensure(s)?.let { throw java.io.IOException(it) } }
+                saved?.let { s -> Smb.ensure(s, force)?.let { throw java.io.IOException(it) } }
                 Smb.list(dir)
             }
             ui.post {
