@@ -185,6 +185,7 @@ MPFM_SELFTEST=1 cargo run -p app-gtk          # scripted scenario on the real GT
 MPFM_STRESS=2500:42 cargo run -p app-gtk      # randomized "monkey" run: 2500 steps, seed 42
 MPFM_SCREENSHOT=/some/folder cargo run -p app-gtk   # render the window and dialogs to PNG
 scripts/headless.sh [command ...]             # the self-test (or any command) without touching the desktop
+scripts/check_traceability.sh                   # every requirement has a row, every named test exists
 ```
 
 - `scripts/headless.sh` runs GTK on a private Broadway display with a private
@@ -207,7 +208,7 @@ scripts/headless.sh [command ...]             # the self-test (or any command) w
 
 ## Packaging
 
-Release files: a Linux `tar.gz` and `.deb` (they use the GTK of the system) a Windows `zip` (bundles GTK and its
+Release files: a Linux `tar.gz` and `.deb` (they use the GTK of the system), a Windows `zip` (bundles GTK and its
 libraries) and a debug-signed Android `apk` (install it on your own devices only). How they are built: `packaging/README.md`. Every package carries `LICENSE` and a generated
 `THIRD_PARTY_NOTICES.md` for the exact dependencies of that build.
 

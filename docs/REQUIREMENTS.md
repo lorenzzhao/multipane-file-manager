@@ -5,8 +5,21 @@ Structure: **Part 1** holds the requirements common to all platforms. **Part 2**
 (`core-config`, `core-ops`, `core-tools`, `core-app`); each platform has its own front end
 (`app-gtk` for Linux, `android/` with the `android-bridge` crate for Android).
 
-Wording: **shall** = required, **should** = wanted. Status: ✔ implemented and checked, ◇ implemented but not yet exercised on a device (its core logic is unit-tested), ◐ partly, ○ planned, – not applicable.
-Linux: checked with `cargo test --workspace` (196 tests) and the 190-check headless self-test on 2026-12-15. Android: checked on the x86_64 emulator and with the bridge tests (branch `feature/android`); nothing has run on a real phone yet.
+Wording: **shall** = required, **should** = wanted. Status: ✔ implemented and checked, ◇ implemented but not yet exercised on a device (its core logic is unit-tested), ◐ partly, ○ planned, – not applicable. `(?)` = reverse-engineered from the code and not yet verified.
+Checked on 2026-12-20: `cargo test --workspace` (198 tests) and the headless self-test (192 checks) on Linux; the Android bridge tests (11) and the x86_64 emulator for Android. Nothing has run on a real phone and nothing on real Windows hardware yet.
+
+**Rule (see `personal-ai/development/DEVELOPMENT.md`):** this file is the source of truth. A change to the software starts with a change here; tests are written from the requirements; Part 5 says which test covers which requirement and `scripts/check_traceability.sh` checks that the tests named there exist.
+
+## Environment (part of the requirements)
+| Item | Requirement |
+|---|---|
+| Linux | Ubuntu 24.04 LTS or newer and Debian releases with glibc 2.39+ and GTK 4.12+ (the `.deb` depends on `libgtk-4-1 (>= 4.12.0)` and `libc6 (>= 2.39)`); x86_64. Developed and tested on Ubuntu 26.04. GVfs (`gvfs-backends`, `gvfs-fuse`) for network locations and MTP. |
+| Windows | Windows 10 or 11, x86_64 (?). The zip bundles GTK 4 and its libraries from MSYS2 UCRT64; nothing is installed. |
+| Android | Android 8.0 (API 26) or newer, compile and target SDK 36; ABIs `arm64-v8a` and `x86_64`. Tested on the emulator image *Medium Phone API 36.1* (x86_64). |
+| Rust | Edition 2021, MSRV 1.85 (`rust-version`), built with the stable toolchain (1.100 on the development machine). |
+| Android toolchain | Android Gradle Plugin 8.11.1, Gradle 8.14.3, Kotlin 2.2.0, JVM target 17, Compose BOM 2025.07.00, NDK 30 with `cargo-ndk` 4.x. |
+| Key dependencies | `gtk4` 0.9 (feature `v4_12`), `zip` 2, `sevenz-rust` 0.6, `jni` 0.21 (Android); Android: SMBJ 0.14.0, rapid7 `dcerpc` 0.12.0, Bouncy Castle `bcprov` 1.80. All permissive licences; the complete lists are generated into `THIRD_PARTY_NOTICES.md` (`packaging/gen_notices.py`). |
+| Hardware | No special hardware. Phones and tablets with a touch screen for Android; for the desktop a pointing device and keyboard. |
 
 ## Part 1 – Common requirements (all platforms)
 
@@ -32,6 +45,7 @@ Linux: checked with `cargo test --workspace` (196 tests) and the 190-check headl
 | CR-13 | A status line shall show item count, selection size and free space. | ✔ | ✔ |
 | CR-14 | Empty or unreadable folders shall explain themselves. | ✔ | ✔ |
 | CR-15 | Photos: optional thumbnails and a preview area. | ✔ | ◇ |
+| CR-16 | The sort order (column and direction) belongs to the **tab**, not to the folder and not to the app: it stays when the tab opens another folder, is copied by *duplicate/reopen tab*, and is saved with the session. A new tab starts with name ascending. | ✔ | ✔ |
 
 ### 1.3 File operations
 | ID | Requirement | Linux | Android |
@@ -77,6 +91,7 @@ Linux: checked with `cargo test --workspace` (196 tests) and the 190-check headl
 | CR-66 | The program shall be free software under the MIT licence; third-party licence notices shall ship with every distributed artifact. | ✔ | ✔ |
 | CR-67 | No passwords or secrets shall be stored in settings, logs or addresses. | ✔ | ✔ |
 | CR-68 | **Menu structure:** every command appears in exactly one menu, grouped by what it acts on: *global* (whole app: find, compare, servers, bookmark manager, sessions, settings, add/close pair), *pane* (preview area, task queue, recent folders, reopen closed tab, tab caption style), *tab* (the folder shown: select all/none, new folder, sort, hidden files, thumbnails, filter) and a *context menu* for the selected entries (copy, move, delete, rename, view, share, archives, checksums). Commands that have an obvious control elsewhere (new tab, switching tabs, editing the address, select-all button) need no menu entry. | ◐ menu bar by function | ✔ |
+| CR-69 | **Releases:** a release is built from `main` only and tagged `vX.Y.Z`; the workspace version (`Cargo.toml`) and the Android `versionName` carry the same number at release time. Artifacts: Linux `tar.gz` and `.deb`, Windows `zip` (built by the workflow `windows-package`), Android debug APK, and `SHA256SUMS.txt`. Every artifact carries `LICENSE` and the generated `THIRD_PARTY_NOTICES.md`; none contains a build-machine path or personal data; the tests pass before it is built. A licence review of the released commit precedes publishing. | ✔ (Windows and Android artifacts not tried on real devices) | ✔ |
 
 ## Part 2 – Linux extension (`app-gtk`)
 
@@ -96,8 +111,11 @@ Linux: checked with `cargo test --workspace` (196 tests) and the 190-check headl
 | LX-12 | The system icon theme, dark mode, input methods and accessibility of GTK shall be used. | ✔ |
 | LX-13 | Settings live in `~/.config/multipane-file-manager/` (`settings.toml`, `bookmarks.toml`, `session.toml`, `sessions.toml`). | ✔ |
 | LX-14 | A headless self-test (`scripts/headless.sh`, Broadway, private D-Bus and folders) shall exercise the real widgets without opening a window on the user's desktop; it shall pass before every commit and release. | ✔ |
-| LX-15 | Windows support (OLE drag and drop out of archive views) is optional and kept in `app-gtk`. | ◐ |
+| LX-15 | Windows support lives in `app-gtk` behind `cfg(windows)`; see Part 4. | ◐ |
 | LX-16 | Releases and `.deb` packages are built from `main` only, with `--remap-path-prefix` so no home path ends up in the binary. | ✔ |
+| LX-17 | Opening a folder on a network share (a favorite, a typed `smb://` address or a saved path under the GVfs mount folder) shall mount the share first when it is not mounted, and then show the folder; the user is told while it connects. A mount that fails shows the reason instead of "No such folder". | ✔ |
+| LX-18 | Server addresses may contain spaces (in share or folder names, typed or pasted); they are encoded for GVfs and shown readable. | ✔ |
+| LX-19 | **Tabs of filtered or search state:** a search tab is blue with the caption "search: <folder>", a tab with an active filter is green with the prefix "filter: "; both colours are opaque and readable in light and dark themes. (Also CR-12, CR-40.) | ✔ |
 
 ## Part 3 – Android extension (`android/`, `android-bridge`)
 
@@ -105,14 +123,14 @@ Linux: checked with `cargo test --workspace` (196 tests) and the 190-check headl
 |---|---|---|
 | AN-1 | The front end is Kotlin with Jetpack Compose; it calls the Rust core through the JNI crate `android-bridge` (text-based interface, no generated bindings). Minimum Android 8.0 (API 26); ABIs arm64-v8a and x86_64. | ✔ |
 | AN-2 | **Storage access:** the app shall browse shared storage with plain paths via the all-files permission (`MANAGE_EXTERNAL_STORAGE`). Without it, the app shall explain why and open the system settings page; it re-checks when it returns. | ✔ |
-| AN-3 | The app shall not need the network or any other permission. | ✔ |
+| AN-3 | **Permissions** are limited to what the features need: all-files access (AN-2), `INTERNET` and `ACCESS_NETWORK_STATE` (SMB, AN-12, AN-29), `FOREGROUND_SERVICE` with type data-sync (long jobs and streaming, AN-10, AN-24, AN-30), and `REQUEST_INSTALL_PACKAGES` (AN-26). The app shall **not** request the notification permission (AN-31). | ✔ |
 | AN-4 | **Layout:** two panes per pair. In landscape they sit side by side, in portrait one above the other. Rotation shall keep all pane state (folders, selection). | ✔ |
 | AN-5 | **Focus ratio:** on phones (shortest screen side under 600 dp) the focused pane shall automatically get the bigger part of the space (68 %), the other the rest; changing the focus animates the change. Larger screens keep 50 : 50. | ✔ |
 | AN-6 | The focused pane shall be marked (accent frame and filled path bar). | ✔ |
 | AN-7 | **Touch operation:** a tap opens a folder; a long-press starts the selection; while a selection exists, a tap toggles items. Copy, Move and Delete work on the selection. | ✔ |
 | AN-8 | The source of an operation is the pane that holds the selection (the focused one if both do); the target is the other pane's folder, so the target can be navigated without losing the selection. | ✔ |
 | AN-9 | The system back gesture shall go to the parent folder of the focused pane before it leaves the app. | ✔ |
-| AN-10 | Operations shall run in the core task queue with a progress bar and shall survive rotation. Long jobs should keep running while the app is in the background (foreground service). | ◇ (foreground service built and started; not observed on a phone) |
+| AN-10 | Operations shall run in the core task queue with a progress bar and shall survive rotation. Long jobs should keep running while the app is in the background (foreground service, no notification: AN-31). | ◇ (foreground service built and started; not observed on a phone) |
 | AN-11 | There is no trash on Android: Delete is permanent and always asks first. (`core-ops` is built without the `trash` feature.) | ✔ |
 | AN-12 | GVfs, SFTP/FTP mounts, MTP, drag and drop to other apps and a file clipboard are not part of the first version. **SMB (Samba)** is built in through SMBJ: `smb://host[/share/path]` in the address line, or "Connect to server…", opens the login dialog for an unknown server; the server's shares then appear as folders. Servers are kept in a manageable list (Servers…, with the password encrypted by the Android Keystore), so a saved server opens without asking. Browse, open, copy, move, delete, rename and new folder work (videos and music are not downloaded first: the player reads them from the server while it plays), but not the shared tools (find, checksums, archives) on network folders. | ◇ |
 | AN-13 | Opening a file shall hand it to the matching app through the system (`ACTION_VIEW` via a content URI). Sharing files should use the system share sheet. | ✔ open (system chooser appeared); ◇ share |
@@ -131,6 +149,136 @@ Linux: checked with `cargo test --workspace` (196 tests) and the 190-check headl
 | AN-26 | Opening an `.apk` hands it to the system installer (needs the "Install unknown apps" permission, which the app asks for); photos honour their EXIF rotation. | ✔ |
 | AN-27 | **Storage level:** the address line starts with a 💾 crumb one level above the volumes. The first volume crumb (e.g. "SD card") opens that volume's root; going up from a volume root, or tapping 💾, shows the list of file systems (volumes and saved servers) in the tab. | ✔ |
 | AN-28 | **Pane pairs (CR-9):** a swipe left/right switches the pair; a small marker at the left/right screen edge shows that another pair lies on that side. The global menu has *Add pane pair on the left / right* (a copy of the current folders) and *Close this pane pair*. The session stores all pairs (`L0`/`R0`, `L1`/`R1` … lines in the bridge). Tabs are drawn as rounded tabs; the selected one shares its colour with the address line. | ✔ |
+| AN-29 | **Unreachable network folder:** when a network tab cannot load (server off, no network, wrong name) it shows the reason in red. A tap on the message or anywhere on the empty list reconnects with the saved login and reloads the tab. While the app is visible, such a tab also retries by itself when the device gets a network (Wi-Fi/mobile connection becomes available) and every 20 seconds; as soon as the server answers the list appears. A retry never starts while the tab is still loading. Logs in with the saved server, so no dialog opens. | ◇ |
+| AN-30 | **Streaming:** a video or music file on a network folder is not downloaded before it opens; the player (any app chosen through the system) reads it from the server while it plays, through a content provider that is not exported and grants access only to the chosen app. The background service that keeps the process alive ends by itself after playback (no longer than 15 s after the player closes the file, 10 min when it never reads, 2 min when it never opens it). | ◇ (checked on the emulator with a local file; not with a real SMB server) |
+| AN-31 | **No notification:** the app shall not ask for the notification permission and shall show no notification of its own. On Android 13 and newer the system then shows none for the background service; on older versions Android shows its own mandatory entry for a foreground service while it runs. | ✔ (emulator, Android 16) |
+| AN-32 | **Restore after a restart:** the session restores all tabs including network tabs (`/smb/host/share/folder`, kept even though they are not a folder on disk), the pane pair that was shown and the pane that had the focus. A restored network tab, a bookmark or a history entry on a saved server logs in with the saved login before it lists, so "Not connected to <host>" does not appear for a saved server. | ✔ restore (emulator, bridge test `network_tabs_survive_a_restore`); ◇ login to a real server |
+| AN-33 | **Item lines:** each entry shows its name, and below it a subtitle with size (files only) and modification date and time in the device's format; no columns. Entries without a date show only the size. | ✔ (emulator) |
+| AN-34 | **Sort buttons (CR-10, CR-16):** two icon buttons at the right of the tab line sort the current tab by date and by size. The first tap on a button selects that column, descending (newest or largest first); each further tap flips the direction. The active button is highlighted and shows ▼ or ▲. Sorting by name stays in the tab menu. The choice is saved with the session. | ✔ select; ◇ flip (not seen on screen) |
+
+## Part 4 – Windows extension (`app-gtk` on Windows)
+
+| ID | Requirement | Status |
+|---|---|---|
+| WN-1 | The app runs on Windows 10/11 x86_64 as `bin\mpfm.exe` from a portable zip that bundles GTK 4 and its libraries (MSYS2 UCRT64 builds) with `share/` next to `bin/`; no installer; the app writes only to the user's `%APPDATA%` and `%LOCALAPPDATA%` (WN-2). | ◇ (built in CI; not run on real Windows hardware) |
+| WN-2 | Settings, bookmarks and sessions live in `%APPDATA%\multipane-file-manager`; temporary archive views in `%LOCALAPPDATA%` (`core-config`). | ◇ (unit-tested path rules) |
+| WN-3 | Drives and UNC paths (`\\server\share`) are addressable in the address bar; long paths get the `\\?\` prefix for listing; SFTP/SMB through GVfs is not available. | ◇ |
+| WN-4 | Delete moves to the Recycle Bin; symbolic links inside folders are skipped when copying (creating them needs privileges). | ◇ |
+| WN-5 | Dragging files out of mpfm into a browser or Explorer starts a native OLE drag (system cursor, no drag image); `MPFM_GTK_DRAG=1` restores the GTK drag. Dropping entries of a ZIP shown in Explorer extracts them to a temporary folder and moves them into the pane under the pointer; old extraction folders are swept (`vdrop.rs`). | ◇ |
+| WN-6 | The package carries `LICENSE`, `THIRD_PARTY_NOTICES.md`, a `licenses/` folder per bundled library package and `SOURCE_OFFER.txt` (written offer for the LGPL/GPL libraries). The build stops when the contact for the offer is missing or a bundled package's licence needs a decision (`packaging/windows/license_gate.py`). | ✔ (gate); ◇ package contents on a clean machine |
+| WN-7 | The binary is unsigned (SmartScreen may warn); the build runs in CI (`.github/workflows/windows.yml`, manual start) and the portable crates' tests run there first. Tests that need Linux-only features are restricted to Unix. | ✔ |
+
+## Part 5 – Traceability
+How each requirement is verified. `t:name` is a Rust test (`#[test] fn name`, anywhere in `crates/`), `s:"text"` is a check of the headless self-test (`crates/app-gtk/src/selftest.rs`, run by `scripts/headless.sh`), `m:text` is a manual or emulator check that no automated test covers. `scripts/check_traceability.sh` fails when a named test does not exist or a requirement of this file has no row here. Where the tests were written after the code (most of them), this table was derived from the tests; new work starts from the requirement and its row.
+
+| ID | Verified by |
+|---|---|
+| CR-1 | s:"copy/move/compare use the other pane of the same pair" |
+| CR-2 | s:"the focused pane (and only it) gets the active frame"; s:"a click in an unfocused pane moves the focus into it" |
+| CR-3 | s:"the first row of a folder is .."; s:"activating .. goes one level up" |
+| CR-4 | t:back_and_forward_walk_the_list; t:a_new_place_drops_the_forward_places_and_repeats_are_ignored; t:the_oldest_place_is_dropped_beyond_the_limit; s:"Back returns to the previous folder"; t:history_closed_tabs_and_tab_rules |
+| CR-5 | t:the_newest_closed_tab_comes_back_first_and_old_ones_are_dropped; t:the_last_tab_is_never_closed; t:cycling_wraps_around_in_both_directions |
+| CR-6 | t:session_round_trip_and_sanitizing; t:restore_session_flag_defaults_on; s:"a saved layout (pairs, tabs, current tab, sort order, thumbnails, preview) is rebuilt exactly"; t:settings_bookmarks_and_sessions_live_in_the_injected_folders |
+| CR-7 | t:pair_bookmarks_and_sessions_round_trip; s:"a saved session appears in the Session menu"; s:"loading a session restores its tabs" |
+| CR-8 | s:"a deleted file disappears"; s:"a file that arrives by rename shows up quickly"; s:"the size of a file that is still being written is updated" |
+| CR-9 | s:"Ctrl+N adds a pair (4 panes)"; s:"the last pair cannot be closed"; s:"opening a pane pair in new tabs adds one tab to each pane"; m:Android pair swipe on the emulator |
+| CR-10 | t:folders_stay_first_in_both_directions; t:columns_order_by_name_size_and_time_with_the_name_as_tie_break; t:the_sort_key_round_trips; s:"size descending puts the largest file first after the folders"; t:listing_sorts_hides_and_encodes |
+| CR-11 | s:"show hidden files adds .hidden"; t:hidden_files_are_opt_in |
+| CR-12 | s:"quick filter 'a.t' leaves only A.txt"; s:"clearing the filter restores the listing"; m:green "filter: " tab on the emulator and in a Broadway screenshot |
+| CR-13 | t:the_status_line_names_items_selection_and_free_space; s:"the status line counts the selection"; t:status_text_and_delete_prompt |
+| CR-14 | s:"an empty folder explains itself" |
+| CR-15 | s:"selecting a photo shows it in the preview"; s:"the row of a photo shows its thumbnail" |
+| CR-16 | t:the_sort_key_round_trips; s:"a saved layout (pairs, tabs, current tab, sort order, thumbnails, preview) is rebuilt exactly"; t:history_closed_tabs_and_tab_rules |
+| CR-20 | t:copies_file_and_reports_progress; t:move_renames_and_removes_source; t:delete_removes_trees_without_following_links; t:mkdir_and_rename_validate_names; t:copy_with_each_conflict_policy_and_verify |
+| CR-21 | t:cancel_mid_copy_removes_partial_file; s:"background copy (verified) creates the file" |
+| CR-22 | t:tasks_run_one_after_another; t:cancelling_drops_a_waiting_task_and_asks_a_running_one; s:"the first task runs, the next ones wait" |
+| CR-23 | t:conflict_skip_keeps_existing; t:conflict_overwrite_replaces; t:conflict_keep_both_numbers_the_copy; t:conflicts_are_the_names_that_exist_in_the_destination |
+| CR-24 | t:copy_preserves_modification_times_and_permissions |
+| CR-25 | t:verified_copy_succeeds_and_matches |
+| CR-26 | t:directory_into_itself_is_rejected; t:copying_a_folder_into_itself_is_refused_however_it_is_spelled; t:a_folder_is_inside_itself_and_its_children_only |
+| CR-27 | t:the_delete_question_lists_eight_names_and_counts_the_rest; s:"after confirming, the file on the share is deleted" |
+| CR-28 | t:cancelling_at_every_step_never_loses_or_corrupts_data_same_filesystem; t:move_with_skipped_conflict_keeps_source; t:write_errors_keep_the_original_and_leave_no_partial_files |
+| CR-29 | t:without_a_system_trash_the_error_is_clear |
+| CR-30 | t:names_with_separators_or_dots_only_are_rejected; t:renaming_handles_unchanged_invalid_and_non_utf8_names |
+| CR-40 | s:"Ctrl+S opens a search tab"; s:"searching names finds sub/inner.txt"; s:"an invalid regular expression shows an error and no hits"; s:"navigating turns the search tab into a normal tab"; t:finds_by_glob_and_substring; t:whole_word_and_regex_options; t:invalid_regex_is_reported_not_searched; t:hostile_patterns_run_in_linear_time |
+| CR-42 | t:sync_copies_missing_and_newer_but_never_deletes; t:finds_only_and_newer |
+| CR-43 | t:verify_reports_ok_mismatch_and_missing; t:parse_and_format_round_trip |
+| CR-44 | t:zip_round_trip; t:sevenz_round_trip_including_solid_archives; t:tar_and_tgz_extract_without_links; t:add_to_zip_appends_and_keeps_old_entries; t:zip_slip_entries_are_skipped; s:"Extract here puts the archive's content in a folder next to it" |
+| CR-45 | t:text_file_is_text; t:binary_file_is_hex; t:image_detection |
+| CR-46 | t:bookmarks_add_remove_and_recent_order; t:bookmarks_can_be_reordered; s:"a pane pair bookmark can be added"; s:"navigation is recorded in recent folders" |
+| CR-50 | t:saving_a_setting_creates_the_file_and_keeps_comments_and_tables; t:a_broken_settings_file_is_never_overwritten; t:empty_config_gives_defaults |
+| CR-51 | t:user_values_override_defaults_individually; s:"a changed setting is saved in settings.toml" |
+| CR-52 | t:injected_folders_replace_the_environment |
+| CR-60 | m:review of the crate boundaries (`core-*` have no toolkit dependency; `cargo tree`) |
+| CR-61 | m:`cargo ndk -t x86_64 -t arm64-v8a build -p android-bridge --release` |
+| CR-62 | t:every_action_is_in_the_table_once; t:the_sort_key_round_trips; t:tasks_run_one_after_another |
+| CR-63 | t:deep_tree_copy_scan_move_delete_on_a_worker_sized_stack; t:hostile_zip_entries_never_write_outside_the_destination; t:cancelling_at_every_step_never_loses_or_corrupts_data_across_filesystems; t:truncated_and_garbage_archives_fail_cleanly |
+| CR-64 | m:review of the tests (temporary folders only); the self-test runs on a private display, D-Bus and folders |
+| CR-65 | m:review of the UI texts |
+| CR-66 | m:`packaging/gen_notices.py` exits non-zero for a licence that needs review; licence review of each release |
+| CR-67 | m:review (Android passwords only encrypted with the Keystore; no secrets in the repository) |
+| CR-68 | t:every_action_is_in_the_table_once; s:"every action has a menu entry (GAction)" |
+| CR-69 | m:release checklist (tests, tag, packages, checksums, licence review, path scan of the binaries) |
+| LX-1 | m:`.deb` install and start on Ubuntu 26.04 |
+| LX-2 | s:"double click on a left/right sash restores 50:50"; s:"left/right divider starts in the middle" |
+| LX-3 | t:typing_keeps_only_command_shortcuts_and_function_keys; s:"Tab walks left, right, next pair left, right, wraps to first" |
+| LX-4 | s:"every action has a menu entry (GAction)" |
+| LX-5 | s:"Ctrl+L puts the focus into the address bar"; s:"Tab: a single match is completed with a slash"; t:single_match_and_common_prefix |
+| LX-6 | t:keys_pick_the_action; s:"Alt+drop copies"; s:"Shift+drop moves"; s:"Ctrl+drop asks first" |
+| LX-7 | t:gnome_format_says_copy_or_cut; t:uri_list_skips_comments_and_remote_locations |
+| LX-8 | s:"the file menu offers Cut, Copy, Paste and Rename"; t:trash_respects_cancel_before_touching_anything |
+| LX-9 | t:smb_address_maps_to_the_fuse_folder; t:gvfs_mounts_are_shown_as_uris; t:phones_and_cameras_are_mounted_like_servers |
+| LX-10 | s:"the favorites menu is wide enough to show its entries" |
+| LX-11 | t:expand_command_placeholders; t:user_actions_and_verify_flag_parse |
+| LX-12 | m:look in the light and dark theme |
+| LX-13 | t:user_folders_follow_the_platform_conventions |
+| LX-14 | s:"every action has a menu entry (GAction)" |
+| LX-15 | m:see WN-1 to WN-7 |
+| LX-16 | m:`strings` over the binary finds no home path |
+| LX-17 | t:a_saved_fuse_path_names_the_share_to_mount; m:live check against a real server (read-only) |
+| LX-18 | t:share_address_is_server_plus_name |
+| LX-19 | m:Broadway screenshot with the Yaru theme; s:"a tab shows only the folder name by default" |
+| AN-1 | t:listing_sorts_hides_and_encodes; m:APK builds and starts on the emulator |
+| AN-2 | m:emulator without and with the permission |
+| AN-3 | m:`aapt dump permissions` of the APK |
+| AN-4 | m:emulator rotation |
+| AN-5 | t:a_phone_gives_the_focused_pane_the_bigger_share |
+| AN-6 | m:emulator screenshot |
+| AN-7 | m:emulator |
+| AN-8 | m:emulator |
+| AN-9 | m:emulator |
+| AN-10 | m:emulator; not seen on a phone |
+| AN-11 | t:without_a_system_trash_the_error_is_clear; t:status_text_and_delete_prompt |
+| AN-12 | m:emulator against an unreachable host only; no SMB test server is available |
+| AN-13 | m:emulator (system chooser appeared) |
+| AN-14 | t:copy_with_each_conflict_policy_and_verify; t:mkdir_and_rename_validate_names |
+| AN-15 | t:settings_bookmarks_and_sessions_live_in_the_injected_folders |
+| AN-16 | t:find_checksums_compare_sync; t:zip_extract_and_browse |
+| AN-17 | m:emulator light/dark; TalkBack not tried |
+| AN-18 | m:review of the layout |
+| AN-19 | t:viewer |
+| AN-20 | m:About dialog on the emulator; packaging check |
+| AN-21 | m:emulator |
+| AN-22 | m:emulator |
+| AN-23 | m:emulator |
+| AN-24 | m:emulator |
+| AN-25 | m:emulator |
+| AN-26 | m:emulator |
+| AN-27 | m:emulator |
+| AN-28 | m:emulator swipe and edge markers |
+| AN-29 | m:emulator with an unreachable host (tap, timer, Wi-Fi off/on without a crash); recovery against a real server not tested |
+| AN-30 | m:emulator with a local file standing in for the server |
+| AN-31 | m:`dumpsys notification` shows none; `aapt` shows no notification permission |
+| AN-32 | t:network_tabs_survive_a_restore; m:emulator restart keeps the tab and the focused pane |
+| AN-33 | m:emulator screenshot |
+| AN-34 | m:emulator screenshot of the active button; the direction flip not yet seen |
+| WN-1 | m:CI build only |
+| WN-2 | t:user_folders_follow_the_platform_conventions |
+| WN-3 | t:windows_addresses_are_clickable_too; t:long_windows_paths_get_the_verbatim_prefix_for_listing; t:windows_separators_are_recognised_only_on_windows |
+| WN-4 | m:Windows hardware needed |
+| WN-5 | t:entry_names_stay_inside_the_folder; t:top_level_names_are_unique_and_ordered; t:only_old_extraction_folders_are_swept |
+| WN-6 | m:`packaging/windows/license_gate.py --selftest`; contents of the zip checked after each build |
+| WN-7 | m:the workflow run |
 
 ## Open points
 - Whether Android needs SMB/SFTP in a later version (Rust library) and whether `core-vfs` becomes the storage abstraction for it.
