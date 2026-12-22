@@ -32,18 +32,21 @@ sealed class Dlg {
 
 @Composable
 fun TextDialog(title: String, initial: String, label: String, onClose: () -> Unit, onOk: (String) -> String) {
-    var text by remember { mutableStateOf(initial) }
+    // The stem of a file name is preselected, so renaming keeps the extension.
+    val stem = initial.lastIndexOf('.').let { if (it > 0) it else initial.length }
+    var text by remember { mutableStateOf(androidx.compose.ui.text.input.TextFieldValue(initial, androidx.compose.ui.text.TextRange(0, stem))) }
     var error by remember { mutableStateOf("") }
     AlertDialog(
         onDismissRequest = onClose,
         title = { Text(title) },
         text = {
             Column {
-                OutlinedTextField(text, { text = it; error = "" }, label = { Text(label) }, singleLine = true)
+                // A long name wraps over up to six lines, so all of it is visible and the cursor can reach every part.
+                OutlinedTextField(text, { text = it.copy(text = it.text.replace("\n", "")); error = "" }, label = { Text(label) }, maxLines = 6)
                 if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
             }
         },
-        confirmButton = { TextButton(onClick = { error = onOk(text); if (error.isEmpty()) onClose() }) { Text("OK") } },
+        confirmButton = { TextButton(onClick = { error = onOk(text.text); if (error.isEmpty()) onClose() }) { Text("OK") } },
         dismissButton = { TextButton(onClick = onClose) { Text("Cancel") } },
     )
 }
@@ -122,18 +125,19 @@ fun TasksDialog(c: Controller, onClose: () -> Unit) {
 
 @Composable
 fun SettingsDialog(c: Controller, onAbout: () -> Unit, onClose: () -> Unit) {
-    @Composable fun row(label: String, key: String, on: Boolean) {
+    @Composable fun row(label: String, key: String, on: Boolean, set: (Boolean) -> Unit = { c.setSetting(key, it) }) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             Text(label, Modifier.weight(1f))
-            Switch(on, { c.setSetting(key, it) })
+            Switch(on, set)
         }
     }
     AlertDialog(
         onDismissRequest = onClose,
         title = { Text("Settings") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
                 row("Show hidden files", "show_hidden", c.showHidden)
+                row("Wrap long file names", "wrap_names", c.wrapNames, c::changeWrapNames)
                 row("Verify after copy (SHA-256)", "verify_after_copy", c.verify)
                 row("Restore folders and tabs at start", "restore_session", c.restore)
                 row("Remove finished tasks automatically", "auto_clear_finished", c.autoClear)
@@ -265,7 +269,7 @@ fun SessionsDialog(c: Controller, onClose: () -> Unit) {
 fun AboutDialog(c: Controller, onClose: () -> Unit) {
     val lines = remember {
         fun asset(n: String) = c.context.assets.open(n).bufferedReader().use { it.readText() }
-        ("Multipane File Manager 0.10.1 (MIT licence)\n\n" + asset("LICENSE") + "\n\n" + asset("THIRD_PARTY_NOTICES.md")).lines()
+        ("Multipane File Manager 0.10.3 (MIT licence)\n\n" + asset("LICENSE") + "\n\n" + asset("THIRD_PARTY_NOTICES.md")).lines()
     }
     AlertDialog(
         onDismissRequest = onClose,

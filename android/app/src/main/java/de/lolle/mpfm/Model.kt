@@ -227,6 +227,12 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     }
     fun setCaptionLines(n: Int) { tabLines = n; nat("cfg_int", "tab_caption_lines", n) }
 
+    /** Long names in the lists take two lines instead of one. Only this front end has it, so it is not in the shared settings. */
+    private val uiPrefs = context.getSharedPreferences("ui", Context.MODE_PRIVATE)
+    var wrapNames by mutableStateOf(uiPrefs.getBoolean("wrap_names", true))
+        private set
+    fun changeWrapNames(on: Boolean) { wrapNames = on; uiPrefs.edit().putBoolean("wrap_names", on).apply() }
+
     fun setSetting(key: String, on: Boolean) {
         when (key) {
             "show_hidden" -> showHidden = on

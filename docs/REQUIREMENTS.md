@@ -155,6 +155,9 @@ Checked on 2026-12-20: `cargo test --workspace` (198 tests) and the headless sel
 | AN-32 | **Restore after a restart:** the session restores all tabs including network tabs (`/smb/host/share/folder`, kept even though they are not a folder on disk), the pane pair that was shown and the pane that had the focus. A restored network tab, a bookmark or a history entry on a saved server logs in with the saved login before it lists, so "Not connected to <host>" does not appear for a saved server. | ✔ restore (emulator, bridge test `network_tabs_survive_a_restore`); ◇ login to a real server |
 | AN-33 | **Item lines:** each entry shows its name, and below it a subtitle with size (files only) and modification date and time in the device's format; no columns. Entries without a date show only the size. | ✔ (emulator) |
 | AN-34 | **Sort buttons (CR-10, CR-16):** two icon buttons at the right of the tab line sort the current tab by date and by size. The first tap on a button selects that column, descending (newest or largest first); each further tap flips the direction. The active button is highlighted and shows ▼ or ▲. Sorting by name stays in the tab menu. The choice is saved with the session. | ✔ select; ◇ flip (not seen on screen) |
+| AN-35 | **Rename field:** the name field of the Rename dialog wraps a long name over up to six lines, so the whole name is visible and the cursor can be placed anywhere; the file name without its extension is preselected. | ✔ (emulator) |
+| AN-36 | **Sash to the edge:** the sash between the two panes can be dragged all the way to the top or bottom edge (left or right in landscape). Then the pane on that side is not shown at all, only the sash handle remains, and the other pane has the focus. The handle follows the finger, and at a screen edge the system Back gesture does not take over the drag. Dragging the handle back (or a double tap) shows both panes again. | ✔ (emulator, portrait and landscape) |
+| AN-37 | **Long names in the list:** a name never disappears from its row. A name that does not fit on one line wraps to a second line; a name that needs more than two lines is shortened in the middle with `…`, so its beginning and its end (with the extension) stay visible. The switch "Wrap long file names" in the settings (on by default, kept over a restart, applied at once) turns the wrapping off; every name then takes one line and is shortened in the middle. Rows with short names keep their height. Screen readers get the full name. | ✔ (emulator) |
 
 ## Part 4 – Windows extension (`app-gtk` on Windows)
 
@@ -272,6 +275,9 @@ How each requirement is verified. `t:name` is a Rust test (`#[test] fn name`, an
 | AN-32 | t:network_tabs_survive_a_restore; m:emulator restart keeps the tab and the focused pane |
 | AN-33 | m:emulator screenshot |
 | AN-34 | m:emulator screenshot of the active button; the direction flip not yet seen |
+| AN-35 | m:emulator, Rename of a file with a 80-character name |
+| AN-36 | m:emulator, several drags in a row to both edges and back, handle position compared with the finger; double tap at both edges |
+| AN-37 | m:emulator, names of three lengths with the switch on and off, restart |
 | WN-1 | m:CI build only |
 | WN-2 | t:user_folders_follow_the_platform_conventions |
 | WN-3 | t:windows_addresses_are_clickable_too; t:long_windows_paths_get_the_verbatim_prefix_for_listing; t:windows_separators_are_recognised_only_on_windows |

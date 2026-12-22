@@ -16,7 +16,11 @@ import androidx.activity.compose.setContent
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.systemGestureExclusion
+import androidx.compose.foundation.gestures.drag
+import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -27,6 +31,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -137,9 +142,13 @@ fun Screen(c: Controller) {
     val rule = remember(phone) { nat("focus_share", if (phone) 1 else 0).toFloatOrNull() ?: 0.5f }
     var chosen by remember(phone) { mutableStateOf<Float?>(null) }
     var dragging by remember { mutableStateOf(false) }
-    LaunchedEffect(c.splitReset) { chosen = null }
+    // 0 = the first pane is dragged away completely, 1 = the second one; null = both are visible.
+    var edge by remember(phone) { mutableStateOf<Int?>(null) }
+    var dragP by remember { mutableFloatStateOf(0.5f) }
+    LaunchedEffect(c.splitReset) { chosen = null; edge = null }
     val fs = chosen ?: rule
-    val w0 by animateFloatAsState(if (c.focus == 0) fs else 1f - fs, label = "w0", animationSpec = if (dragging) snap() else spring())
+    val target = when (edge) { 0 -> 0f; 1 -> 1f; else -> if (c.focus == 0) fs else 1f - fs }
+    val w0 by animateFloatAsState(target, label = "w0", animationSpec = if (dragging) snap() else spring())
     val w1 = 1f - w0
 
     val src = c.source
@@ -205,26 +214,29 @@ fun Screen(c: Controller) {
                 ) { _, d -> swipe += d }
             },
         ) {
-            val total = with(androidx.compose.ui.platform.LocalDensity.current) { (if (landscape) maxWidth else maxHeight).toPx() }
+            val total = with(androidx.compose.ui.platform.LocalDensity.current) { ((if (landscape) maxWidth else maxHeight) - 18.dp).toPx() } // without the sash itself
             val sash: @Composable () -> Unit = {
                 Sash(landscape, onDrag = { d ->
-                    dragging = true
-                    val f = d / total * (if (c.focus == 0) 1f else -1f)
-                    chosen = ((chosen ?: rule) + f).coerceIn(0.2f, 0.8f)
-                }, onEnd = { dragging = false }, onReset = { chosen = null })
+                    if (!dragging) { dragging = true; dragP = target }
+                    dragP = (dragP + d / total).coerceIn(0f, 1f)
+                    edge = if (dragP < 0.03f) 0 else if (dragP > 0.97f) 1 else null
+                    val e = edge
+                    if (e == null) chosen = (if (c.focus == 0) dragP else 1f - dragP).coerceIn(0.05f, 0.95f)
+                    else c.focus = 1 - e // the pane that stays visible gets the focus
+                }, onEnd = { dragging = false }, onReset = { chosen = null; edge = null })
             }
             key(c.pairIndex) {
             if (landscape) {
                 Row(Modifier.fillMaxSize()) {
-                    slot(0, Modifier.weight(w0.coerceAtLeast(0.01f)).fillMaxHeight())
+                    if (w0 > 0.004f) slot(0, Modifier.weight(w0).fillMaxHeight())
                     sash()
-                    slot(1, Modifier.weight(w1.coerceAtLeast(0.01f)).fillMaxHeight())
+                    if (w1 > 0.004f) slot(1, Modifier.weight(w1).fillMaxHeight())
                 }
             } else {
                 Column(Modifier.fillMaxSize()) {
-                    slot(0, Modifier.weight(w0.coerceAtLeast(0.01f)).fillMaxWidth())
+                    if (w0 > 0.004f) slot(0, Modifier.weight(w0).fillMaxWidth())
                     sash()
-                    slot(1, Modifier.weight(w1.coerceAtLeast(0.01f)).fillMaxWidth())
+                    if (w1 > 0.004f) slot(1, Modifier.weight(w1).fillMaxWidth())
                 }
             }
             }
@@ -408,7 +420,12 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                 ) {
                     if (t.thumbs && !e.folder) Thumb(File(t.dir, e.name), 40)
                     Column(Modifier.weight(1f)) {
-                        Text((if (e.folder) "📁 " else "📄 ") + e.name, maxLines = 1)
+                        // The icon is a text of its own: in one text with the name, a long name without
+                        // spaces would move to the next line as a whole and leave only the icon visible.
+                        Row {
+                            Text(if (e.folder) "📁 " else "📄 ", maxLines = 1)
+                            FileName(e.name, if (c.wrapNames) 2 else 1, Modifier.weight(1f))
+                        }
                         val sub = listOfNotNull(
                             if (e.folder) null else nat("size_text", e.size),
                             if (e.modified > 0) java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT).format(java.util.Date(e.modified * 1000)) else null,
@@ -424,6 +441,42 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
         }
         Text(c.status(t), Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp), style = MaterialTheme.typography.labelSmall, maxLines = 1)
     }
+}
+
+/** A file name on at most [lines] lines; a longer one is cut in the middle, so its start and its end stay visible. */
+@Composable
+fun FileName(name: String, lines: Int, modifier: Modifier = Modifier) {
+    val measurer = androidx.compose.ui.text.rememberTextMeasurer()
+    val style = LocalTextStyle.current
+    BoxWithConstraints(modifier) {
+        val width = constraints.maxWidth
+        val shown = remember(name, lines, width, style, androidx.compose.ui.platform.LocalDensity.current) {
+            cutMiddle(name) {
+                !measurer.measure(it, style, softWrap = lines > 1, maxLines = lines, constraints = androidx.compose.ui.unit.Constraints(maxWidth = width)).hasVisualOverflow
+            }
+        }
+        Text(shown, Modifier.semantics { contentDescription = name }, maxLines = lines, softWrap = lines > 1)
+    }
+}
+
+/** [name] itself when it [fits], otherwise its longest form with "…" in the middle that does. */
+fun cutMiddle(name: String, fits: (String) -> Boolean): String {
+    if (fits(name)) return name
+    fun cut(keep: Int): String {
+        var head = (keep + 1) / 2
+        var tail = name.length - keep / 2
+        // never split a character that takes two code units (emoji)
+        if (head > 0 && name[head - 1].isHighSurrogate()) head--
+        if (tail < name.length && name[tail].isLowSurrogate()) tail++
+        return name.substring(0, head) + "…" + name.substring(tail)
+    }
+    var low = 0
+    var high = name.length - 1
+    while (low < high) {
+        val mid = (low + high + 1) / 2
+        if (fits(cut(mid))) low = mid else high = mid - 1
+    }
+    return cut(low)
 }
 
 /** An image file as a small picture, decoded off the main thread; other files show nothing. */
@@ -558,13 +611,43 @@ fun ScrollBar(state: LazyListState, modifier: Modifier) {
 /** The draggable divider between the panes; a double tap restores the automatic split. */
 @Composable
 fun Sash(horizontal: Boolean, onDrag: (Float) -> Unit, onEnd: () -> Unit, onReset: () -> Unit) {
+    val density = androidx.compose.ui.platform.LocalDensity.current.density
+    // The gesture handlers live longer than one composition, so they must call the current callbacks.
+    val moveBy by rememberUpdatedState(onDrag)
+    val end by rememberUpdatedState(onEnd)
+    val reset by rememberUpdatedState(onReset)
+    // The sash moves while it is dragged, so the finger is followed in window coordinates.
+    var coords by remember { mutableStateOf<androidx.compose.ui.layout.LayoutCoordinates?>(null, neverEqualPolicy()) }
     val m = if (horizontal) Modifier.width(18.dp).fillMaxHeight() else Modifier.height(18.dp).fillMaxWidth()
     Box(
         m.pointerInput(horizontal) {
-            detectDragGestures(onDragEnd = onEnd, onDragCancel = onEnd) { change, amount ->
-                change.consume(); onDrag(if (horizontal) amount.x else amount.y)
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                // counted from the touch point, so the handle stays under the finger
+                var last = coords?.localToRoot(down.position) ?: down.position
+                fun follow(change: androidx.compose.ui.input.pointer.PointerInputChange) {
+                    change.consume()
+                    val now = coords?.localToRoot(change.position) ?: change.position
+                    val moved = now - last
+                    last = now
+                    moveBy(if (horizontal) moved.x else moved.y)
+                }
+                val start = awaitTouchSlopOrCancellation(down.id) { change, _ -> change.consume() }
+                if (start != null) {
+                    follow(start)
+                    try { drag(start.id) { follow(it) } } finally { end() }
+                }
             }
-        }.pointerInput(Unit) { detectTapGestures(onDoubleTap = { onReset() }) }
+        }.pointerInput(Unit) { detectTapGestures(onDoubleTap = { reset() }) }
+            .onGloballyPositioned { coords = it }
+            // At the screen edge the system would take the drag as its Back gesture. Android grants an app
+            // at most 200 dp per edge, so only the area around the handle is reserved.
+            .systemGestureExclusion {
+                val half = 90 * density
+                val mid = it.size.height / 2f
+                if (horizontal) androidx.compose.ui.geometry.Rect(0f, mid - half, it.size.width.toFloat(), mid + half)
+                else androidx.compose.ui.geometry.Rect(0f, 0f, it.size.width.toFloat(), it.size.height.toFloat())
+            }
             .semantics { contentDescription = "Split between the panes" },
         contentAlignment = Alignment.Center,
     ) {
