@@ -413,10 +413,19 @@ struct CompletionCycle {
 }
 
 /// A place a tab has shown: a folder, or the share list of a server.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Location {
     Path(PathBuf),
     Server(String),
+}
+
+/// A deletion started in a tab, to move the focus when its rows disappear.
+struct Deletion {
+    /// Names shown when it started, in display order, and those being deleted.
+    rows: Vec<String>,
+    deleted: HashSet<String>,
+    /// The job is over (rows may still take a moment to disappear).
+    finished: Cell<bool>,
 }
 
 /// One folder view (a tab inside a pane).
@@ -468,6 +477,13 @@ pub struct Tab {
     /// After navigating with the keyboard focus in the list: put it back once the new listing
     /// replaced the rows (GTK would otherwise move it to some other widget, maybe another pane).
     refocus: Cell<bool>,
+    /// The row that was focused when a place was left, by place.
+    left_rows: RefCell<HashMap<Location, String>>,
+    /// The row to focus and select once the listing being loaded is complete.
+    pending_row: RefCell<Option<String>>,
+    deletion: RefCell<Option<Rc<Deletion>>>,
+    /// A look at the rows a deletion removed is already scheduled.
+    deletion_queued: Cell<bool>,
     state: Rc<AppState>,
     /// While browsing an extracted archive: (extracted root, folder to return to).
     archive_origin: RefCell<Option<(PathBuf, PathBuf)>>,
@@ -709,6 +725,10 @@ impl Tab {
             walking: Cell::new(false),
             history_changed: RefCell::new(None),
             refocus: Cell::new(false),
+            left_rows: RefCell::default(),
+            pending_row: RefCell::new(None),
+            deletion: RefCell::new(None),
+            deletion_queued: Cell::new(false),
             state,
             archive_origin: RefCell::new(None),
             completion: RefCell::new(None),
@@ -807,9 +827,29 @@ impl Tab {
                 return;
             }
             if let Some(tab) = weak.upgrade() {
-                if tab.refocus.replace(false) {
+                let refocus = tab.refocus.replace(false);
+                if refocus {
                     tab.focus_list_if_in_window();
                 }
+                let row = tab.pending_row.take();
+                // Unless the user has picked a row while the folder was loading.
+                if let Some(row) = row.filter(|_| tab.selected_names().is_empty()) {
+                    tab.focus_row(&row, true, refocus || tab.list_has_focus());
+                }
+            }
+        });
+        // Rows of a deletion disappeared: move the focus before GTK picks some other widget.
+        let weak = Rc::downgrade(&tab);
+        tab.selection.connect_items_changed(move |_, _, removed, _| {
+            let Some(tab) = weak.upgrade() else { return };
+            if removed > 0 && tab.deletion.borrow().is_some() && !tab.deletion_queued.replace(true) {
+                let weak = weak.clone();
+                glib::idle_add_local_full(glib::Priority::HIGH, move || {
+                    if let Some(tab) = weak.upgrade() {
+                        tab.rows_removed();
+                    }
+                    glib::ControlFlow::Break
+                });
             }
         });
 
@@ -1411,6 +1451,172 @@ impl Tab {
         gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|f| f == *self.view.upcast_ref::<gtk::Widget>() || f.is_ancestor(&self.view))
     }
 
+    /// All names shown, in display order, without the ".." row.
+    fn shown_names(&self) -> Vec<String> {
+        (0..self.selection.n_items())
+            .filter_map(|i| self.selection.item(i).and_downcast::<gio::FileInfo>())
+            .filter(|info| !is_parent_row(info))
+            .map(|info| info.name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// True if nothing has the keyboard focus, or only a widget that is no longer in the window
+    /// (for a moment GTK still names the removed row).
+    fn focus_is_lost(&self) -> bool {
+        self.window().is_some_and(|w| gtk::prelude::GtkWindowExt::focus(&w).is_none_or(|f| !f.is_ancestor(&w)))
+    }
+
+    /// Name of the row that has the keyboard focus (also "..").
+    fn focused_row_widget_name(&self) -> Option<String> {
+        let focus = self.window().and_then(|w| gtk::prelude::GtkWindowExt::focus(&w)).filter(|f| f.is_ancestor(&self.view));
+        // Not the inner list itself (it holds all rows).
+        focus.filter(|f| f.type_().name() != "GtkColumnListView").and_then(|f| row_name_below(&f))
+    }
+
+    /// Name of the row with the keyboard focus; without one, of the only selected row.
+    pub fn focused_row(&self) -> Option<String> {
+        if let Some(name) = self.focused_row_widget_name() {
+            return Some(name).filter(|n| n != PARENT_ROW);
+        }
+        let selected = self.selected_names();
+        if selected.len() == 1 { selected.into_iter().next() } else { None }
+    }
+
+    /// Shows the row `name`, optionally selecting only it and giving it the keyboard focus.
+    pub fn focus_row(self: &Rc<Self>, name: &str, select: bool, grab: bool) {
+        let position = (0..self.selection.n_items()).find(|&i| {
+            self.selection.item(i).and_downcast::<gio::FileInfo>().is_some_and(|info| info.name().to_string_lossy() == name)
+        });
+        let Some(position) = position else { return };
+        if select {
+            self.selection.select_item(position, true);
+        }
+        let grab = grab && self.view.root().is_some() && self.view.is_mapped();
+        let flags = if grab { gtk::ListScrollFlags::FOCUS } else { gtk::ListScrollFlags::NONE };
+        self.view.scroll_to(position, None, flags, None);
+        if grab && self.focused_row_widget_name().as_deref() != Some(name) {
+            if let Some(window) = self.window().filter(|_| self.focus_is_lost()) {
+                // Hold the focus in the list: GTK would soon give it to some button.
+                gtk::prelude::GtkWindowExt::set_focus(&window, Some(&self.view));
+            }
+            self.retry_focus(name.to_owned(), 25);
+        }
+    }
+
+    /// A row outside the visible part has no widget to focus until the list has scrolled to it:
+    /// tries again for a moment, unless the user has moved on.
+    fn retry_focus(self: &Rc<Self>, name: String, tries: u32) {
+        let weak = Rc::downgrade(self);
+        let (place, selected, before) = (self.place(), self.selected_names(), self.focused_row_widget_name());
+        glib::timeout_add_local_once(Duration::from_millis(20), move || {
+            let Some(tab) = weak.upgrade() else { return };
+            let now = tab.focused_row_widget_name();
+            let elsewhere = !tab.list_has_focus() && !tab.focus_is_lost();
+            if now.as_deref() == Some(name.as_str()) || elsewhere || now != before || tab.place() != place || tab.selected_names() != selected {
+                return;
+            }
+            let position = (0..tab.selection.n_items()).find(|&i| tab.selection_item_name(i).as_deref() == Some(name.as_str()));
+            let Some(position) = position else { return };
+            tab.view.scroll_to(position, None, gtk::ListScrollFlags::FOCUS, None);
+            if tries > 0 && tab.focused_row_widget_name().as_deref() != Some(name.as_str()) {
+                tab.retry_focus(name, tries - 1);
+            }
+        });
+    }
+
+    /// The place shown now.
+    fn place(&self) -> Location {
+        match &*self.virtual_uri.borrow() {
+            Some(uri) => Location::Server(uri.clone()),
+            None => Location::Path(self.cwd.borrow().clone()),
+        }
+    }
+
+    /// Before another place is shown: remembers the focused row of this one.
+    fn leave_place(&self) {
+        self.pending_row.take();
+        self.deletion.take();
+        if self.in_search() {
+            return;
+        }
+        if let Some(name) = self.focused_row() {
+            let mut rows = self.left_rows.borrow_mut();
+            if rows.len() >= 2 * core_app::history::HISTORY_KEPT {
+                rows.clear();
+            }
+            rows.insert(self.place(), name);
+        }
+    }
+
+    /// Call when the selected items are about to be deleted; the result is to be called when that
+    /// job is over. The focus then goes to the row before them (see `focus_after_delete`).
+    pub fn begin_deletion(self: &Rc<Self>) -> impl FnOnce() + 'static {
+        let mut deleted = self.selected_names();
+        if let Some(earlier) = self.deletion.take() {
+            // Still waiting for an earlier deletion: its rows are no place for the focus either.
+            deleted.extend(earlier.deleted.iter().cloned());
+        }
+        let deletion = Rc::new(Deletion { rows: self.shown_names(), deleted, finished: Cell::new(false) });
+        *self.deletion.borrow_mut() = Some(deletion.clone());
+        let weak = Rc::downgrade(self);
+        move || {
+            deletion.finished.set(true);
+            let Some(tab) = weak.upgrade() else { return };
+            let current = move |tab: &Tab| tab.deletion.borrow().as_ref().is_some_and(|d| Rc::ptr_eq(d, &deletion));
+            if !current(&tab) {
+                return;
+            }
+            tab.follow_deletion(false);
+            // Folders without change reports (network) are compared with the disk every 2 seconds.
+            glib::timeout_add_local_once(Duration::from_secs(6), move || {
+                if let Some(tab) = weak.upgrade().filter(|t| current(t)) {
+                    tab.follow_deletion(true);
+                }
+            });
+        }
+    }
+
+    /// Rows disappeared while a deletion is followed. Looking at all rows for each of thousands
+    /// would be slow, so that happens only when the focus was lost, or once in a while at the end.
+    fn rows_removed(self: &Rc<Self>) {
+        let finished = self.deletion.borrow().as_ref().is_some_and(|d| d.finished.get());
+        if finished && !self.focus_is_lost() {
+            let weak = Rc::downgrade(self);
+            glib::timeout_add_local_once(Duration::from_millis(50), move || {
+                if let Some(tab) = weak.upgrade() {
+                    tab.deletion_queued.set(false);
+                    tab.follow_deletion(false);
+                }
+            });
+            return;
+        }
+        self.deletion_queued.set(false);
+        if self.focus_is_lost() {
+            self.follow_deletion(false);
+        }
+    }
+
+    /// Moves the focus away from rows that a deletion removed. Ends when the job is over and all
+    /// its rows are gone, or with `last` (some could not be deleted).
+    fn follow_deletion(self: &Rc<Self>, last: bool) {
+        let Some(deletion) = self.deletion.borrow().clone() else { return };
+        let selected = self.selected_names();
+        if selected.iter().any(|n| !deletion.deleted.contains(n)) {
+            self.deletion.take(); // the user has picked another row
+            return;
+        }
+        let present: HashSet<String> = self.shown_names().into_iter().collect();
+        let done = last || (deletion.finished.get() && deletion.deleted.is_disjoint(&present));
+        if done {
+            self.deletion.take();
+        }
+        if let Some(row) = core_app::listing::focus_after_delete(&deletion.rows, &deletion.deleted, &present) {
+            // Not if the user went to another pane or a text field meanwhile.
+            let free = self.focus_is_lost();
+            self.focus_row(row, done && selected.is_empty(), free || self.list_has_focus());
+        }
+    }
+
     /// Remembers that the focus has to return to the list when the new listing is there.
     fn keep_focus_for_new_listing(self: &Rc<Self>, had_focus: bool) {
         if !had_focus {
@@ -1564,6 +1770,7 @@ impl Tab {
             return; // the hits are not a folder; a new search is started from the search bar
         }
         let had_focus = self.list_has_focus();
+        let focused = self.focused_row().filter(|_| had_focus);
         let selected = self.selected_names();
         let scroll = self.view.vadjustment().map_or(0.0, |a| a.value());
         let snapshot = gio::ListStore::new::<gio::FileInfo>();
@@ -1574,6 +1781,9 @@ impl Tab {
         }
         self.filtered.set_model(Some(&snapshot));
         self.select_names(&selected);
+        if let Some(row) = &focused {
+            self.focus_row(row, false, true);
+        }
         if let Some(adjustment) = self.view.vadjustment() {
             adjustment.set_value(scroll);
         }
@@ -1590,8 +1800,12 @@ impl Tab {
             }
             if let Some(tab) = weak.upgrade() {
                 // Back to the live listing, in one step.
+                let focused = tab.focused_row().filter(|_| tab.list_has_focus());
                 tab.filtered.set_model(Some(&tab.list));
                 tab.select_names(&selected);
+                if let Some(row) = &focused {
+                    tab.focus_row(row, false, true);
+                }
                 // The rows exist after the next layout pass.
                 let weak = Rc::downgrade(&tab);
                 glib::idle_add_local_once(move || {
@@ -1873,6 +2087,11 @@ impl Tab {
 
     /// Lists the shares of an SMB server (`smb://server/`) in this pane, like a folder.
     pub fn show_uri(self: &Rc<Self>, uri: String) {
+        self.leave_place();
+        // Up from the root of a share: the share just left.
+        let left = self.cwd.borrow().clone();
+        let share = core_tools::address::smb_server_of_share_root(&left).filter(|server| *server == uri && !self.is_virtual());
+        let row = share.map(|_| folder_name_of(&core_tools::address::display_address(&left), cfg!(windows)));
         self.leave_search();
         let had_focus = self.list_has_focus();
         self.list.set_monitored(false);
@@ -1891,6 +2110,7 @@ impl Tab {
         self.update_parent_row();
         self.record(Location::Server(uri));
         self.keep_focus_for_new_listing(had_focus);
+        *self.pending_row.borrow_mut() = row;
     }
 
     /// Adds a place to the history (not while Back/Forward is walking through it).
@@ -1921,15 +2141,22 @@ impl Tab {
         let place = self.history.borrow_mut().step(step);
         let Some(place) = place else { return };
         self.walking.set(true);
+        let row = self.left_rows.borrow().get(&place).cloned();
         match place {
             Location::Path(path) => self.navigate(path),
             Location::Server(uri) => self.show_uri(uri),
         }
         self.walking.set(false);
+        if row.is_some() {
+            *self.pending_row.borrow_mut() = row;
+        }
         self.notify_history();
     }
 
     pub fn navigate(self: &Rc<Self>, target: PathBuf) {
+        self.leave_place();
+        // Upwards: the subfolder of `target` that led to the folder just left.
+        let row = if self.is_virtual() { None } else { core_app::listing::child_towards(&target, &self.cwd.borrow()) };
         self.leave_search();
         let had_focus = self.list_has_focus();
         *self.virtual_uri.borrow_mut() = None;
@@ -1949,6 +2176,7 @@ impl Tab {
         self.update_parent_row();
         self.refresh_free_space();
         self.record(Location::Path(target));
+        *self.pending_row.borrow_mut() = row;
     }
 
     /// The folder to restore this tab to: inside a browsed archive that is
@@ -1987,7 +2215,10 @@ impl Tab {
         if let Some((root, back)) = origin {
             if cwd == root {
                 *self.archive_origin.borrow_mut() = None;
+                // The archive file that was opened there.
+                let row = self.left_rows.borrow().get(&Location::Path(back.clone())).cloned();
                 self.navigate(back);
+                *self.pending_row.borrow_mut() = row;
                 return;
             }
         }
@@ -4165,6 +4396,23 @@ const PARENT_ROW: &str = "..";
 
 use core_app::listing::{diff_listing, disk_listing};
 
+/// The file name of a list row: the name cell carries it as its widget name (see `text_column`).
+fn row_name_below(widget: &gtk::Widget) -> Option<String> {
+    if let Some(name) = widget.widget_name().strip_prefix(ROW_NAME_PREFIX) {
+        return Some(name.to_owned());
+    }
+    let mut child = widget.first_child();
+    while let Some(c) = child {
+        if let Some(name) = row_name_below(&c) {
+            return Some(name);
+        }
+        child = c.next_sibling();
+    }
+    None
+}
+
+const ROW_NAME_PREFIX: &str = "mpfm-row:";
+
 fn is_parent_row(info: &gio::FileInfo) -> bool {
     info.name().as_os_str() == PARENT_ROW
 }
@@ -4296,6 +4544,7 @@ fn text_column(
         let item = item.downcast_ref::<gtk::ListItem>().expect("ListItem");
         let (Some(info), Some(cell)) = (item.item().and_downcast::<gio::FileInfo>(), item.child()) else { return };
         let label = if with_icon {
+            cell.set_widget_name(&format!("{ROW_NAME_PREFIX}{}", info.name().to_string_lossy()));
             if let Some(image) = cell.first_child().and_downcast::<gtk::Image>() {
                 image.set_from_gicon(&icon_for(&info));
                 let tab = tab_for_bind.borrow().upgrade();

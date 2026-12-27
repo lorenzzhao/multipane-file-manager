@@ -348,9 +348,9 @@ fn perform(action: Action, ctx: &ActionCtx) {
             let cwd = src.cwd.borrow().clone();
             if sources.iter().any(|p| on_gvfs_mount(p)) {
                 // Network shares, phones and cameras have no trash: offer deleting instead.
-                return confirm_delete(ctx, sources, cwd, Some("Network locations have no trash."));
+                return confirm_delete(ctx, &src, sources, cwd, Some("Network locations have no trash."));
             }
-            ops_ui::run(window, &ctx.queue(), OpKind::Trash, sources, cwd, Conflict::Skip, false);
+            ops_ui::run(window, &ctx.queue(), OpKind::Trash, sources, cwd, Conflict::Skip, false, src.begin_deletion());
         }
         Action::Delete => {
             let sources = src.selected_paths();
@@ -358,7 +358,7 @@ fn perform(action: Action, ctx: &ActionCtx) {
                 return;
             }
             let cwd = src.cwd.borrow().clone();
-            confirm_delete(ctx, sources, cwd, None);
+            confirm_delete(ctx, &src, sources, cwd, None);
         }
     }
 }
@@ -371,17 +371,18 @@ fn on_gvfs_mount(path: &std::path::Path) -> bool {
 }
 
 /// Asks before deleting `sources` permanently; `why` says why this is not the trash.
-fn confirm_delete(ctx: &ActionCtx, sources: Vec<PathBuf>, cwd: PathBuf, why: Option<&str>) {
+fn confirm_delete(ctx: &ActionCtx, src: &Rc<pane::Tab>, sources: Vec<PathBuf>, cwd: PathBuf, why: Option<&str>) {
     let window = &ctx.window;
     let (title, detail) = core_app::dialogs::delete_prompt(&sources, why);
     let win = window.clone();
     let queue = ctx.queue();
+    let tab = src.clone();
     ops_ui::confirm(
         window,
         &title,
         &detail,
         "Delete",
-        move || ops_ui::run(&win, &queue, OpKind::Delete, sources, cwd, Conflict::Skip, false),
+        move || ops_ui::run(&win, &queue, OpKind::Delete, sources, cwd, Conflict::Skip, false, tab.begin_deletion()),
     );
 }
 
@@ -477,7 +478,7 @@ fn transfer_paths(ctx: &ActionCtx, kind: OpKind, sources: Vec<PathBuf>, dest: Pa
     let win = ctx.window.clone();
     let verify = ctx.state.verify_after_copy.get();
     let queue = ctx.queue();
-    let start = move |conflict: Conflict| ops_ui::run(&win, &queue, kind, sources, dest, conflict, verify);
+    let start = move |conflict: Conflict| ops_ui::run(&win, &queue, kind, sources, dest, conflict, verify, || {});
     if conflicts.is_empty() {
         start(Conflict::Skip);
     } else {

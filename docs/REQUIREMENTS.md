@@ -116,6 +116,8 @@ Checked on 2026-12-20: `cargo test --workspace` (198 tests) and the headless sel
 | LX-17 | Opening a folder on a network share (a favorite, a typed `smb://` address or a saved path under the GVfs mount folder) shall mount the share first when it is not mounted, and then show the folder; the user is told while it connects. A mount that fails shows the reason instead of "No such folder". | ✔ |
 | LX-18 | Server addresses may contain spaces (in share or folder names, typed or pasted); they are encoded for GVfs and shown readable. | ✔ |
 | LX-19 | **Tabs of filtered or search state:** a search tab is blue with the caption "search: <folder>", a tab with an active filter is green with the prefix "filter: "; both colours are opaque and readable in light and dark themes. (Also CR-12, CR-40.) | ✔ |
+| LX-20 | **Row focus after navigating:** going one level up (Backspace, "..", a parent in the address bar) shall focus and select the folder just left; Back and Forward shall focus the row that was focused when that folder was last left in this tab (if none is known: the subfolder just left). If the row no longer exists, nothing is selected. A pane without the keyboard focus only selects and shows the row; it does not take the focus. | ✔ |
+| LX-21 | **Row focus after deleting:** when items were deleted or moved to the trash, the row right before the (first) deleted one shall be focused and selected; if no item is before it (only ".."), the row that follows. If the user has selected another row or left the folder meanwhile, that is kept. Reloading a listing shall keep the focused row. | ✔ |
 
 ## Part 3 – Android extension (`android/`, `android-bridge`)
 
@@ -241,6 +243,8 @@ How each requirement is verified. `t:name` is a Rust test (`#[test] fn name`, an
 | LX-17 | t:a_saved_fuse_path_names_the_share_to_mount; m:live check against a real server (read-only) |
 | LX-18 | t:share_address_is_server_plus_name |
 | LX-19 | m:Broadway screenshot with the Yaru theme; s:"a tab shows only the folder name by default" |
+| LX-20 | t:going_up_finds_the_folder_that_was_left; s:"one level up focuses the folder just left"; s:"Back focuses the folder that was opened"; s:"Forward focuses the row focused before" |
+| LX-21 | t:after_deleting_the_row_before_gets_the_focus; s:"after deleting, the item before it is focused"; s:"after deleting the first item, the next one is focused" |
 | AN-1 | t:listing_sorts_hides_and_encodes; m:APK builds and starts on the emulator |
 | AN-2 | m:emulator without and with the permission |
 | AN-3 | m:`aapt dump permissions` of the APK |

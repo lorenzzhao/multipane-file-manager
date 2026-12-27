@@ -1,7 +1,7 @@
 //! Sorting and wording of a folder listing, independent of the toolkit that shows it.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Sortable columns in the order they are shown; the names are the ones stored in the session.
@@ -92,6 +92,21 @@ pub fn diff_listing(shown: &[(usize, String, EntryKey)], disk: &HashMap<String, 
     }
     let same_names = names.len() == disk.len() && names.iter().all(|(n, k)| disk.get(*n).is_some_and(|d| d.0 == k.0));
     Diff { same_names, stale }
+}
+
+/// The name of the folder inside `target` that leads to `left`, if `left` is somewhere below `target`.
+pub fn child_towards(target: &Path, left: &Path) -> Option<String> {
+    let below = left.strip_prefix(target).ok()?;
+    below.components().next().map(|c| c.as_os_str().to_string_lossy().into_owned())
+}
+
+/// The row to focus after deleting `deleted` from a list that showed `rows` (in this order) and now
+/// shows `present`: the nearest remaining row before the first one that is gone, else the next one
+/// after it. `None` if nothing is gone or nothing remains.
+pub fn focus_after_delete<'a>(rows: &'a [String], deleted: &HashSet<String>, present: &HashSet<String>) -> Option<&'a str> {
+    let first = rows.iter().position(|r| deleted.contains(r) && !present.contains(r))?;
+    let stays = |r: &&String| present.contains(*r) && !deleted.contains(*r);
+    rows[..first].iter().rev().find(stays).or_else(|| rows[first..].iter().find(stays)).map(String::as_str)
 }
 
 /// The text of a tab: the whole address if `full`, else the folder name.
@@ -249,5 +264,28 @@ mod tests {
         assert!(listing["f.txt"].0 == false && listing["f.txt"].1 == 5);
         assert!(disk_listing(&dir.join("missing")).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn going_up_finds_the_folder_that_was_left() {
+        let child = |a: &str, b: &str| child_towards(Path::new(a), Path::new(b));
+        assert_eq!(child("/a", "/a/b"), Some("b".to_owned()));
+        assert_eq!(child("/", "/a/b/c"), Some("a".to_owned()));
+        assert_eq!(child("/a", "/a"), None);
+        assert_eq!(child("/a", "/ab/c"), None);
+    }
+
+    #[test]
+    fn after_deleting_the_row_before_gets_the_focus() {
+        let rows: Vec<String> = ["a", "b", "c", "d"].map(String::from).to_vec();
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<HashSet<String>>();
+        assert_eq!(focus_after_delete(&rows, &set(&["c"]), &set(&["a", "b", "d"])), Some("b"));
+        assert_eq!(focus_after_delete(&rows, &set(&["b", "d"]), &set(&["a", "c"])), Some("a"));
+        // The first row has none before it: the next one that stays.
+        assert_eq!(focus_after_delete(&rows, &set(&["a", "b"]), &set(&["c", "d"])), Some("c"));
+        // One of the two could not be deleted.
+        assert_eq!(focus_after_delete(&rows, &set(&["b", "c"]), &set(&["a", "b", "d"])), Some("a"));
+        assert_eq!(focus_after_delete(&rows, &set(&["c"]), &set(&["a", "b", "c", "d"])), None);
+        assert_eq!(focus_after_delete(&rows, &set(&["a", "b", "c", "d"]), &set(&[])), None);
     }
 }

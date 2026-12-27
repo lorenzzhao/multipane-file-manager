@@ -35,7 +35,7 @@ pub(crate) fn run_after_job_hook() {
 }
 
 /// Copy, move, trash or delete `sources`. `dest` is ignored for trash/delete.
-/// `verify` re-reads copied files and compares checksums.
+/// `verify` re-reads copied files and compares checksums. `on_done` runs when the job is over.
 pub fn run(
     window: &gtk::ApplicationWindow,
     queue: &Rc<TaskQueue>,
@@ -44,6 +44,7 @@ pub fn run(
     dest: PathBuf,
     conflict: Conflict,
     verify: bool,
+    on_done: impl FnOnce() + 'static,
 ) {
     let (sources_for_title, dest_for_title) = (sources.clone(), dest.clone());
     let job: Job = Box::new(move |cancel, report| {
@@ -56,7 +57,10 @@ pub fn run(
         }
     });
     let parent = window.clone();
-    queue.submit(window, &task_title(kind, &sources_for_title, &dest_for_title), job, move |result| report_failure(&parent, &result));
+    queue.submit(window, &task_title(kind, &sources_for_title, &dest_for_title), job, move |result| {
+        report_failure(&parent, &result);
+        on_done();
+    });
 }
 
 /// Runs `job` in the queue of a pair (one task after another, progress window with Hide).

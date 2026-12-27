@@ -82,6 +82,25 @@ fn double_click_sash(paned: &gtk::Paned) -> bool {
     false
 }
 
+/// Clicks "Delete" in the open "Permanently delete" question.
+fn answer_delete() {
+    let dialog = gtk::Window::list_toplevels()
+        .into_iter()
+        .filter_map(|w| w.downcast::<gtk::Window>().ok())
+        .find(|w| w.title().is_some_and(|t| t.starts_with("Permanently delete")));
+    let mut queue: VecDeque<gtk::Widget> = dialog.and_then(|d| d.child()).into_iter().collect();
+    while let Some(w) = queue.pop_front() {
+        if let Some(b) = w.downcast_ref::<gtk::Button>().filter(|b| b.label().is_some_and(|l| l == "Delete")) {
+            return b.emit_clicked();
+        }
+        let mut child = w.first_child();
+        while let Some(c) = child {
+            child = c.next_sibling();
+            queue.push_back(c);
+        }
+    }
+}
+
 /// The first button below `root` whose tooltip starts with `tip`.
 fn find_button(root: &gtk::Widget, tip: &str) -> Option<gtk::Button> {
     // Breadth first, in tree order: the first match is the first button on screen.
@@ -232,7 +251,7 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             let target = dir.join("dest/A.txt");
             if !started {
                 started = true;
-                ops_ui::run(&window, &queue, OpKind::Copy, vec![dir.join("A.txt")], dir.join("dest"), Conflict::Skip, true);
+                ops_ui::run(&window, &queue, OpKind::Copy, vec![dir.join("A.txt")], dir.join("dest"), Conflict::Skip, true, || {});
                 return false;
             }
             match fs::read_to_string(&target) {
@@ -940,8 +959,14 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                     false
                 }
                 2 => {
+                    if ticks >= 5 {
+                        tab.view_model().unselect_all(); // going up selected the folder just left
+                    }
                     let (status, empty) = tab.status_and_empty_text();
                     if empty.is_some() || !status.contains("items") || ticks < 5 {
+                        if ticks > 80 {
+                            r.check("the folder is listed again", false, || format!("{status} / {empty:?}"));
+                        }
                         return ticks > 80;
                     }
                     r.check("a folder with files shows no empty text and its item count", empty.is_none() && status.starts_with("6 items"), || format!("{status} / {empty:?}"));
@@ -2508,6 +2533,121 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
             r.check("a saved layout (pairs, tabs, current tab, sort order, thumbnails, preview) is rebuilt exactly", snapshot == session, || format!("{snapshot:?}"));
             true
         }));
+    }
+
+    {
+        // The focused row after going up, back, forward and after deleting.
+        let (layout, dir, make_ctx) = (layout.clone(), dir.clone(), make_ctx.clone());
+        let w = dir.join("rows");
+        let mut phase = 0;
+        steps.push_back(step("focused rows", 80, move |r| {
+            let tab = layout.panes()[0].current();
+            let at = |name: &str| tab.focused_row().as_deref() == Some(name) && names(tab.selected_paths()) == [name] && tab.debug_state().contains("list_focus=true");
+            let shown = |name: &str| (0..tab.view_model().n_items()).any(|i| tab.selection_item_name(i).as_deref() == Some(name));
+            let mut next = |ok: bool| {
+                if ok {
+                    phase += 1;
+                }
+                phase
+            };
+            match next(false) {
+                0 => {
+                    for name in ["d1", "d2/in1", "d2/in2", "d3"] {
+                        fs::create_dir_all(w.join(name)).unwrap();
+                    }
+                    for i in 0..40 {
+                        fs::create_dir_all(w.join(format!("e{i:02}"))).unwrap();
+                    }
+                    for i in 0..60 {
+                        fs::write(w.join(format!("f{i:02}")), "x").unwrap();
+                    }
+                    tab.view.grab_focus();
+                    tab.navigate(w.join("d2"));
+                    next(true);
+                }
+                1 if shown("in2") => {
+                    tab.go_parent();
+                    next(true);
+                }
+                2 if at("d2") => {
+                    r.check("one level up focuses the folder just left", true, String::new);
+                    tab.navigate(w.join("d2"));
+                    next(true);
+                }
+                3 if shown("in2") => {
+                    tab.select_for_test("in2");
+                    tab.navigate(w.join("d2/in2"));
+                    next(true);
+                }
+                4 if !shown("in2") => {
+                    tab.go_history(-1);
+                    next(true);
+                }
+                5 if at("in2") => {
+                    tab.go_history(-1);
+                    next(true);
+                }
+                6 if at("d2") => {
+                    r.check("Back focuses the folder that was opened", true, String::new);
+                    tab.go_history(1);
+                    next(true);
+                }
+                7 if at("in2") => {
+                    r.check("Forward focuses the row focused before", true, String::new);
+                    tab.go_parent();
+                    next(true);
+                }
+                8 if at("d2") => {
+                    tab.navigate(w.join("e35"));
+                    next(true);
+                }
+                9 if !shown("e35") => {
+                    tab.go_parent();
+                    next(true);
+                }
+                10 if at("e35") => {
+                    r.check("one level up focuses a folder far down in the list", true, String::new);
+                    tab.focus_row("f40", true, true);
+                    next(true);
+                }
+                11 if at("f40") => {
+                    perform(Action::Delete, &make_ctx(0));
+                    answer_delete();
+                    next(true);
+                }
+                12 if at("f39") && !w.join("f40").exists() => {
+                    r.check("after deleting, the item before it is focused", true, String::new);
+                    tab.focus_row("d1", true, true);
+                    next(true);
+                }
+                13 if at("d1") => {
+                    perform(Action::Delete, &make_ctx(0));
+                    answer_delete();
+                    next(true);
+                }
+                14 if at("d2") && !w.join("d1").exists() => {
+                    r.check("after deleting the first item, the next one is focused", true, String::new);
+                    next(true);
+                }
+                // Stays there when the listing is compared with the disk again.
+                15..=45 => {
+                    next(true);
+                }
+                46 => {
+                    r.check("the focus stays on that row", at("d2"), || format!("{:?} {}", tab.focused_row(), tab.debug_state()));
+                    let _ = fs::remove_dir_all(&w);
+                    tab.navigate(dir.clone());
+                    return true;
+                }
+                _ => {}
+            }
+            false
+        }));
+    }
+
+    // MPFM_SELFTEST_ONLY=<text>: only the steps whose name contains it (while working on one).
+    if let Ok(only) = std::env::var("MPFM_SELFTEST_ONLY") {
+        steps.retain(|s| s.name == "wait for listing" || s.name.contains(&only));
     }
 
     let mut report = Report::default();
