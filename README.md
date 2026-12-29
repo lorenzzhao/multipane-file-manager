@@ -15,6 +15,8 @@ Panes come in left/right pairs; pairs are stacked vertically (up to 8).
 - Editable address bar per pane (Ctrl+L): type a folder (absolute, relative,
   `~`, `..`) or an sftp:// / smb:// / ftp:// address, Enter opens, Esc cancels;
   Tab completes folder names like a shell
+- Drag the sash between two panes to the left or right edge to hide that pane completely;
+  drag it back or double click it to show both again
 - Double click on a sash: left/right back to 50:50; between rows, the two
   neighbouring panes get equal height and the other rows stay as they are
 - Copy, move, rename, new folder, trash (Delete) or permanent delete (Shift+Delete),

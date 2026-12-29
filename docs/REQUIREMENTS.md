@@ -118,6 +118,7 @@ Checked on 2026-12-20: `cargo test --workspace` (198 tests) and the headless sel
 | LX-19 | **Tabs of filtered or search state:** a search tab is blue with the caption "search: <folder>", a tab with an active filter is green with the prefix "filter: "; both colours are opaque and readable in light and dark themes. (Also CR-12, CR-40.) | ✔ |
 | LX-20 | **Row focus after navigating:** going one level up (Backspace, "..", a parent in the address bar) shall focus and select the folder just left; Back and Forward shall focus the row that was focused when that folder was last left in this tab (if none is known: the subfolder just left). If the row no longer exists, nothing is selected. A pane without the keyboard focus only selects and shows the row; it does not take the focus. | ✔ |
 | LX-21 | **Row focus after deleting:** when items were deleted or moved to the trash, the row right before the (first) deleted one shall be focused and selected; if no item is before it (only ".."), the row that follows. If the user has selected another row or left the folder meanwhile, that is kept. Reloading a listing shall keep the focused row. | ✔ |
+| LX-22 | **Sash to the edge** (Linux and Windows; Android: AN-36): the sash between the two panes of a pair can be dragged all the way to the left or right edge. A pane stops at its smallest usable width; when the pointer goes past half of that width, the pane is hidden completely and only the sash with its buttons remains at the edge. Dragging the sash back or a double click on it (50:50) shows both panes again. If the hidden pane had the focus, the other pane of the pair gets it; Ctrl+Tab skips hidden panes; anything else that moves the focus into a hidden pane shows it again. The copy/move buttons of a hidden source pane only show that pane, so nothing unseen is copied or moved. Resizing the window keeps a hidden pane hidden. The sashes between pane pairs keep every pair visible. | ✔ (Windows: built from the same code, not run there) |
 
 ## Part 3 – Android extension (`android/`, `android-bridge`)
 
@@ -245,6 +246,7 @@ How each requirement is verified. `t:name` is a Rust test (`#[test] fn name`, an
 | LX-19 | m:Broadway screenshot with the Yaru theme; s:"a tab shows only the folder name by default" |
 | LX-20 | t:going_up_finds_the_folder_that_was_left; s:"one level up focuses the folder just left"; s:"Back focuses the folder that was opened"; s:"Forward focuses the row focused before" |
 | LX-21 | t:after_deleting_the_row_before_gets_the_focus; s:"after deleting, the item before it is focused"; s:"after deleting the first item, the next one is focused" |
+| LX-22 | t:a_pane_is_hidden_past_half_of_its_smallest_width; s:"dragging the sash to the left edge hides the left pane"; s:"dragging the sash to the right edge hides the right pane"; s:"double click on the sash at the edge shows both panes again"; s:"next pane skips a hidden pane" |
 | AN-1 | t:listing_sorts_hides_and_encodes; m:APK builds and starts on the emulator |
 | AN-2 | m:emulator without and with the permission |
 | AN-3 | m:`aapt dump permissions` of the APK |

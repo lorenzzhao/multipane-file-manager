@@ -199,10 +199,10 @@ fn perform(action: Action, ctx: &ActionCtx) {
         Action::Forward => src.go_history(1),
         Action::FocusAddress => src.focus_address(),
         Action::NextPane => {
-            ctx.panes[(ctx.active + 1) % ctx.panes.len()].current().view.grab_focus();
+            ctx.panes[ctx.layout.next_visible(ctx.active, 1)].current().view.grab_focus();
         }
         Action::PrevPane => {
-            ctx.panes[(ctx.active + ctx.panes.len() - 1) % ctx.panes.len()].current().view.grab_focus();
+            ctx.panes[ctx.layout.next_visible(ctx.active, -1)].current().view.grab_focus();
         }
         Action::NewPair => {
             let (left, right) = ctx.pair();
@@ -217,7 +217,7 @@ fn perform(action: Action, ctx: &ActionCtx) {
                 // Keep the focus on the same side, in the pair that took its place.
                 let panes = ctx.layout.panes();
                 let target = pair.min(panes.len() / 2 - 1) * 2 + side;
-                panes[target].current().view.grab_focus();
+                ctx.layout.focus_visible(target);
             }
         }
         Action::ClipCopy => clipboard::copy_files(&src.selected_paths(), false),

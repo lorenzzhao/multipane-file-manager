@@ -58,13 +58,8 @@ fn names(paths: Vec<PathBuf>) -> Vec<String> {
 
 /// Sends a synthetic double click to the sash of `paned`, as the mouse would.
 fn double_click_sash(paned: &gtk::Paned) -> bool {
-    let bounds = |child: Option<gtk::Widget>| child.and_then(|c| c.compute_bounds(paned));
-    let (Some(a), Some(b)) = (bounds(paned.start_child()), bounds(paned.end_child())) else { return false };
-    let (x, y) = if paned.orientation() == gtk::Orientation::Horizontal {
-        (((a.x() + a.width() + b.x()) / 2.0) as f64, (a.y() + a.height() / 2.0) as f64)
-    } else {
-        ((a.x() + a.width() / 2.0) as f64, ((a.y() + a.height() + b.y()) / 2.0) as f64)
-    };
+    let Some(sash) = crate::pane::sash_bounds(paned, paned) else { return false };
+    let (x, y) = ((sash.x() + sash.width() / 2.0) as f64, (sash.y() + sash.height() / 2.0) as f64);
     let controllers = paned.observe_controllers();
     for i in 0..controllers.n_items() {
         let click = controllers.item(i).and_then(|o| o.downcast::<gtk::GestureClick>().ok());
@@ -1717,6 +1712,74 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                 }
             }
             r.check("double click inside a pane does not move the sash", row.position() == 150, || format!("pos={}", row.position()));
+            true
+        }));
+    }
+    {
+        let (layout, window, state) = (layout.clone(), window.clone(), state.clone());
+        steps.push_back(step("sash to the edge", 1, move |r| {
+            use crate::pane::{drag_row_sash, hidden_side, sash_bounds};
+            let content = window.child().expect("content");
+            let (w, h) = window.default_size();
+            let relayout = |w: i32| {
+                for _ in 0..2 {
+                    content.allocate(w, h, -1, None);
+                }
+            };
+            relayout(w);
+            let panes = layout.panes();
+            let row = layout.row_paned(0).expect("row");
+            let focused = |i: usize| gtk::prelude::GtkWindowExt::focus(&window).is_some_and(|f| f.is_ancestor(&panes[i].root));
+            let sash_x = || sash_bounds(&row, &row).map_or(-1, |b| b.x() as i32);
+            let sash_width = sash_bounds(&row, &row).map_or(0, |b| b.width() as i32);
+            let shown = |i: usize| panes[i].root.is_child_visible();
+            // With its border, which width() leaves out.
+            let right_width = || panes[1].root.compute_bounds(&row).map_or(0, |b| b.width() as i32);
+            let info = || format!("sash x={} width={sash_width} pos={} row={} shown={}/{} hidden={:?} focus={}/{} right width={}", sash_x(), row.position(), row.width(), shown(0), shown(1), hidden_side(&row), focused(0), focused(1), right_width());
+
+            // A little too far: the pane stops at its smallest width.
+            let smallest = panes[0].root.measure(gtk::Orientation::Horizontal, -1).0;
+            drag_row_sash(&row, smallest - 10);
+            relayout(w);
+            r.check("dragging the sash a little too far keeps the pane at its smallest width", hidden_side(&row).is_none() && shown(0) && (row.position() - smallest).abs() <= 1, || format!("{} smallest={smallest}", info()));
+
+            panes[0].current().view.grab_focus();
+            drag_row_sash(&row, 3);
+            relayout(w);
+            r.check("dragging the sash to the left edge hides the left pane", sash_x() == 0 && !shown(0) && shown(1) && right_width() == row.width() - sash_width, info);
+            r.check("... and the right pane gets the focus", focused(1) && layout.last_active() == 1, info);
+            relayout(w - 60);
+            r.check("a hidden pane stays hidden when the window is resized", sash_x() == 0 && !shown(0) && right_width() == row.width() - sash_width, info);
+            relayout(w);
+
+            let ctx = |active: usize| crate::ActionCtx::new(window.clone(), &layout, &state, active);
+            crate::perform(crate::Action::PrevPane, &ctx(2));
+            crate::perform(crate::Action::PrevPane, &ctx(1));
+            r.check("next pane skips a hidden pane", !focused(0) && !shown(0) && layout.next_visible(1, 1) == 2 % panes.len().max(2) && layout.next_visible(2, -1) == 1, info);
+
+            panes[1].current().view.grab_focus();
+            drag_row_sash(&row, row.width());
+            relayout(w);
+            r.check("dragging the sash to the right edge hides the right pane", sash_x() == row.width() - sash_width && shown(0) && !shown(1) && focused(0), info);
+            relayout(w - 60);
+            r.check("... also after the window is resized", sash_x() == row.width() - sash_width && !shown(1), info);
+            relayout(w);
+
+            let clicked = double_click_sash(&row);
+            relayout(w);
+            r.check("double click on the sash at the edge shows both panes again", clicked && hidden_side(&row).is_none() && shown(0) && shown(1) && (row.position() - (row.width() - sash_width) / 2).abs() <= 2, info);
+
+            drag_row_sash(&row, 0);
+            relayout(w);
+            drag_row_sash(&row, row.width() / 2);
+            relayout(w);
+            r.check("dragging the sash back shows the pane again", shown(0) && shown(1) && (row.position() - row.width() / 2).abs() <= 1, info);
+
+            drag_row_sash(&row, 0);
+            relayout(w);
+            panes[0].current().view.grab_focus();
+            relayout(w);
+            r.check("a focus moved into a hidden pane shows it", shown(0) && focused(0), info);
             true
         }));
     }

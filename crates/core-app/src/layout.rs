@@ -25,6 +25,31 @@ pub fn sash_hit(start_end: f64, end_start: f64, pos: f64) -> bool {
     pos >= start_end - SLACK && pos <= end_start + SLACK
 }
 
+/// A pane of a pair.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// Where a dragged sash goes: its position and the pane that is hidden completely, if any.
+///
+/// `wanted` is where the pointer puts the sash, `total` the space of both panes together. A pane
+/// stops at its smallest width (`min_left`, `min_right`) and disappears once the pointer is past
+/// half of it.
+pub fn drag_sash(wanted: i32, total: i32, min_left: i32, min_right: i32) -> (i32, Option<Side>) {
+    let left = wanted < min_left / 2;
+    let right = total - wanted < min_right / 2;
+    // In a very narrow row both can be true: the nearer edge wins.
+    if left && (!right || wanted <= total / 2) {
+        (0, Some(Side::Left))
+    } else if right {
+        (total.max(0), Some(Side::Right))
+    } else {
+        (wanted.min(total - min_right).max(min_left), None)
+    }
+}
+
 /// Two presses this close in time and place count as a double click.
 pub fn is_double_press(previous: Option<(std::time::Instant, f64, f64)>, now: std::time::Instant, x: f64, y: f64, max_ms: u64) -> bool {
     previous.is_some_and(|(t, px, py)| {
@@ -80,6 +105,22 @@ mod tests {
         assert!(!is_double_press(Some((t0, 10.0, 10.0)), t0 + Duration::from_millis(900), 10.0, 10.0, 400));
         assert!(!is_double_press(Some((t0, 10.0, 10.0)), t0 + Duration::from_millis(100), 40.0, 10.0, 400));
         assert!(!is_double_press(None, t0, 0.0, 0.0, 400));
+    }
+
+    #[test]
+    fn a_pane_is_hidden_past_half_of_its_smallest_width() {
+        // 1000 px for both panes, at least 200 (left) and 300 (right).
+        assert_eq!(drag_sash(500, 1000, 200, 300), (500, None));
+        assert_eq!(drag_sash(150, 1000, 200, 300), (200, None));
+        assert_eq!(drag_sash(100, 1000, 200, 300), (200, None));
+        assert_eq!(drag_sash(99, 1000, 200, 300), (0, Some(Side::Left)));
+        assert_eq!(drag_sash(-50, 1000, 200, 300), (0, Some(Side::Left)));
+        assert_eq!(drag_sash(800, 1000, 200, 300), (700, None));
+        assert_eq!(drag_sash(851, 1000, 200, 300), (1000, Some(Side::Right)));
+        assert_eq!(drag_sash(1200, 1000, 200, 300), (1000, Some(Side::Right)));
+        // Too narrow for both: the nearer edge.
+        assert_eq!(drag_sash(40, 200, 400, 400), (0, Some(Side::Left)));
+        assert_eq!(drag_sash(160, 200, 400, 400), (200, Some(Side::Right)));
     }
 
     #[test]

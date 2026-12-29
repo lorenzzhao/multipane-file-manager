@@ -3065,8 +3065,8 @@ const PAIR_ABOVE: &str = "New pair above (copies these folders)";
 const PAIR_BELOW: &str = "New pair below (copies these folders)";
 const PAIR_CLOSE: &str = "Close this pair of panes";
 
-use core_app::layout::{half_position, is_double_press, sash_hit};
-pub use core_app::layout::PAIR_SASH;
+use core_app::layout::{drag_sash, half_position, is_double_press, sash_hit};
+pub use core_app::layout::{Side, PAIR_SASH};
 
 /// Which rows get their left/right split reset to 50:50.
 #[derive(Clone, Copy)]
@@ -3257,14 +3257,118 @@ fn install_css(widget: &gtk::Widget) {
     gtk::style_context_add_provider_for_display(&display, &provider, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
 }
 
-fn is_on_sash(paned: &gtk::Paned, x: f64, y: f64) -> bool {
-    let (Some(start), Some(end)) = (paned.start_child(), paned.end_child()) else { return false };
-    let (Some(a), Some(b)) = (start.compute_bounds(paned), end.compute_bounds(paned)) else { return false };
-    if paned.orientation() == gtk::Orientation::Horizontal {
-        sash_hit((a.x() + a.width()) as f64, b.x() as f64, x)
-    } else {
-        sash_hit((a.y() + a.height()) as f64, b.y() as f64, y)
+/// The handle of `paned` (GTK has no getter for it).
+fn sash_widget(paned: &gtk::Paned) -> Option<gtk::Widget> {
+    let mut child = paned.first_child();
+    while let Some(c) = child {
+        if c.css_name() == "separator" {
+            return Some(c);
+        }
+        child = c.next_sibling();
     }
+    None
+}
+
+/// Where the handle of `paned` is, in the coordinates of `target`. The bounds of the panes would not
+/// do: a hidden pane keeps its old ones.
+pub fn sash_bounds(paned: &gtk::Paned, target: &impl IsA<gtk::Widget>) -> Option<gtk::graphene::Rect> {
+    sash_widget(paned)?.compute_bounds(target)
+}
+
+fn is_on_sash(paned: &gtk::Paned, x: f64, y: f64) -> bool {
+    let Some(sash) = sash_bounds(paned, paned) else { return false };
+    if paned.orientation() == gtk::Orientation::Horizontal {
+        sash_hit(sash.x() as f64, (sash.x() + sash.width()) as f64, x)
+    } else {
+        sash_hit(sash.y() as f64, (sash.y() + sash.height()) as f64, y)
+    }
+}
+
+/// The pane that is hidden because the sash of the pair `row` is at the edge. GTK may only shrink a
+/// pane below its smallest width while it is hidden, so that flag is the state.
+pub fn hidden_side(row: &gtk::Paned) -> Option<Side> {
+    if row.shrinks_start_child() {
+        Some(Side::Left)
+    } else if row.shrinks_end_child() {
+        Some(Side::Right)
+    } else {
+        None
+    }
+}
+
+/// Puts the sash of `row` at `position`, with the pane on side `hidden` (if any) not shown.
+fn place_sash(row: &gtk::Paned, position: i32, hidden: Option<Side>) {
+    row.set_shrink_start_child(hidden == Some(Side::Left));
+    row.set_shrink_end_child(hidden == Some(Side::Right));
+    row.set_position(position);
+}
+
+/// Both panes of `row` equally wide (and both visible).
+fn halve_row(row: &gtk::Paned) {
+    place_sash(row, half_position(row.width()), None);
+}
+
+/// The pointer has dragged the sash of `row` to `wanted`. Returns the position it gets.
+pub fn drag_row_sash(row: &gtk::Paned, wanted: i32) -> i32 {
+    let min_width = |w: Option<gtk::Widget>| w.map_or(0, |w| w.measure(gtk::Orientation::Horizontal, row.height()).0);
+    let total = row.width() - min_width(sash_widget(row));
+    let (position, hidden) = drag_sash(wanted, total, min_width(row.start_child()), min_width(row.end_child()));
+    place_sash(row, position, hidden);
+    position
+}
+
+/// Lets the sash of the pair `row` be dragged to the edges.
+///
+/// GTK's own drag stops at the smallest width of a pane, so the pointer is followed here as well, on
+/// the raw events (GTK's gesture claims the sequence). `paused`: a double click has just placed the sash.
+fn add_sash_to_edge(row: &gtk::Paned, paused: impl Fn() -> bool + 'static) {
+    // Distance between pointer and sash position, while the button is down on the sash.
+    let grip: Cell<Option<f64>> = Cell::new(None);
+    // GTK's drag moves the sash to its own idea of the position: ours wins.
+    let held: Rc<Cell<Option<i32>>> = Rc::new(Cell::new(None));
+    {
+        let held = held.clone();
+        row.connect_position_notify(move |row| {
+            if let Some(position) = held.get().filter(|p| *p != row.position()) {
+                row.set_position(position);
+            }
+        });
+    }
+    let events = gtk::EventControllerLegacy::new();
+    events.set_propagation_phase(gtk::PropagationPhase::Capture);
+    events.connect_event(move |controller, event| {
+        use gdk::EventType as E;
+        let Some(row) = controller.widget().and_then(|w| w.downcast::<gtk::Paned>().ok()) else { return glib::Propagation::Proceed };
+        match event.event_type() {
+            E::ButtonPress | E::TouchBegin => {
+                let primary = event.downcast_ref::<gdk::ButtonEvent>().is_none_or(|b| b.button() == gdk::BUTTON_PRIMARY);
+                let at = event_point(&row, event).filter(|(x, y)| primary && is_on_sash(&row, *x, *y));
+                grip.set(at.map(|(x, _)| x - f64::from(row.position())));
+            }
+            E::MotionNotify | E::TouchUpdate => {
+                if let (Some(grip), Some((x, _)), false) = (grip.get(), event_point(&row, event), paused()) {
+                    held.set(None);
+                    held.set(Some(drag_row_sash(&row, (x - grip).round() as i32)));
+                }
+            }
+            E::ButtonRelease | E::TouchEnd | E::TouchCancel | E::GrabBroken => {
+                grip.set(None);
+                held.set(None);
+            }
+            _ => {}
+        }
+        glib::Propagation::Proceed
+    });
+    row.add_controller(events);
+}
+
+/// The position of `event` in the coordinates of `widget`.
+fn event_point(widget: &gtk::Paned, event: &gdk::Event) -> Option<(f64, f64)> {
+    let (x, y) = event.position()?;
+    let native = widget.native()?;
+    let (dx, dy) = native.surface_transform();
+    let point = native.compute_point(widget, &gtk::graphene::Point::new((x - dx) as f32, (y - dy) as f32))?;
+    Some((f64::from(point.x()), f64::from(point.y())))
 }
 
 /// Double click on the sash of `paned` calls `reset`.
@@ -3308,6 +3412,10 @@ fn add_sash_reset(paned: &gtk::Paned, reset: impl Fn(&gtk::Paned) + 'static) {
             glib::Propagation::Proceed
         });
         paned.add_controller(legacy);
+    }
+    if paned.orientation() == gtk::Orientation::Horizontal {
+        let pinned = pinned.clone();
+        add_sash_to_edge(paned, move || pinned.get().is_some_and(|(until, _)| std::time::Instant::now() < until));
     }
     // MPFM_TRACE_SASH=1 prints what happens to the sash (see make_window).
     let trace = std::env::var_os("MPFM_TRACE_SASH").is_some();
@@ -3376,7 +3484,8 @@ impl Layout {
         row.set_hexpand(true);
         row.set_vexpand(true);
         // Double click on the sash: back to 50:50.
-        add_sash_reset(&row, |paned| paned.set_position(half_position(paned.width())));
+        add_sash_reset(&row, halve_row);
+        self.follow_hidden_pane(&row);
         let (strip, queue_button, bookmarks_button, fit) = self.pair_strip(&row);
         let queue = TaskQueue::new(self.state.clone());
         {
@@ -3410,9 +3519,8 @@ impl Layout {
         // The strip sits on the sash, in the middle of the row's height.
         let paned = row.clone();
         outer.connect_get_child_position(move |overlay, widget| {
-            let (a, b) = (paned.start_child()?.compute_bounds(overlay)?, paned.end_child()?.compute_bounds(overlay)?);
-            let gap_x = (a.x() + a.width()) as i32;
-            let gap = ((b.x() as i32) - gap_x).max(0);
+            let sash = sash_bounds(&paned, overlay)?;
+            let (gap_x, gap) = (sash.x() as i32, sash.width() as i32);
             // Too low for every button: some fold into the "more" menu (applied after this
             // allocation, which then runs again).
             fit.request(overlay);
@@ -3953,6 +4061,10 @@ impl Layout {
     fn pair_transfer(&self, index: usize, side: usize, action: &str) {
         let panes = self.panes();
         let Some(source) = panes.get(index * 2 + side) else { return };
+        if self.is_hidden(index * 2 + side) {
+            // Its selection cannot be seen: show it first, the user can then click again.
+            return self.show_pane(index * 2 + side);
+        }
         source.current().view.grab_focus();
         if let Some(window) = self.root.root().and_then(|r| r.downcast::<gtk::ApplicationWindow>().ok()) {
             gio::prelude::ActionGroupExt::activate_action(&window, action, None);
@@ -3978,7 +4090,7 @@ impl Layout {
     fn pair_close(self: &Rc<Self>, index: usize) {
         if self.close_pair(index) {
             let panes = self.panes();
-            panes[index.min(panes.len() / 2 - 1) * 2].current().view.grab_focus();
+            self.focus_visible(index.min(panes.len() / 2 - 1) * 2);
         }
     }
 
@@ -4032,6 +4144,7 @@ impl Layout {
         let Some(active) = panes.iter().position(|p| focus.is_ancestor(&p.root) || focus == p.root) else {
             return;
         };
+        self.show_pane(active);
         self.last_active.set(active);
         for (i, pane) in panes.iter().enumerate() {
             pane.set_active(i == active);
@@ -4060,6 +4173,52 @@ impl Layout {
     /// All panes in Tab order.
     pub fn panes(&self) -> Vec<Rc<Pane>> {
         self.rows.borrow().iter().flat_map(|p| [p.left.clone(), p.right.clone()]).collect()
+    }
+
+    /// True if pane `index` is not shown because the sash is at its edge.
+    pub fn is_hidden(&self, index: usize) -> bool {
+        let side = if index % 2 == 0 { Side::Left } else { Side::Right };
+        self.rows.borrow().get(index / 2).is_some_and(|p| hidden_side(&p.row) == Some(side))
+    }
+
+    /// Shows pane `index` again if it is hidden.
+    pub fn show_pane(&self, index: usize) {
+        if self.is_hidden(index) {
+            if let Some(row) = self.row_paned(index / 2) {
+                halve_row(&row);
+            }
+        }
+    }
+
+    /// Focuses pane `index`, or the other one of its pair if that one is hidden.
+    pub fn focus_visible(&self, index: usize) {
+        let index = if self.is_hidden(index) { index ^ 1 } else { index };
+        if let Some(pane) = self.panes().get(index) {
+            pane.current().view.grab_focus();
+        }
+    }
+
+    /// The next visible pane after `from`, `step` = 1 forward or -1 backward (wraps around).
+    pub fn next_visible(&self, from: usize, step: isize) -> usize {
+        let count = self.rows.borrow().len() * 2;
+        (1..count as isize)
+            .map(|i| (from as isize + i * step).rem_euclid(count as isize) as usize)
+            .find(|i| !self.is_hidden(*i))
+            .unwrap_or(from)
+    }
+
+    /// When a pane of `row` gets hidden while it has the focus, the other one takes it.
+    fn follow_hidden_pane(self: &Rc<Self>, row: &gtk::Paned) {
+        for property in ["shrink-start-child", "shrink-end-child"] {
+            let weak = Rc::downgrade(self);
+            row.connect_notify_local(Some(property), move |row, _| {
+                let Some(layout) = weak.upgrade() else { return };
+                let active = layout.last_active();
+                if layout.pair_index(row) == Some(active / 2) && layout.is_hidden(active) {
+                    layout.focus_visible(active);
+                }
+            });
+        }
     }
 
     /// The left/right divider of pair `index` (for tests).
@@ -4233,7 +4392,7 @@ impl Layout {
             };
             // A row is as wide as the layout; the row itself may not be laid out yet.
             if reset && self.root.width() > 0 {
-                pair.row.set_position(half_position(self.root.width()));
+                place_sash(&pair.row, half_position(self.root.width()), None);
             }
         }
     }
