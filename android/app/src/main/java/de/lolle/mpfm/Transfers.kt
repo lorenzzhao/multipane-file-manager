@@ -30,6 +30,12 @@ class TransferService : Service() {
         if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC) else startForeground(1, n)
         return START_NOT_STICKY
     }
+
+    /** Android 15 and newer end a data-sync service after 6 hours a day; without this the app would crash. */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        // `Transfers.running` stays true until the work is done, so the service is not started again (and refused) for the same work.
+        stopSelf()
+    }
 }
 
 object Transfers {
@@ -80,6 +86,7 @@ object OpenFile {
 
     /** An APK goes straight to the system installer; the app first needs the "install unknown apps" permission. */
     private fun installApk(context: Context, f: File): String? {
+        if (!BuildConfig.INSTALL_APPS) return "The Google Play version of this app cannot install apps."
         if (Build.VERSION.SDK_INT >= 26 && !context.packageManager.canRequestPackageInstalls()) {
             context.startActivity(
                 Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, android.net.Uri.parse("package:${context.packageName}"))

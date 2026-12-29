@@ -26,6 +26,7 @@ sealed class Dlg {
     data object Settings : Dlg()
     data object Tasks : Dlg()
     data object About : Dlg()
+    data object Privacy : Dlg()
     data class Viewer(val path: String) : Dlg()
     data class Result(val title: String, val text: String) : Dlg()
 }
@@ -124,7 +125,7 @@ fun TasksDialog(c: Controller, onClose: () -> Unit) {
 }
 
 @Composable
-fun SettingsDialog(c: Controller, onAbout: () -> Unit, onClose: () -> Unit) {
+fun SettingsDialog(c: Controller, onAbout: () -> Unit, onPrivacy: () -> Unit, onClose: () -> Unit) {
     @Composable fun row(label: String, key: String, on: Boolean, set: (Boolean) -> Unit = { c.setSetting(key, it) }) {
         Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             Text(label, Modifier.weight(1f))
@@ -142,6 +143,7 @@ fun SettingsDialog(c: Controller, onAbout: () -> Unit, onClose: () -> Unit) {
                 row("Restore folders and tabs at start", "restore_session", c.restore)
                 row("Remove finished tasks automatically", "auto_clear_finished", c.autoClear)
                 TextButton(onClick = onAbout, modifier = Modifier.heightIn(min = 48.dp)) { Text("About and licences…") }
+                TextButton(onClick = onPrivacy, modifier = Modifier.heightIn(min = 48.dp)) { Text("Privacy policy…") }
             }
         },
         confirmButton = { TextButton(onClick = onClose) { Text("Close") } },
@@ -266,17 +268,27 @@ fun SessionsDialog(c: Controller, onClose: () -> Unit) {
 }
 
 @Composable
-fun AboutDialog(c: Controller, onClose: () -> Unit) {
-    val lines = remember {
-        fun asset(n: String) = c.context.assets.open(n).bufferedReader().use { it.readText() }
-        ("Multipane File Manager 0.10.9 (MIT licence)\n\n" + asset("LICENSE") + "\n\n" + asset("THIRD_PARTY_NOTICES.md")).lines()
+fun AboutDialog(c: Controller, onClose: () -> Unit) = AssetDialog(c, "About and licences", "Multipane File Manager ${BuildConfig.VERSION_NAME} (MIT licence)", "LICENSE", "THIRD_PARTY_NOTICES.md", mono = true, onClose = onClose)
+
+/** Markdown as plain text: wrapped lines joined, so that they fit any screen width, and the marks removed. */
+fun plainText(md: String) = md
+    .replace(Regex("""(?<=[^\n])\n {0,2}(?=[^\s#-])"""), " ")
+    .replace(Regex("(?m)^#+ (.*)$")) { it.groupValues[1].uppercase() }
+    .replace(Regex("(?m)^- "), "• ").replace(Regex("(?m)^---$"), "").replace("**", "").replace("`", "")
+
+/** Shows text files that ship with the app, one after the other. */
+@Composable
+fun AssetDialog(c: Controller, title: String, head: String, vararg files: String, mono: Boolean = false, onClose: () -> Unit) {
+    val lines = remember(title) {
+        (listOf(head).filter { it.isNotEmpty() } + files.map { n -> c.context.assets.open(n).bufferedReader().use { it.readText() } }).joinToString("\n\n")
+            .let { if (mono) it else plainText(it) }.lines()
     }
     AlertDialog(
         onDismissRequest = onClose,
-        title = { Text("About and licences") },
+        title = { Text(title) },
         text = {
             LazyColumn {
-                items(lines.size) { i -> Text(lines[i], style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace) }
+                items(lines.size) { i -> Text(lines[i], style = MaterialTheme.typography.bodySmall, fontFamily = if (mono) FontFamily.Monospace else null) }
             }
         },
         confirmButton = { TextButton(onClick = onClose) { Text("Close") } },

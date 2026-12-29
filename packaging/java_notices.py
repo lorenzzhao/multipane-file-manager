@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Notices of the Java/Kotlin libraries inside the Android app (a section for gen_notices.py --extra).
 
-Reads the output of `gradlew :app:dependencies --configuration releaseRuntimeClasspath` and takes the
+Reads the output of `gradlew :app:dependencies --configuration playReleaseRuntimeClasspath` and takes the
 LICENSE and NOTICE files out of the libraries in the Gradle cache. Texts that a library does not ship
 come from packaging/licenses/java/ (copied from its repository). Use packaging/android-notices.sh.
 

@@ -12,22 +12,48 @@ android {
         applicationId = "de.lolle.mpfm"
         minSdk = 26
         targetSdk = 36
-        versionCode = 20
-        versionName = "0.10.9"
+        versionCode = 21
+        versionName = "0.10.10"
         ndk { abiFilters += listOf("x86_64", "arm64-v8a") }
     }
 
+    // Two versions from one source (AN-40): "direct" for own devices, "play" for Google Play.
+    flavorDimensions += "store"
+    productFlavors {
+        create("direct") { dimension = "store"; isDefault = true; buildConfigField("boolean", "INSTALL_APPS", "true") }
+        create("play") { dimension = "store"; buildConfigField("boolean", "INSTALL_APPS", "false") }
+    }
+
+    // The key and its password come from packaging/build-play.sh; without them the release stays unsigned.
+    val keystore = System.getenv("MPFM_KEYSTORE")
+    if (!keystore.isNullOrEmpty()) signingConfigs.create("upload") {
+        storeFile = file(keystore)
+        storePassword = System.getenv("MPFM_KEYSTORE_PASSWORD")
+        keyAlias = "upload"
+        keyPassword = System.getenv("MPFM_KEYSTORE_PASSWORD")
+    }
     buildTypes {
-        release { isMinifyEnabled = false }
+        release {
+            isMinifyEnabled = false
+            signingConfig = signingConfigs.findByName("upload")
+        }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions { jvmTarget = "17" }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
     packaging { resources.excludes += listOf("META-INF/{AL2.0,LGPL2.1}", "META-INF/DEPENDENCIES", "META-INF/LICENSE*", "META-INF/NOTICE*", "META-INF/versions/**", "META-INF/*.kotlin_module") }
 }
+
+// The privacy policy of the repository is also shown in the app.
+val privacyAsset = tasks.register<Copy>("privacyAsset") {
+    from(rootProject.file("../PRIVACY.md"))
+    into(layout.buildDirectory.dir("generated/privacyAsset"))
+}
+android.sourceSets["main"].assets.srcDir(layout.buildDirectory.dir("generated/privacyAsset"))
+tasks.named("preBuild") { dependsOn(privacyAsset) }
 
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2025.07.00")

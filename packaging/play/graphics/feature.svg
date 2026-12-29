@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Feature graphic for Google Play (1024x500). Original artwork of this project, MIT licensed like the rest. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="500" viewBox="0 0 1024 500">
+  <rect width="1024" height="500" fill="#2b2f36"/>
+  <g transform="translate(90,90) scale(2.5)">
+    <rect x="14" y="20" width="48" height="42" rx="4" fill="#e95420"/>
+    <rect x="66" y="20" width="48" height="42" rx="4" fill="#f2f2f2"/>
+    <rect x="14" y="66" width="48" height="42" rx="4" fill="#f2f2f2"/>
+    <rect x="66" y="66" width="48" height="42" rx="4" fill="#f2f2f2"/>
+    <g fill="#2b2f36" opacity="0.55">
+      <rect x="20" y="28" width="30" height="4" rx="2"/><rect x="20" y="38" width="36" height="4" rx="2"/><rect x="20" y="48" width="24" height="4" rx="2"/>
+      <rect x="72" y="28" width="30" height="4" rx="2"/><rect x="72" y="38" width="36" height="4" rx="2"/><rect x="72" y="48" width="24" height="4" rx="2"/>
+      <rect x="20" y="74" width="30" height="4" rx="2"/><rect x="20" y="84" width="36" height="4" rx="2"/><rect x="20" y="94" width="24" height="4" rx="2"/>
+      <rect x="72" y="74" width="30" height="4" rx="2"/><rect x="72" y="84" width="36" height="4" rx="2"/><rect x="72" y="94" width="24" height="4" rx="2"/>
+    </g>
+  </g>
+  <g font-family="Ubuntu, sans-serif" fill="#f2f2f2">
+    <text x="440" y="225" font-size="54" font-weight="bold">Multipane</text>
+    <text x="440" y="290" font-size="54" font-weight="bold">File Manager</text>
+    <text x="440" y="345" font-size="28" fill="#c8ccd2">Two panes. Tabs. Network shares.</text>
+  </g>
+</svg>

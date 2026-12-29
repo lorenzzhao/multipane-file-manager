@@ -1,7 +1,9 @@
 package de.lolle.mpfm
 
 import android.Manifest
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -12,7 +14,9 @@ import android.os.Environment
 import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
@@ -96,25 +100,40 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/** The storage permissions of Android 8 to 10, which do not know the all-files permission. */
+private val OLD_STORAGE = arrayOf(android.Manifest.permission.READ_EXTERNAL_STORAGE, android.Manifest.permission.WRITE_EXTERNAL_STORAGE)
+
 /** True once the app may read and write all shared storage with plain file paths. */
-fun hasAllFilesAccess(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager()
+fun hasAllFilesAccess(context: Context): Boolean =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) Environment.isExternalStorageManager()
+    else OLD_STORAGE.all { context.checkSelfPermission(it) == PackageManager.PERMISSION_GRANTED }
 
 @Composable
 fun Root(activity: ComponentActivity, onController: (Controller) -> Unit) {
-    var granted by remember { mutableStateOf(hasAllFilesAccess()) }
+    var granted by remember { mutableStateOf(hasAllFilesAccess(activity)) }
     val owner = LocalLifecycleOwner.current
     DisposableEffect(owner) {
-        val obs = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) granted = hasAllFilesAccess() }
+        val obs = LifecycleEventObserver { _, e -> if (e == Lifecycle.Event.ON_RESUME) granted = hasAllFilesAccess(activity) }
         owner.lifecycle.addObserver(obs)
         onDispose { owner.lifecycle.removeObserver(obs) }
+    }
+    // Android 8 to 10: the system dialog; once it is refused for good the system shows it no more, so the settings page opens instead.
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        granted = hasAllFilesAccess(activity)
+        if (!granted && OLD_STORAGE.none { p -> activity.shouldShowRequestPermissionRationale(p) })
+            activity.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:${activity.packageName}")))
     }
     if (!granted) {
         Column(Modifier.fillMaxSize().systemBarsPadding().padding(24.dp), verticalArrangement = Arrangement.Center) {
             Text("Multipane File Manager needs access to all files to copy, move and delete them.", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            Text("Your files stay on this device. They leave it only when you copy them to a server you entered, share them, or open them in another app.")
             Spacer(Modifier.height(16.dp))
             Button(onClick = {
-                activity.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${activity.packageName}")))
-            }, modifier = Modifier.heightIn(min = 48.dp)) { Text("Open settings") }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R)
+                    activity.startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:${activity.packageName}")))
+                else ask.launch(OLD_STORAGE)
+            }, modifier = Modifier.heightIn(min = 48.dp)) { Text(if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) "Open settings" else "Allow access") }
         }
     } else {
         val c = remember {
@@ -277,9 +296,10 @@ fun Screen(c: Controller) {
         Dlg.Bookmarks -> BookmarksDialog(c) { dialog = null }
         Dlg.Servers -> ServersDialog(c) { dialog = null }
         Dlg.Sessions -> SessionsDialog(c) { dialog = null }
-        Dlg.Settings -> SettingsDialog(c, { dialog = Dlg.About }) { dialog = null }
+        Dlg.Settings -> SettingsDialog(c, { dialog = Dlg.About }, { dialog = Dlg.Privacy }) { dialog = null }
         Dlg.Tasks -> TasksDialog(c) { dialog = null }
         Dlg.About -> AboutDialog(c) { dialog = null }
+        Dlg.Privacy -> AssetDialog(c, "Privacy policy", "", "PRIVACY.md") { dialog = null }
         is Dlg.Viewer -> ViewerDialog(d.path) { dialog = null }
         is Dlg.Result -> InfoDialog(d.title, d.text, mono = true) { dialog = null }
     }
