@@ -204,6 +204,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
     // ---- settings -------------------------------------------------------------------------
     fun loadSettings() {
         servers = Smb.loadServers(context)
+        thread { Pictures.clean(context) }
         nat("cfg_get").lines().forEach {
             val f = it.split('\t')
             if (f.size == 2) when (f[0]) {
@@ -278,6 +279,9 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         pane.current = nat("cycle", pane.current, step, pane.tabs.size).toIntOrNull() ?: 0
     }
 
+    /** The saved login for the server of the network path `path`. */
+    fun loginFor(path: String): SmbLogin? = if (Smb.isSmb(path)) Smb.split(path).first.let { host -> servers.firstOrNull { it.host.equals(host, true) } } else null
+
     private fun reloadSmb(t: TabState, force: Boolean = false) {
         val dir = t.dir.path
         t.loading = true
@@ -308,9 +312,10 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         }.start()
     }
 
-    /** Header sort buttons: sorts by `column` (newest or largest first); tapping it again flips the direction. */
-    fun toggleSort(t: TabState, column: Int) {
-        if (t.sort == column) t.desc = !t.desc else { t.sort = column; t.desc = true }
+    /** Sorts the tab by `column`; the choice is saved with the session. */
+    fun setSort(t: TabState, column: Int, desc: Boolean) {
+        t.sort = column
+        t.desc = desc
         reload(t)
         saveSession()
     }
@@ -515,12 +520,18 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
      * Hands a file of a network folder to the app chooser. Videos and music are read by the player
      * straight from the server; other files are downloaded to the cache first.
      */
-    fun openRemote(path: String) {
+    /** "Open with…": always shows the list of apps. */
+    fun openWith(t: TabState, e: Entry) {
+        val f = File(t.dir, e.name)
+        if (isSmb(t)) openRemote(f.path, true) else OpenFile.view(context, f, true)?.let { toast(it) }
+    }
+
+    fun openRemote(path: String, choose: Boolean = false) {
         if (StreamProvider.streams(Vfs.name(path))) {
             thread {
                 val size = runCatching { Vfs.size(path) }
                 ui.post {
-                    size.onSuccess { s -> StreamProvider.view(context, path, s)?.let { toast(it) } }.onFailure { toast(Smb.friendly(it)) }
+                    size.onSuccess { s -> StreamProvider.view(context, path, s, choose)?.let { toast(it) } }.onFailure { toast(Smb.friendly(it)) }
                 }
             }
             return
@@ -538,7 +549,7 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
                 while (!j.cancel) { val n = i.read(buf); if (n < 0) break; o.write(buf, 0, n); done += n; j.fraction = (done.toFloat() / total).coerceIn(0f, 1f) }
             } }
             complete = !j.cancel
-        }, { if (complete) OpenFile.view(context, out)?.let { toast(it) } })
+        }, { if (complete) OpenFile.view(context, out, choose)?.let { toast(it) } })
     }
 
     private fun showSmb(t: TabState, a: SmbAddress) {

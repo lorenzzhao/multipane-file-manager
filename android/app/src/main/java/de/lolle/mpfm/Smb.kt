@@ -39,8 +39,9 @@ fun parseSmbAddress(text: String): SmbAddress? {
 object Smb {
     const val PREFIX = "/smb/"
     private class Conn(val client: SMBClient, val connection: Connection, val session: Session)
-    private val conns = HashMap<String, Conn>()
-    private val shares = HashMap<String, DiskShare>()
+    // Pictures, listings and transfers use these from several threads.
+    private val conns = java.util.concurrent.ConcurrentHashMap<String, Conn>()
+    private val shares = java.util.concurrent.ConcurrentHashMap<String, DiskShare>()
     private var cryptoReady = false
 
     fun isSmb(path: String) = path.startsWith(PREFIX)
@@ -69,8 +70,9 @@ object Smb {
     fun connect(l: SmbLogin): String? = try {
         prepareCrypto()
         val key = l.host.lowercase()
-        conns.remove(key)?.let { runCatching { it.connection.close() } }
-        shares.keys.filter { it.startsWith("$key/") }.forEach { shares.remove(it)?.let { s -> runCatching { s.close() } } }
+        // Close the old connection without a goodbye: if it is dead, waiting for the answer takes a minute.
+        shares.keys.filter { it.startsWith("$key/") }.forEach { shares.remove(it) }
+        conns.remove(key)?.let { runCatching { it.connection.close(true) } }
         val client = SMBClient()
         val connection = client.connect(l.host)
         val auth = if (l.user.isEmpty()) AuthenticationContext.guest()
@@ -82,6 +84,17 @@ object Smb {
     /** Blocking: connects with `saved` unless the host is connected already (`force` reconnects anyway, for a connection that went stale). Returns an error text or null. */
     @Synchronized
     fun ensure(saved: SmbLogin, force: Boolean = false): String? = if (!force && isConnected(saved.host)) null else connect(saved)
+
+    /** The connection to `host` as it is now (see `replace`). */
+    fun current(host: String): Any? = conns[host.lowercase()]
+
+    /** Blocking: logs in again after `broken` (from `current`) has failed, unless another thread has done so already. Returns an error text or null. */
+    @Synchronized
+    fun replace(saved: SmbLogin, broken: Any?): String? = ensure(saved, force = current(saved.host) === broken)
+
+    /** True if `e` is the server's answer about the file itself; logging in again would not help. */
+    fun isAnswer(e: Throwable) = e is com.hierynomus.mssmb2.SMBApiException && e.status in setOf(
+        NtStatus.STATUS_OBJECT_NAME_NOT_FOUND, NtStatus.STATUS_OBJECT_PATH_NOT_FOUND, NtStatus.STATUS_ACCESS_DENIED, NtStatus.STATUS_SHARING_VIOLATION)
 
     private fun listShares(host: String): List<Entry> {
         val conn = conns[host.lowercase()]?.takeIf { it.connection.isConnected } ?: throw java.io.IOException("Not connected to $host")
@@ -101,6 +114,7 @@ object Smb {
             "OBJECT_NAME_NOT_FOUND" in m || "OBJECT_PATH_NOT_FOUND" in m -> "Not found"
             e is java.net.UnknownHostException -> "Unknown host: ${e.message}"
             e is java.net.ConnectException || e is java.net.SocketTimeoutException -> "Cannot reach the server"
+            "already been closed" in m || e is com.hierynomus.protocol.transport.TransportException -> "The connection to the server was lost"
             m.isNotEmpty() -> m
             else -> e.javaClass.simpleName
         }

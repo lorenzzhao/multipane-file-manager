@@ -130,13 +130,13 @@ Checked on 2026-12-20: `cargo test --workspace` (198 tests) and the headless sel
 | AN-4 | **Layout:** two panes per pair. In landscape they sit side by side, in portrait one above the other. Rotation shall keep all pane state (folders, selection). | ✔ |
 | AN-5 | **Focus ratio:** on phones (shortest screen side under 600 dp) the focused pane shall automatically get the bigger part of the space (68 %), the other the rest; changing the focus animates the change. Larger screens keep 50 : 50. | ✔ |
 | AN-6 | The focused pane shall be marked (accent frame and filled path bar). | ✔ |
-| AN-7 | **Touch operation:** a tap opens a folder; a long-press starts the selection; while a selection exists, a tap toggles items. Copy, Move and Delete work on the selection. | ✔ |
+| AN-7 | **Touch operation:** a tap opens a folder; a long-press starts the selection and opens no menu; while a selection exists, a tap toggles items and a long-press adds one. Copy, Move and Delete work on the selection. While a selection exists, a file menu icon (☰) next to the bookmark star in the top row opens the menu for the selected entries. | ✔ |
 | AN-8 | The source of an operation is the pane that holds the selection (the focused one if both do); the target is the other pane's folder, so the target can be navigated without losing the selection. | ✔ |
 | AN-9 | The system back gesture shall go to the parent folder of the focused pane before it leaves the app. | ✔ |
 | AN-10 | Operations shall run in the core task queue with a progress bar and shall survive rotation. Long jobs should keep running while the app is in the background (foreground service, no notification: AN-31). | ◇ (foreground service built and started; not observed on a phone) |
 | AN-11 | There is no trash on Android: Delete is permanent and always asks first. (`core-ops` is built without the `trash` feature.) | ✔ |
 | AN-12 | GVfs, SFTP/FTP mounts, MTP, drag and drop to other apps and a file clipboard are not part of the first version. **SMB (Samba)** is built in through SMBJ: `smb://host[/share/path]` in the address line, or "Connect to server…", opens the login dialog for an unknown server; the server's shares then appear as folders. Servers are kept in a manageable list (Servers…, with the password encrypted by the Android Keystore), so a saved server opens without asking. Browse, open, copy, move, delete, rename and new folder work (videos and music are not downloaded first: the player reads them from the server while it plays), but not the shared tools (find, checksums, archives) on network folders. | ◇ |
-| AN-13 | Opening a file shall hand it to the matching app through the system (`ACTION_VIEW` via a content URI). Sharing files should use the system share sheet. | ✔ open (system chooser appeared); ◇ share |
+| AN-13 | Opening a file shall hand it to the matching app through the system (`ACTION_VIEW` via a content URI). When several apps fit, the system asks and offers *Just once* and *Always*; after *Always* files of that type open in the remembered app without asking. *Open with…* in the file menu always shows the app list, so another app can still be used. A file of unknown type always shows the list without *Always*, because the choice would apply to every kind of file. Files opened one after another in the same app shall use one instance of it: the new file replaces the one shown. Sharing files should use the system share sheet. | ✔ open; ◇ share |
 | AN-14 | Add rename, new folder, sort order, hidden files and filter with touch-friendly controls; a conflict prompt (skip / keep both / overwrite) shall replace the fixed keep-both policy. | ✔ rename, new folder, conflict prompt; ◇ sort, hidden files, filter |
 | AN-15 | Settings, bookmarks and sessions shall live in the app's private storage (via `set_base_dirs`) and use the same TOML formats as Linux. | ✔ session in the app-private folder; ◇ settings, bookmarks, saved sessions |
 | AN-16 | Archives (browse, extract, create zip), find, checksums and compare/sync shall be offered through the shared `core-tools`, with touch-friendly dialogs. | ✔ zip, archive browse, checksum; ◇ extract, find, compare/sync (core tested) |
@@ -146,7 +146,7 @@ Checked on 2026-12-20: `cargo test --workspace` (198 tests) and the headless sel
 | AN-20 | **Packaging:** a debug-signed APK for own devices; a signed release APK needs the owner's keystore (kept outside the repository). The APK shall carry the licence and third-party notices. | ◐ debug APK with licence and third-party notices (About dialog verified); release keystore outstanding |
 | AN-21 | **Sash:** the divider between the two panes can be dragged (double tap resets it); the chosen share applies to whichever pane has the focus, so the focus still alternates which pane is bigger. | ✔ |
 | AN-22 | **Preview area:** when switched on (pane menu) it takes the place of the smaller, unfocused pane and shows the image last tapped in the focused pane. | ✔ |
-| AN-23 | **Menus:** four menus without duplicates and without entries that have an obvious control elsewhere (new tab, tab switching, address editing). *Global* (top row ⋮): find, compare, connect to / manage servers, bookmarks manager, sessions, settings. *Pane* (tabs line ⋮): preview area, task queue, recent folders, reopen closed tab, reset split, tab caption style and lines (as on Linux). *Tab* (path bar ⋮): select all/none, new folder, sort, hidden files, thumbnails, filter. *Context menu* (long press on an entry, or on the selection): copy, move, delete, rename, view, share, zip/extract, checksums. | ✔ |
+| AN-23 | **Menus:** four menus without duplicates and without entries that have an obvious control elsewhere (new tab, tab switching, address editing). *Global* (top row ⋮): find, compare, connect to / manage servers, bookmarks manager, sessions, settings. *Pane* (tabs line ⋮): preview area, task queue, recent folders, reopen closed tab, reset split, tab caption style and lines (as on Linux). *Tab* (path bar ⋮): select all/none, new folder, sort, hidden files, thumbnails, filter. *File menu* (top row ☰, shown only while entries are selected): copy, move, delete, rename, open with, view, share, zip/extract, checksums. | ✔ |
 | AN-24 | **Task queue:** copy/move/delete on network folders run as queued background jobs (one at a time, foreground service); the progress popup has Hide and Cancel, and every job is listed with the core tasks in the task queue (pane menu, or a tap on the progress strip). | ✔ |
 | AN-25 | **Bookmark button** in the command row: a tap opens the bookmark menu: bookmark current folder, remove bookmark (greyed out when not bookmarked), bookmark manager, and the bookmarks. | ✔ |
 | AN-26 | Opening an `.apk` hands it to the system installer (needs the "Install unknown apps" permission, which the app asks for); photos honour their EXIF rotation. | ✔ |
@@ -157,10 +157,11 @@ Checked on 2026-12-20: `cargo test --workspace` (198 tests) and the headless sel
 | AN-31 | **No notification:** the app shall not ask for the notification permission and shall show no notification of its own. On Android 13 and newer the system then shows none for the background service; on older versions Android shows its own mandatory entry for a foreground service while it runs. | ✔ (emulator, Android 16) |
 | AN-32 | **Restore after a restart:** the session restores all tabs including network tabs (`/smb/host/share/folder`, kept even though they are not a folder on disk), the pane pair that was shown and the pane that had the focus. A restored network tab, a bookmark or a history entry on a saved server logs in with the saved login before it lists, so "Not connected to <host>" does not appear for a saved server. | ✔ restore (emulator, bridge test `network_tabs_survive_a_restore`); ◇ login to a real server |
 | AN-33 | **Item lines:** each entry shows its name, and below it a subtitle with size (files only) and modification date and time in the device's format; no columns. Entries without a date show only the size. | ✔ (emulator) |
-| AN-34 | **Sort buttons (CR-10, CR-16):** two icon buttons at the right of the tab line sort the current tab by date and by size. The first tap on a button selects that column, descending (newest or largest first); each further tap flips the direction. The active button is highlighted and shows ▼ or ▲. Sorting by name stays in the tab menu. The choice is saved with the session. | ✔ select; ◇ flip (not seen on screen) |
+| AN-34 | **Sorting (CR-10, CR-16):** the sort order of the current tab (name, size, modified; ascending or descending) is chosen in the tab menu (path bar ⋮) only. The tab line has no sort buttons: sorting belongs to the tab, not to the pane, and the space is needed for the tabs. The choice is saved with the session at once. | ✔ |
 | AN-35 | **Rename field:** the name field of the Rename dialog wraps a long name over up to six lines, so the whole name is visible and the cursor can be placed anywhere; the file name without its extension is preselected. | ✔ (emulator) |
 | AN-36 | **Sash to the edge:** the sash between the two panes can be dragged all the way to the top or bottom edge (left or right in landscape). Then the pane on that side is not shown at all, only the sash handle remains, and the other pane has the focus. The handle follows the finger, and at a screen edge the system Back gesture does not take over the drag. Dragging the handle back (or a double tap) shows both panes again. | ✔ (emulator, portrait and landscape) |
 | AN-37 | **Long names in the list:** a name never disappears from its row. A name that does not fit on one line wraps to a second line; a name that needs more than two lines is shortened in the middle with `…`, so its beginning and its end (with the extension) stay visible. The switch "Wrap long file names" in the settings (on by default, kept over a restart, applied at once) turns the wrapping off; every name then takes one line and is shortened in the middle. Rows with short names keep their height. Screen readers get the full name. | ✔ (emulator) |
+| AN-38 | **Pictures in network folders:** the preview area (AN-22) and the thumbnails shall show pictures of SMB shares like those on the device, with the camera's rotation. A picture is fetched into a temporary file that is deleted right after decoding; decoded pictures are kept in memory only. Thumbnails use the small picture embedded in a photo when there is one, so that only the beginning of the file is read, and they never delay the preview. While a picture loads the preview says so; if it fails it shows the reason, and a tap tries again. When the server has dropped the connection, the app logs in again by itself. | ✔ (emulator with a Samba server) |
 
 ## Part 4 – Windows extension (`app-gtk` on Windows)
 
@@ -253,13 +254,13 @@ How each requirement is verified. `t:name` is a Rust test (`#[test] fn name`, an
 | AN-4 | m:emulator rotation |
 | AN-5 | t:a_phone_gives_the_focused_pane_the_bigger_share |
 | AN-6 | m:emulator screenshot |
-| AN-7 | m:emulator |
+| AN-7 | m:emulator: long press selects without a menu; ☰ appears with a selection and opens the menu; it also fits on a 360 dp wide screen |
 | AN-8 | m:emulator |
 | AN-9 | m:emulator |
 | AN-10 | m:emulator; not seen on a phone |
 | AN-11 | t:without_a_system_trash_the_error_is_clear; t:status_text_and_delete_prompt |
 | AN-12 | m:emulator against an unreachable host only; no SMB test server is available |
-| AN-13 | m:emulator (system chooser appeared) |
+| AN-13 | m:emulator: Just once / Always offered; remembered app opens without asking; Open with… still shows the list; three videos in a row give one player instance (test app built like VLC, and a plain one) |
 | AN-14 | t:copy_with_each_conflict_policy_and_verify; t:mkdir_and_rename_validate_names |
 | AN-15 | t:settings_bookmarks_and_sessions_live_in_the_injected_folders |
 | AN-16 | t:find_checksums_compare_sync; t:zip_extract_and_browse |
@@ -280,10 +281,11 @@ How each requirement is verified. `t:name` is a Rust test (`#[test] fn name`, an
 | AN-31 | m:`dumpsys notification` shows none; `aapt` shows no notification permission |
 | AN-32 | t:network_tabs_survive_a_restore; m:emulator restart keeps the tab and the focused pane |
 | AN-33 | m:emulator screenshot |
-| AN-34 | m:emulator screenshot of the active button; the direction flip not yet seen |
+| AN-34 | m:emulator: no sort buttons in the tab line; each order and direction chosen in the tab menu; kept after a forced stop |
 | AN-35 | m:emulator, Rename of a file with a 80-character name |
 | AN-36 | m:emulator, several drags in a row to both edges and back, handle position compared with the finger; double tap at both edges |
 | AN-37 | m:emulator, names of three lengths with the switch on and off, restart |
+| AN-38 | m:emulator with a Samba server in a container: JPEG, PNG, rotated photo, embedded thumbnail, broken file, connection cut, server off and on again; pictures on the device still work |
 | WN-1 | m:CI build only |
 | WN-2 | t:user_folders_follow_the_platform_conventions |
 | WN-3 | t:windows_addresses_are_clickable_too; t:long_windows_paths_get_the_verbatim_prefix_for_listing; t:windows_separators_are_recognised_only_on_windows |

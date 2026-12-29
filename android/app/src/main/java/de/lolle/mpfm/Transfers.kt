@@ -54,12 +54,23 @@ object OpenFile {
 
     private fun mime(f: File) = MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase()) ?: "*/*"
 
+    /**
+     * Starts the app for `view`. The system asks "Just once / Always" when several apps fit, and uses the remembered app after "Always".
+     * `choose` always shows the app list ("Open with…"). So does an unknown file type, because "Always" would then apply to every kind of file.
+     */
+    fun start(context: Context, view: Intent, name: String, choose: Boolean) {
+        // On the file's own intent, so the flags also reach the app when it is picked from a list: the app runs in its one own task,
+        // and a new file replaces the one it shows instead of adding another instance on top.
+        view.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        val ask = choose || view.type == "*/*"
+        context.startActivity((if (ask) Intent.createChooser(view, name) else view).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+    }
+
     /** Null when an app opened the file, else a message. */
-    fun view(context: Context, f: File): String? = if (f.extension.equals("apk", true)) installApk(context, f) else try {
+    fun view(context: Context, f: File, choose: Boolean = false): String? = if (!choose && f.extension.equals("apk", true)) installApk(context, f) else try {
         val view = Intent(Intent.ACTION_VIEW).setDataAndType(uri(context, f), mime(f))
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        // the system's own app chooser, so the user picks (and can remember) the app
-        context.startActivity(Intent.createChooser(view, f.name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        start(context, view, f.name, choose)
         null
     } catch (e: android.content.ActivityNotFoundException) {
         "No app can open ${f.name}"

@@ -119,8 +119,8 @@ class StreamProvider : ContentProvider() {
         /** True for files that players read piece by piece. */
         fun streams(name: String) = mime(name).let { it.startsWith("video/") || it.startsWith("audio/") }
 
-        /** Opens the system's app chooser for the network file. Null when done, else a message. */
-        fun view(context: Context, path: String, size: Long): String? = try {
+        /** Opens the network file in another app (see [OpenFile.start]). Null when done, else a message. */
+        fun view(context: Context, path: String, size: Long, choose: Boolean = false): String? = try {
             val name = Vfs.name(path)
             val id = java.util.UUID.randomUUID().toString()
             items[id] = Item(path, size)
@@ -131,7 +131,7 @@ class StreamProvider : ContentProvider() {
             // the app must stay alive in the background while the player reads through it
             Transfers.sync(context, true)
             watch(context.applicationContext)
-            context.startActivity(Intent.createChooser(view, name).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            OpenFile.start(context, view, name, choose)
             null
         } catch (e: android.content.ActivityNotFoundException) {
             "No app can open ${Vfs.name(path)}"

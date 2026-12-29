@@ -155,11 +155,16 @@ fun Screen(c: Controller) {
     val one = src.selected.size == 1
     val any = src.selected.isNotEmpty()
 
+    // on a narrow screen the buttons get smaller, so that the file menu fits too
+    val narrow = cfg.screenWidthDp < 400
+    val pad = if (narrow) 4.dp else 9.dp
+    val opSize = Modifier.heightIn(min = 48.dp).widthIn(min = if (narrow) 40.dp else 58.dp)
+
     Column(Modifier.fillMaxSize().systemBarsPadding().padding(6.dp)) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(2.dp), verticalAlignment = Alignment.CenterVertically) {
-            Button(onClick = { c.startOp(0) }, enabled = any, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 9.dp)) { Text("Copy") }
-            Button(onClick = { c.startOp(1) }, enabled = any, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 9.dp)) { Text("Move") }
-            Button(onClick = { dialog = Dlg.Delete }, enabled = any, modifier = Modifier.heightIn(min = 48.dp), contentPadding = PaddingValues(horizontal = 9.dp)) { Text("Delete") }
+            Button(onClick = { c.startOp(0) }, enabled = any, modifier = opSize, contentPadding = PaddingValues(horizontal = pad)) { Text("Copy") }
+            Button(onClick = { c.startOp(1) }, enabled = any, modifier = opSize, contentPadding = PaddingValues(horizontal = pad)) { Text("Move") }
+            Button(onClick = { dialog = Dlg.Delete }, enabled = any, modifier = opSize, contentPadding = PaddingValues(horizontal = pad)) { Text("Delete") }
             val ft = c.tab
             NavBtn("◀", "Back", ft.histState[0] == '1') { c.back(ft) }
             NavBtn("▶", "Forward", ft.histState[1] == '1') { c.forward(ft) }
@@ -178,9 +183,18 @@ fun Screen(c: Controller) {
                     list.forEach { f -> DropdownMenuItem({ Text(f[0].substringAfterLast('/').ifEmpty { "/" } + "  –  " + f[0], maxLines = 1) }, { bmMenu = false; c.go(ft, File(f[0])) }) }
                 }
             }
+            // while files are selected: the menu for them
+            val picked = src.entries.firstOrNull { it.name in src.selected }
+            if (picked != null) {
+                var fileMenu by remember { mutableStateOf(false) }
+                Box {
+                    NavBtn("☰", "File menu", true) { fileMenu = true }
+                    if (fileMenu) EntryMenu(c, src, picked, { fileMenu = false }) { dialog = it }
+                }
+            }
             Spacer(Modifier.weight(1f))
             Box {
-                TextButton(onClick = { menu = true }, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "More actions" }) { Text("⋮") }
+                TextButton(onClick = { menu = true }, contentPadding = PaddingValues(0.dp), modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "More actions" }) { Text("⋮") }
                 DropdownMenu(menu, { menu = false }) {
                     @Composable fun item(label: String, enabled: Boolean = true, run: () -> Unit) =
                         DropdownMenuItem({ Text(label) }, { menu = false; run() }, enabled = enabled)
@@ -301,7 +315,6 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
     var tmenu by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf(false) }
     val shape = androidx.compose.foundation.shape.RoundedCornerShape(16.dp)
-    var ctx by remember { mutableStateOf<String?>(null) }
     Column(
         modifier
             .shadow(if (focused) 6.dp else 0.dp, shape)
@@ -328,8 +341,6 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                 TextButton(onClick = { c.focus = index; c.newTab(pane) }, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "New tab" }) { Text("+") }
             }
         }
-        SortBtn("🕘", "Sort by date", t.sort == 2, t.desc) { c.focus = index; c.toggleSort(t, 2) }
-        SortBtn("📏", "Sort by size", t.sort == 1, t.desc) { c.focus = index; c.toggleSort(t, 1) }
         Box {
             NavBtn("⋮", "Pane menu", true) { c.focus = index; pmenu = true }
             DropdownMenu(pmenu, { pmenu = false }) {
@@ -375,8 +386,8 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                     HorizontalDivider()
                     if (t.search == null) item("New folder…") { show(Dlg.MkDir) }
                     HorizontalDivider()
-                    SORT_NAMES.forEachIndexed { i, n -> item((if (t.sort == i) "● " else "○ ") + "Sort by $n") { t.sort = i; c.reload(t) } }
-                    item(if (t.desc) "☑ Descending" else "☐ Descending") { t.desc = !t.desc; c.reload(t) }
+                    SORT_NAMES.forEachIndexed { i, n -> item((if (t.sort == i) "● " else "○ ") + "Sort by $n") { c.setSort(t, i, t.desc) } }
+                    item(if (t.desc) "☑ Descending" else "☐ Descending") { c.setSort(t, t.sort, !t.desc) }
                     item(if (c.showHidden) "☑ Hidden files" else "☐ Hidden files") { c.setSetting("show_hidden", !c.showHidden) }
                     item(if (t.thumbs) "☑ Thumbnails" else "☐ Thumbnails") { t.thumbs = !t.thumbs }
                     item(if (t.filterOpen) "Hide filter" else "Filter…") { t.filterOpen = !t.filterOpen; if (!t.filterOpen) t.filter = "" }
@@ -407,7 +418,7 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                     Modifier.fillMaxWidth().heightIn(min = 48.dp)
                         .background(if (sel) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
                         .combinedClickable(
-                            onLongClick = { c.focus = index; if (c.isStorage(t)) return@combinedClickable; if (e.name !in t.selected) t.selected = setOf(e.name); ctx = e.name },
+                            onLongClick = { c.focus = index; if (c.isStorage(t)) return@combinedClickable; if (e.name !in t.selected) c.toggle(t, e.name) },
                             onClick = {
                                 // The first tap on the other pane only moves the focus there (the pane grows).
                                 if (c.focus != index) { c.focus = index; return@combinedClickable }
@@ -418,7 +429,7 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                         ).padding(horizontal = 12.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (t.thumbs && !e.folder) Thumb(File(t.dir, e.name), 40)
+                    if (t.thumbs && !e.folder) Thumb(c, File(t.dir, e.name), e.modified)
                     Column(Modifier.weight(1f)) {
                         // The icon is a text of its own: in one text with the name, a long name without
                         // spaces would move to the next line as a whole and leave only the icon visible.
@@ -432,7 +443,6 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                         ).joinToString("  ·  ")
                         if (sub.isNotEmpty()) Text(sub, maxLines = 1, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    if (ctx == e.name) EntryMenu(c, index, e, { ctx = null }, show)
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
             }
@@ -479,27 +489,21 @@ fun cutMiddle(name: String, fits: (String) -> Boolean): String {
     return cut(low)
 }
 
-/** An image file as a small picture, decoded off the main thread; other files show nothing. */
+/** The picture `file` (on the device or in a network folder), loaded off the main thread. */
 @Composable
-fun Thumb(file: File, size: Int, modifier: Modifier = Modifier.size(40.dp), scale: ContentScale = ContentScale.Crop) {
-    val bmp by produceState<Bitmap?>(null, file.path) {
-        value = withContext(Dispatchers.IO) {
-            if (nat("is_image", file.path) != "true") return@withContext null
-            val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(file.path, o)
-            var sample = 1
-            while (o.outWidth / (sample * 2) >= size * 2 && o.outHeight / (sample * 2) >= size * 2) sample *= 2
-            val raw = BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
-            // honour the camera's EXIF rotation, otherwise photos come out sideways or upside down
-            val deg = try {
-                when (android.media.ExifInterface(file.path).getAttributeInt(android.media.ExifInterface.TAG_ORIENTATION, 1)) {
-                    3 -> 180f; 6 -> 90f; 8 -> 270f; else -> 0f
-                }
-            } catch (e: Exception) { 0f }
-            if (raw != null && deg != 0f) Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, android.graphics.Matrix().apply { postRotate(deg) }, true) else raw
-        }
+fun picture(c: Controller, file: File, size: Int, thumbnail: Boolean, stamp: Long, attempt: Int = 0): Picture {
+    val state by produceState<Picture>(Picture.Loading, file.path, stamp, attempt) {
+        value = Picture.Loading
+        value = Pictures.load(c.context, file.path, size, thumbnail, stamp, c.loginFor(file.path))
     }
-    bmp?.let { Image(it.asImageBitmap(), contentDescription = file.name, modifier = modifier, contentScale = scale) }
+    return state
+}
+
+/** An image file as a small picture; other files show nothing. */
+@Composable
+fun Thumb(c: Controller, file: File, stamp: Long) {
+    val p = picture(c, file, 40, true, stamp)
+    if (p is Picture.Ready) Image(p.bitmap.asImageBitmap(), contentDescription = file.name, modifier = Modifier.size(40.dp), contentScale = ContentScale.Crop)
 }
 
 /** The address line: every folder of the path is a button that opens it. */
@@ -662,27 +666,35 @@ fun PreviewArea(c: Controller, modifier: Modifier) {
     val p = c.source.previewPath
     Box(modifier.border(1.dp, MaterialTheme.colorScheme.outlineVariant), contentAlignment = Alignment.Center) {
         if (p == null) Text("Tap an image to preview it", style = MaterialTheme.typography.bodySmall)
-        else Thumb(File(p), 1200, Modifier.fillMaxSize(), ContentScale.Fit)
+        else {
+            val name = Vfs.name(p)
+            var attempt by remember(p) { mutableIntStateOf(0) }
+            when (val pic = picture(c, File(p), 1200, false, c.source.entries.firstOrNull { it.name == name }?.modified ?: 0, attempt)) {
+                is Picture.Ready -> Image(pic.bitmap.asImageBitmap(), contentDescription = name, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Fit)
+                is Picture.Loading -> Text("Loading $name…", Modifier.padding(12.dp), style = MaterialTheme.typography.bodySmall)
+                is Picture.Failed -> Text("$name: ${pic.reason} – tap to retry", Modifier.clickable { attempt++ }.padding(12.dp), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+            }
+        }
     }
 }
 
-/** The context menu of a file or folder (or of the whole selection when the entry is part of it). */
+/** The file menu: the commands for the selected files and folders of a tab; `e` is the first of them. */
 @Composable
-fun EntryMenu(c: Controller, index: Int, e: Entry, close: () -> Unit, show: (Dlg) -> Unit) {
-    val t = c.panes[index].tab
+fun EntryMenu(c: Controller, t: TabState, e: Entry, close: () -> Unit, show: (Dlg) -> Unit) {
     val sel = t.selected
     val one = sel.size == 1
     val files = sel.map { File(t.dir, it) }
     val smb = c.isSmb(t)
     DropdownMenu(true, close) {
         @Composable fun item(label: String, enabled: Boolean = true, run: () -> Unit) =
-            DropdownMenuItem({ Text(label) }, { close(); c.focus = index; run() }, enabled = enabled)
+            DropdownMenuItem({ Text(label) }, { close(); c.focus = c.sourceIndex; run() }, enabled = enabled)
         val n = if (sel.size > 1) " (${sel.size})" else ""
         item("Copy to other pane$n") { c.startOp(0) }
         item("Move to other pane$n") { c.startOp(1) }
         item("Delete$n…") { show(Dlg.Delete) }
         HorizontalDivider()
         item("Rename…", one) { show(Dlg.Rename) }
+        item("Open with…", one && !e.folder) { c.openWith(t, e) }
         item("View file", one && !e.folder && !smb) { show(Dlg.Viewer(File(t.dir, e.name).path)) }
         item("Share…", !smb && files.any { it.isFile }) { c.toastIf(OpenFile.share(c.context, files.filter { it.isFile })) }
         if (t.search != null) item("Show in folder", one) { c.showInFolder(t, e) }
@@ -724,22 +736,6 @@ fun TabItem(text: String, selected: Boolean, paneFocused: Boolean, canClose: Boo
         if (selected && canClose) Box(Modifier.size(36.dp).clickable(onClick = onClose).semantics { contentDescription = "Close tab" }, contentAlignment = Alignment.Center) {
             Text("✕", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
         }
-    }
-}
-
-/** Header button that sorts by one column: a tap selects it, a further tap flips the direction; the arrow shows the active order. */
-@Composable
-fun SortBtn(icon: String, description: String, active: Boolean, desc: Boolean, onClick: () -> Unit) {
-    val cs = MaterialTheme.colorScheme
-    Row(
-        Modifier.height(48.dp).clip(androidx.compose.foundation.shape.RoundedCornerShape(8.dp))
-            .background(if (active) cs.primaryContainer else Color.Transparent)
-            .clickable(onClick = onClick).padding(horizontal = 5.dp)
-            .semantics { contentDescription = description + if (active) (if (desc) ", descending" else ", ascending") else "" },
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(icon, style = MaterialTheme.typography.bodyMedium)
-        if (active) Text(if (desc) "▼" else "▲", style = MaterialTheme.typography.labelSmall)
     }
 }
 
