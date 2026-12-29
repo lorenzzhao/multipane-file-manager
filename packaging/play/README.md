@@ -5,9 +5,9 @@ Everything assumes a free app without advertising or purchases. Earning money wi
 address shown in the store, and possibly the liability.
 
 ## Steps
-1. Play Console account: registration fee, identity check. Declare the trader status (Account details → About you).
+1. Play Console account: developer name **Glutton Vulture**, registration fee, identity check. Declare the trader status (Account details → About you).
 2. Create the upload key once: `packaging/build-play.sh --new-key`. Back up the file and the password.
-3. Create the app: name from `listing-en.md`, language English (US), app, free. **The app ID `de.lolle.mpfm` is fixed
+3. Create the app: name from `listing-en.md`, language English (US), app, free. **The app ID `com.gluttonvulture.mpfm` is fixed
    with the first upload.**
 4. Accept Play App Signing: Google keeps the final key, the upload key only proves who uploads.
 5. Build the bundle: `packaging/build-play.sh` → `dist/mpfm-android_<version>_play.aab`. Every upload needs a higher

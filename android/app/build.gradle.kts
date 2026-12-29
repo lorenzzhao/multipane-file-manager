@@ -5,15 +5,16 @@ plugins {
 }
 
 android {
+    // Package of the source code only; the app ID on devices and in stores is applicationId.
     namespace = "de.lolle.mpfm"
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "de.lolle.mpfm"
+        applicationId = "com.gluttonvulture.mpfm"
         minSdk = 26
         targetSdk = 36
-        versionCode = 21
-        versionName = "0.10.10"
+        versionCode = 22
+        versionName = "0.10.11"
         ndk { abiFilters += listOf("x86_64", "arm64-v8a") }
     }
 

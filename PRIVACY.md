@@ -2,8 +2,8 @@
 
 Last changed: 29 December 2026. Deutsche Fassung: siehe unten.
 
-This policy is for the app Multipane File Manager (Android app `de.lolle.mpfm`, and the versions for Linux and Windows).
-It is published by Lorenz Zhao.
+This policy is for the app Multipane File Manager (Android app `com.gluttonvulture.mpfm`, and the versions for Linux and Windows).
+It is published by Glutton Vulture (Lorenz Zhao).
 
 **In short: the app collects no data. Nothing about you or your files is sent to the developer.**
 
@@ -44,8 +44,8 @@ there) or use the contact address shown on the app's Google Play page.
 
 Letzte Änderung: 29. Dezember 2026.
 
-Diese Erklärung gilt für die App Multipane File Manager (Android-App `de.lolle.mpfm` sowie die Versionen für Linux und
-Windows). Herausgeber ist Lorenz Zhao.
+Diese Erklärung gilt für die App Multipane File Manager (Android-App `com.gluttonvulture.mpfm` sowie die Versionen für Linux und
+Windows). Herausgeber ist Glutton Vulture (Lorenz Zhao).
 
 **Kurz gesagt: Die App sammelt keine Daten. Nichts über Sie oder Ihre Dateien wird an den Entwickler gesendet.**
 
