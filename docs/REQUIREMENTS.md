@@ -18,7 +18,7 @@ Checked on 2026-12-20: `cargo test --workspace` (198 tests) and the headless sel
 | Android | Android 8.0 (API 26) or newer, compile and target SDK 36; ABIs `arm64-v8a` and `x86_64`. Tested on the emulator image *Medium Phone API 36.1* (x86_64). |
 | Rust | Edition 2021, MSRV 1.85 (`rust-version`), built with the stable toolchain (1.100 on the development machine). |
 | Android toolchain | Android Gradle Plugin 8.11.1, Gradle 8.14.3, Kotlin 2.2.0, JVM target 17, Compose BOM 2025.07.00, NDK 30 with `cargo-ndk` 4.x. |
-| Key dependencies | `gtk4` 0.9 (feature `v4_12`), `zip` 2, `sevenz-rust` 0.6, `jni` 0.21 (Android); Android: SMBJ 0.14.0, rapid7 `dcerpc` 0.12.0, Bouncy Castle `bcprov` 1.80. All permissive licences; the complete lists are generated into `THIRD_PARTY_NOTICES.md` (`packaging/gen_notices.py`). |
+| Key dependencies | `gtk4` 0.9 (feature `v4_12`), `zip` 2, `sevenz-rust` 0.6, `jni` 0.21 (Android); Android: SMBJ 0.14.0, rapid7 `dcerpc` 0.12.0, Bouncy Castle `bcprov` 1.87, Guava 33.8.0-android, Commons IO 2.22.0, Commons Lang 3.22.0 (the last three are needed by `dcerpc`, which asks for old versions with known security holes). All permissive licences; the complete lists are generated into `THIRD_PARTY_NOTICES.md` (`packaging/gen_notices.py`; Android: `packaging/android-notices.sh`). |
 | Hardware | No special hardware. Phones and tablets with a touch screen for Android; for the desktop a pointing device and keyboard. |
 
 ## Part 1 – Common requirements (all platforms)
@@ -88,7 +88,7 @@ Checked on 2026-12-20: `cargo test --workspace` (198 tests) and the headless sel
 | CR-63 | All core logic shall have unit tests; destructive operations shall have stress tests (deep trees, odd names, cancel at every step, hostile archives). | ✔ | ✔ (host tests) |
 | CR-64 | Tests shall never touch real user data or network storage; they use temporary folders and private fixtures only. | ✔ | ✔ |
 | CR-65 | The UI language is English. | ✔ | ✔ |
-| CR-66 | The program shall be free software under the MIT licence; third-party licence notices shall ship with every distributed artifact. | ✔ | ✔ |
+| CR-66 | The program shall be free software under the MIT licence; third-party licence notices shall ship with every distributed artifact. They cover everything inside the artifact: the Rust crates, the Rust standard library and, on Android, every Java/Kotlin library, each with its own copyright line, licence text and NOTICE text where it has one. The generator stops when a component is not covered. | ✔ | ✔ |
 | CR-67 | No passwords or secrets shall be stored in settings, logs or addresses. | ✔ | ✔ |
 | CR-68 | **Menu structure:** every command appears in exactly one menu, grouped by what it acts on: *global* (whole app: find, compare, servers, bookmark manager, sessions, settings, add/close pair), *pane* (preview area, task queue, recent folders, reopen closed tab, tab caption style), *tab* (the folder shown: select all/none, new folder, sort, hidden files, thumbnails, filter) and a *context menu* for the selected entries (copy, move, delete, rename, view, share, archives, checksums). Commands that have an obvious control elsewhere (new tab, switching tabs, editing the address, select-all button) need no menu entry. | ◐ menu bar by function | ✔ |
 | CR-69 | **Releases:** a release is built from `main` only and tagged `vX.Y.Z`; the workspace version (`Cargo.toml`) and the Android `versionName` carry the same number at release time. Artifacts: Linux `tar.gz` and `.deb`, Windows `zip` (built by the workflow `windows-package`), Android debug APK, and `SHA256SUMS.txt`. Every artifact carries `LICENSE` and the generated `THIRD_PARTY_NOTICES.md`; none contains a build-machine path or personal data; the tests pass before it is built. A licence review of the released commit precedes publishing. | ✔ (Windows and Android artifacts not tried on real devices) | ✔ |
@@ -222,7 +222,7 @@ How each requirement is verified. `t:name` is a Rust test (`#[test] fn name`, an
 | CR-63 | t:deep_tree_copy_scan_move_delete_on_a_worker_sized_stack; t:hostile_zip_entries_never_write_outside_the_destination; t:cancelling_at_every_step_never_loses_or_corrupts_data_across_filesystems; t:truncated_and_garbage_archives_fail_cleanly |
 | CR-64 | m:review of the tests (temporary folders only); the self-test runs on a private display, D-Bus and folders |
 | CR-65 | m:review of the UI texts |
-| CR-66 | m:`packaging/gen_notices.py` exits non-zero for a licence that needs review; licence review of each release |
+| CR-66 | m:`packaging/gen_notices.py` and `packaging/java_notices.py` exit non-zero for a licence that needs review or a library that is not covered; texts looked up in the unpacked APK; licence review of each release |
 | CR-67 | m:review (Android passwords only encrypted with the Keystore; no secrets in the repository) |
 | CR-68 | t:every_action_is_in_the_table_once; s:"every action has a menu entry (GAction)" |
 | CR-69 | m:release checklist (tests, tag, packages, checksums, licence review, path scan of the binaries) |

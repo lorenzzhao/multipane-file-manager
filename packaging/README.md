@@ -14,6 +14,11 @@ Outputs go to `dist/` (not tracked by git).
   (`cargo tree` for that target), with each component's own license files, plus a section for system or bundled
   components. Components without a license file upstream are listed with a clearly marked standard text
   (`packaging/licenses/`). The script exits with status 2 if a license is not on its allow-list.
+  The Rust standard library has its own section, `packaging/rust-std-notices.md`; after a Rust update regenerate it with
+  `python3 packaging/rust_std_notices.py`.
+- Android: `packaging/android-notices.sh` writes both files into the app's assets, including every Java/Kotlin library
+  (`packaging/java_notices.py`; texts that a library does not ship are in `packaging/licenses/java/`). Run it after every
+  dependency change; it exits with status 2 for a library whose license has not been read yet.
 - `.deb`: `usr/share/doc/multipane-file-manager/{copyright,LICENSE,THIRD_PARTY_NOTICES.md}`.
 - Windows: also a `licenses/<package>/` folder per bundled library package, and a table of bundled components with
   versions and where to get their source.

@@ -38,6 +38,29 @@ def run(cmd):
     return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
 
 
+# Libraries of the Rust standard library that rust-std-notices.md covers (own parts, then foreign crates).
+STD_COVERED = {
+    "alloc", "core", "std", "std_detect", "panic_abort", "panic_unwind", "proc_macro", "sysroot", "test", "unwind",
+    "profiler_builtins", "compiler_builtins", "rustc_std_workspace_alloc", "rustc_std_workspace_core",
+    "rustc_std_workspace_std", "rustc_literal_escaper", "getopts",
+    "addr2line", "adler2", "cfg_if", "gimli", "hashbrown", "libc", "memchr", "miniz_oxide", "object",
+    "rustc_demangle", "windows_link",
+}
+
+
+def rust_std_problems(target, notices):
+    """What the committed notices of the Rust standard library do not cover for this toolchain."""
+    libdir = run(["rustc", "--print", "target-libdir", "--target", target]).strip()
+    libs = {re.sub(r"^lib|-[0-9a-f]+\.rlib$|\.rlib$", "", f) for f in os.listdir(libdir) if f.endswith(".rlib")}
+    out = [f"Rust standard library: new part '{n}': extend packaging/rust_std_notices.py" for n in sorted(libs - STD_COVERED)]
+    if not libs:
+        out.append(f"Rust standard library: no libraries found in {libdir}")
+    version = run(["rustc", "-V"]).split()[1]
+    if f"(Rust {version})" not in notices:
+        out.append(f"Rust standard library: note: the notices are not from Rust {version}: run packaging/rust_std_notices.py")
+    return out
+
+
 def spdx_ids(expr):
     """Alternatives of an SPDX expression: list of lists of ids (OR of ANDs)."""
     expr = expr.replace("/", " OR ").replace("(", " ").replace(")", " ")
@@ -169,7 +192,7 @@ def main():
     w("| License expression | Components |\n|---|---|")
     for expr, n in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])):
         w(f"| {expr} | {n} |")
-    w(f"\nTotal: {len(crates)} components statically included in the program.\n")
+    w(f"\nTotal: {len(crates)} components statically included in the program, besides the Rust standard library (own section below).\n")
     w("## Components\n")
     w("| Component | Version | License | Source |\n|---|---|---|---|")
     for c in crates:
@@ -183,6 +206,10 @@ def main():
         w("```text")
         w(t["text"])
         w("```\n")
+    with open(os.path.join(here, "rust-std-notices.md"), encoding="utf-8") as fh:
+        rust_std = fh.read()
+    problems += rust_std_problems(args.target, rust_std)
+    w("\n" + rust_std.strip("\n") + "\n")
     if args.extra:
         with open(args.extra, encoding="utf-8") as fh:
             w("\n" + fh.read().strip("\n") + "\n")

@@ -12,8 +12,8 @@ android {
         applicationId = "de.lolle.mpfm"
         minSdk = 26
         targetSdk = 36
-        versionCode = 19
-        versionName = "0.10.8"
+        versionCode = 20
+        versionName = "0.10.9"
         ndk { abiFilters += listOf("x86_64", "arm64-v8a") }
     }
 
@@ -37,12 +37,16 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     // SMB/Samba client (Apache-2.0), with BouncyCastle (MIT) for the NTLM/AES crypto
     implementation("com.hierynomus:smbj:0.14.0")
-    implementation("org.bouncycastle:bcprov-jdk18on:1.80")
+    implementation("org.bouncycastle:bcprov-jdk18on:1.87")
     // share enumeration over DCE/RPC (BSD-3-Clause)
     implementation("com.rapid7.client:dcerpc:0.12.0")
+    // dcerpc asks for old versions of these (Apache-2.0) with known security holes
+    implementation("com.google.guava:guava:33.8.0-android")
+    implementation("commons-io:commons-io:2.22.0")
+    implementation("org.apache.commons:commons-lang3:3.22.0")
 }
 
-// dcerpc brings the full Guava 18 (which already contains ListenableFuture); drop the empty stub AndroidX pulls in.
+// Guava already contains ListenableFuture; drop the stub AndroidX pulls in.
 configurations.all {
     exclude(group = "com.google.guava", module = "listenablefuture")
     exclude(group = "org.bouncycastle", module = "bcprov-jdk15on") // the jdk18on build is used instead
