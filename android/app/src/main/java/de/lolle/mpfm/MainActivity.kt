@@ -25,6 +25,7 @@ import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.gestures.awaitTouchSlopOrCancellation
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -35,7 +36,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -49,6 +52,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import kotlinx.coroutines.flow.collectLatest
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -165,6 +169,8 @@ fun Screen(c: Controller) {
     var edge by remember(phone) { mutableStateOf<Int?>(null) }
     var dragP by remember { mutableFloatStateOf(0.5f) }
     LaunchedEffect(c.splitReset) { chosen = null; edge = null }
+    // a hidden pane that gets the focus (a tab was moved there) is shown again, with the normal split
+    LaunchedEffect(c.focus) { if (edge == c.focus) { edge = null; chosen = null } }
     val fs = chosen ?: rule
     val target = when (edge) { 0 -> 0f; 1 -> 1f; else -> if (c.focus == 0) fs else 1f - fs }
     val w0 by animateFloatAsState(target, label = "w0", animationSpec = if (dragging) snap() else spring())
@@ -233,13 +239,17 @@ fun Screen(c: Controller) {
         }
         tasksStrip(c) { dialog = Dlg.Tasks }
         // The preview area takes the place of the unfocused (smaller) pane.
-        val slot: @Composable (Int, Modifier) -> Unit = { i, mod ->
+        val slot: @Composable (Int, Modifier) -> Unit = { i, base ->
+            DisposableEffect(i) { onDispose { c.paneBounds[i] = null } }
+            val mod = base.onGloballyPositioned { c.paneBounds[i] = it.boundsInWindow() }
+                .then(if (c.dropPane == i) Modifier.border(5.dp, MaterialTheme.colorScheme.tertiary, androidx.compose.foundation.shape.RoundedCornerShape(16.dp)) else Modifier)
             if (c.preview && i != c.focus) PreviewArea(c, mod) else PaneView(c, i, mod) { dialog = it }
         }
         var swipe by remember { mutableFloatStateOf(0f) }
         val threshold = with(androidx.compose.ui.platform.LocalDensity.current) { 90.dp.toPx() }
+        var origin by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
         BoxWithConstraints(
-            Modifier.fillMaxSize().padding(top = 6.dp).pointerInput(c.pairs.size) {
+            Modifier.fillMaxSize().padding(top = 6.dp).onGloballyPositioned { origin = it.positionInWindow() }.pointerInput(c.pairs.size) {
                 detectHorizontalDragGestures(
                     onDragStart = { swipe = 0f },
                     onDragEnd = { if (swipe > threshold) c.switchPair(-1) else if (swipe < -threshold) c.switchPair(1); swipe = 0f },
@@ -276,6 +286,7 @@ fun Screen(c: Controller) {
             // small markers at the screen edges where another pane pair lies in that direction
             if (c.pairIndex > 0) PairMarker(Modifier.align(Alignment.CenterStart), c.pairIndex, true)
             if (c.pairIndex < c.pairs.lastIndex) PairMarker(Modifier.align(Alignment.CenterEnd), c.pairs.lastIndex - c.pairIndex, false)
+            c.tabDrag?.let { d -> DraggedTab(d, origin) }
         }
     }
 
@@ -345,7 +356,21 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
     ) {
         // tabs and the pane menu
         Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.55f)), verticalAlignment = Alignment.CenterVertically) {
-        LazyRow(Modifier.weight(1f)) {
+        val tabRow = rememberLazyListState()
+        // the current tab is always scrolled into view: when it was just added or moved here, when its
+        // folder (and so its width) changed, and when the pane got narrower
+        LaunchedEffect(pane.current, pane.tabs.size, t.dir, t.search != null, t.filter.isNotEmpty()) {
+            snapshotFlow { tabRow.layoutInfo.viewportSize.width }.collectLatest {
+                withFrameNanos { } // the new sizes are known after the next layout
+                val row = tabRow.layoutInfo
+                val item = row.visibleItemsInfo.firstOrNull { it.index == pane.current }
+                if (item == null || item.offset < 0 || item.offset + item.size > row.viewportEndOffset) tabRow.animateScrollToItem(pane.current)
+            }
+        }
+        BoxWithConstraints(Modifier.weight(1f)) {
+        // a tab is never wider than the row, so that its close button can always be seen
+        val tabWidth = minOf(170.dp, maxWidth - 3.dp).coerceAtLeast(0.dp)
+        LazyRow(Modifier.fillMaxWidth(), state = tabRow) {
             itemsIndexed(pane.tabs, key = { _, tab -> tab.id }) { i, tab ->
                 val shown = if (c.isSmb(tab)) "smb://" + tab.dir.path.removePrefix(Smb.PREFIX) else tab.dir.path
                 val vol = if (!c.tabFull) c.volumes.firstOrNull { it.second == tab.dir }?.first else null
@@ -353,13 +378,15 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                 val caption = if (c.isStorage(tab)) "Storage" else vol ?: nat("caption", shown, if (c.tabFull) 1 else 0, 20, c.tabLines, c.tabCut)
                 val filtered = tab.search == null && tab.filter.isNotEmpty()
                 val text = if (tab.search != null) "search: $caption" else if (filtered) "filter: $caption" else caption
-                TabItem(text, i == pane.current, focused, pane.tabs.size > 1, c.tabLines, search = tab.search != null, filtered = filtered,
+                TabItem(text, i == pane.current, focused, pane.tabs.size > 1, c.tabLines, tabWidth, search = tab.search != null, filtered = filtered,
                     onClick = { c.focus = index; if (i != pane.current) { pane.current = i; c.saveSession() } },
-                    onClose = { c.focus = index; c.closeTab(pane, i) })
+                    onClose = { c.focus = index; c.closeTab(pane, i) },
+                    drag = Modifier.tabDrag(c, pane, tab, text))
             }
             item {
                 TextButton(onClick = { c.focus = index; c.newTab(pane) }, modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "New tab" }) { Text("+") }
             }
+        }
         }
         Box {
             NavBtn("⋮", "Pane menu", true) { c.focus = index; pmenu = true }
@@ -411,6 +438,10 @@ fun PaneView(c: Controller, index: Int, modifier: Modifier, show: (Dlg) -> Unit)
                     item(if (c.showHidden) "☑ Hidden files" else "☐ Hidden files") { c.setSetting("show_hidden", !c.showHidden) }
                     item(if (t.thumbs) "☑ Thumbnails" else "☐ Thumbnails") { t.thumbs = !t.thumbs }
                     item(if (t.filterOpen) "Hide filter" else "Filter…") { t.filterOpen = !t.filterOpen; if (!t.filterOpen) t.filter = "" }
+                    HorizontalDivider()
+                    item("Move tab to other pane", c.canMoveTab(pane)) { c.moveTab(pane) }
+                    item("Duplicate tab to other pane") { c.duplicateTab(pane, c.other(pane)) }
+                    item("Duplicate tab to this pane") { c.duplicateTab(pane, pane) }
                     HorizontalDivider()
                     if (!c.isStorage(t)) item(if (c.isBookmarked(t)) "★ Remove bookmark" else "☆ Bookmark folder") { c.toggleBookmark(t) }
                 }
@@ -738,18 +769,19 @@ val FilterGreen = Color(0xFF2E9E5B)
 
 /** A tab: the selected one has the colour of the address line under it, so that both look like one piece. A search tab is blue, a filtered one green. */
 @Composable
-fun TabItem(text: String, selected: Boolean, paneFocused: Boolean, canClose: Boolean, lines: Int, onClick: () -> Unit, onClose: () -> Unit, search: Boolean = false, filtered: Boolean = false) {
+fun TabItem(text: String, selected: Boolean, paneFocused: Boolean, canClose: Boolean, lines: Int, maxWidth: androidx.compose.ui.unit.Dp, onClick: () -> Unit, onClose: () -> Unit, search: Boolean = false, filtered: Boolean = false, drag: Modifier = Modifier) {
     val cs = MaterialTheme.colorScheme
     val mark = if (search) SearchBlue else if (filtered) FilterGreen else null
     val bg = if (mark != null) mark.copy(alpha = if (selected) 0.32f else 0.14f) else if (!selected) Color.Transparent else if (paneFocused) cs.primaryContainer else cs.surface
     Row(
-        Modifier.padding(start = 3.dp, top = 4.dp).heightIn(min = 44.dp).widthIn(max = 170.dp)
+        Modifier.padding(start = 3.dp, top = 4.dp).heightIn(min = 44.dp).widthIn(max = maxWidth)
             .clip(androidx.compose.foundation.shape.RoundedCornerShape(topStart = 12.dp, topEnd = 12.dp))
-            .background(bg).clickable(onClick = onClick).padding(start = 12.dp, end = if (selected && canClose) 2.dp else 12.dp),
+            .background(bg).clickable(onClick = onClick).then(drag).padding(start = 12.dp, end = if (selected && canClose) 2.dp else 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        // the caption only gets the room the close button leaves
         Text(
-            text, maxLines = lines, style = MaterialTheme.typography.labelLarge,
+            text, Modifier.weight(1f, fill = false), maxLines = lines, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge,
             fontWeight = if (selected) androidx.compose.ui.text.font.FontWeight.SemiBold else androidx.compose.ui.text.font.FontWeight.Normal,
             color = if (search) (if (isSystemInDarkTheme()) Color(0xFF90CAF9) else Color(0xFF0D47A1)) else if (filtered) (if (isSystemInDarkTheme()) Color(0xFFA5D6A7) else Color(0xFF1B5E20)) else if (selected) (if (paneFocused) cs.onPrimaryContainer else cs.onSurface) else cs.onSurfaceVariant,
         )
@@ -757,6 +789,39 @@ fun TabItem(text: String, selected: Boolean, paneFocused: Boolean, canClose: Boo
             Text("✕", style = MaterialTheme.typography.labelMedium, color = cs.onSurfaceVariant)
         }
     }
+}
+
+/** Holding a tab and then moving the finger picks it up; released over the other pane, it moves there. */
+@Composable
+fun Modifier.tabDrag(c: Controller, pane: PaneState, tab: TabState, caption: String): Modifier {
+    var place by remember { mutableStateOf<androidx.compose.ui.layout.LayoutCoordinates?>(null) }
+    val text by rememberUpdatedState(caption)
+    val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
+    fun at(local: androidx.compose.ui.geometry.Offset) = place?.takeIf { it.isAttached }?.localToWindow(local)
+    return onGloballyPositioned { place = it }.pointerInput(pane, tab) {
+        detectDragGesturesAfterLongPress(
+            onDragStart = { start ->
+                haptic.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.LongPress)
+                at(start)?.let { c.tabDrag = TabDrag(pane.index, text, it) }
+            },
+            onDragEnd = {
+                val drop = c.dropPane != null
+                c.tabDrag = null
+                val i = pane.tabs.indexOf(tab)
+                if (drop && i >= 0) c.moveTab(pane, i)
+            },
+            onDragCancel = { c.tabDrag = null },
+        ) { change, _ -> at(change.position)?.let { p -> c.tabDrag = c.tabDrag?.copy(at = p) } }
+    }
+}
+
+/** The caption of the dragged tab, just above the finger. */
+@Composable
+fun DraggedTab(d: TabDrag, origin: androidx.compose.ui.geometry.Offset) {
+    Surface(
+        Modifier.offset { androidx.compose.ui.unit.IntOffset((d.at.x - origin.x).toInt() - 40.dp.roundToPx(), (d.at.y - origin.y).toInt() - 64.dp.roundToPx()) }.widthIn(max = 200.dp),
+        shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.tertiaryContainer, shadowElevation = 8.dp,
+    ) { Text(d.caption, Modifier.padding(horizontal = 14.dp, vertical = 10.dp), maxLines = 1, style = MaterialTheme.typography.labelLarge) }
 }
 
 /** The edge marker: more pane pairs lie on this side (the number says how many). */

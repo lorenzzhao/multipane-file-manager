@@ -66,6 +66,9 @@ class PaneState(val index: Int) {
     val tab get() = tabs[current.coerceIn(0, tabs.lastIndex)]
 }
 
+/** A tab being dragged with the finger: its pane, its caption and the finger's place in the window. */
+data class TabDrag(val pane: Int, val caption: String, val at: androidx.compose.ui.geometry.Offset)
+
 /** All state and actions of the app; the composables only show it. */
 class Controller(val context: Context, val root: File, val archiveCache: File) {
     /** Storage volumes: the internal storage first, then every mounted SD card or USB drive under /storage. */
@@ -264,8 +267,44 @@ class Controller(val context: Context, val root: File, val archiveCache: File) {
         stopSearch(t)
         nat("closed_push", pane.index, t.dir.path, index, t.sortKey)
         nat("hist_drop", t.id)
-        pane.tabs.removeAt(index)
-        pane.current = pane.current.coerceAtMost(pane.tabs.lastIndex).let { if (index < pane.current) pane.current - 1 else it }
+        takeOut(pane, index)
+        saveSession()
+    }
+
+    private fun takeOut(pane: PaneState, index: Int): TabState {
+        val t = pane.tabs.removeAt(index)
+        pane.current = (if (index < pane.current) pane.current - 1 else pane.current).coerceIn(0, pane.tabs.lastIndex)
+        return t
+    }
+
+    // ---- tabs across panes ------------------------------------------------------------------
+    /** The tab under the finger while it is dragged. */
+    var tabDrag by mutableStateOf<TabDrag?>(null)
+    /** Where the two panes are in the window; null: not shown. */
+    val paneBounds = arrayOfNulls<androidx.compose.ui.geometry.Rect>(2)
+    /** The pane the dragged tab would move to, or null. */
+    val dropPane get() = tabDrag?.let { d -> (1 - d.pane).takeIf { paneBounds[it]?.contains(d.at) == true } }
+
+    fun other(pane: PaneState) = panes[1 - pane.index]
+    fun canMoveTab(pane: PaneState, index: Int = pane.current) = nat("can_move_tab", pane.tabs.size, index, other(pane).tabs.size) == "true"
+
+    /** Moves a tab with its whole state to the end of the other pane and shows it there. */
+    fun moveTab(pane: PaneState, index: Int = pane.current) {
+        val dest = other(pane)
+        if (!canMoveTab(pane, index)) { toast(if (pane.tabs.size < 2) "The last tab stays" else "At most $maxTabs tabs"); return }
+        dest.tabs.add(takeOut(pane, index))
+        dest.current = dest.tabs.lastIndex
+        focus = dest.index
+        saveSession()
+    }
+
+    /** Opens a tab like the current one of `pane` in `dest`: next to it in the same pane, otherwise last. */
+    fun duplicateTab(pane: PaneState, dest: PaneState) {
+        val t = pane.tab
+        val dir = if (inArchive(t)) t.archiveOrigin ?: root else t.dir
+        val copy = newTab(dest, dir, t.sortKey, if (dest === pane) pane.current + 1 else dest.tabs.size) ?: return
+        copy.thumbs = t.thumbs
+        focus = dest.index
         saveSession()
     }
 

@@ -200,6 +200,9 @@ fn history_closed_tabs_and_tab_rules() {
     assert_eq!(call(&mut e, "closed_pop", &["0"]), "");
     assert_eq!(call(&mut e, "can_close_tab", &["1", "0"]), "false");
     assert_eq!(call(&mut e, "can_close_tab", &["2", "1"]), "true");
+    assert_eq!(call(&mut e, "can_move_tab", &["2", "0", "1"]), "true");
+    assert_eq!(call(&mut e, "can_move_tab", &["1", "0", "1"]), "false");
+    assert_eq!(call(&mut e, "can_move_tab", &["2", "0", "16"]), "false");
     assert_eq!(call(&mut e, "cycle", &["0", "-1", "3"]), "2");
     assert_eq!(call(&mut e, "focus_share", &["1"]), "0.68");
 }

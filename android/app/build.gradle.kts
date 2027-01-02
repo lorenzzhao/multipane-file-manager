@@ -13,8 +13,8 @@ android {
         applicationId = "com.gluttonvulture.mpfm"
         minSdk = 26
         targetSdk = 36
-        versionCode = 22
-        versionName = "0.10.11"
+        versionCode = 24
+        versionName = "0.10.13"
         ndk { abiFilters += listOf("x86_64", "arm64-v8a") }
     }
 

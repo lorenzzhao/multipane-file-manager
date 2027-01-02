@@ -58,6 +58,37 @@ pub enum Action {
     User(usize),
 }
 
+/// The panes that must show a real folder (not the share list of a server) for a command.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NeedsFolders {
+    /// The pane the command is started in.
+    pub here: bool,
+    /// The other pane of the pair: the target of copying, for example.
+    pub other: bool,
+}
+
+impl Action {
+    pub fn needs_folders(self) -> NeedsFolders {
+        let (here, other) = match self {
+            Action::Copy | Action::Move | Action::Pack | Action::Extract | Action::AddToArchive | Action::Compare => (true, true),
+            Action::Trash
+            | Action::Delete
+            | Action::MakeDir
+            | Action::Rename
+            | Action::View
+            | Action::OpenWith
+            | Action::Edit
+            | Action::ExtractHere
+            | Action::Checksum
+            | Action::Find
+            | Action::ClipCut
+            | Action::Paste => (true, false),
+            _ => (false, false),
+        };
+        NeedsFolders { here, other }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Menu {
     File,
@@ -170,6 +201,17 @@ mod tests {
             assert!(names.insert(info.name), "{} twice", info.name);
             assert!(!info.label.is_empty());
         }
+    }
+
+    #[test]
+    fn only_commands_that_use_the_other_pane_need_a_folder_there() {
+        for action in [Action::MakeDir, Action::Rename, Action::Delete, Action::Trash, Action::Paste, Action::ExtractHere, Action::Find] {
+            assert_eq!(action.needs_folders(), NeedsFolders { here: true, other: false }, "{action:?}");
+        }
+        for action in [Action::Copy, Action::Move, Action::Pack, Action::Extract, Action::AddToArchive, Action::Compare] {
+            assert_eq!(action.needs_folders(), NeedsFolders { here: true, other: true }, "{action:?}");
+        }
+        assert_eq!(Action::NewTab.needs_folders(), NeedsFolders { here: false, other: false });
     }
 
     #[test]

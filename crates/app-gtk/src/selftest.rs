@@ -115,6 +115,14 @@ fn find_button(root: &gtk::Widget, tip: &str) -> Option<gtk::Button> {
     None
 }
 
+/// The first button with the text `label` below `root`.
+fn find_label_button(root: &gtk::Widget, label: &str) -> Option<gtk::Button> {
+    if let Some(b) = root.downcast_ref::<gtk::Button>().filter(|b| b.label().is_some_and(|l| l == label)) {
+        return Some(b.clone());
+    }
+    std::iter::successors(root.first_child(), |c| c.next_sibling()).find_map(|c| find_label_button(&c, label))
+}
+
 fn setup_tree() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("mpfm-t{}", std::process::id() % 1000));
     let _ = fs::remove_dir_all(&dir);
@@ -256,6 +264,91 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
                 }
                 Err(_) => false,
             }
+        }));
+    }
+    {
+        // While a task runs, the next one waits in the queue and the window can be used.
+        let (window, tab, dir, queue) = (ctx.window.clone(), tab.clone(), dir.clone(), ctx.layout.queue_for_pane(0));
+        let release = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut phase = 0;
+        steps.push_back(step("working while a task runs", 80, move |r| {
+            use std::sync::atomic::Ordering;
+            match phase {
+                0 => {
+                    let release = release.clone();
+                    fs::create_dir(dir.join("dest/sub2")).unwrap();
+                    let slow: crate::ops_ui::Job = Box::new(move |_, _| {
+                        while !release.load(Ordering::Relaxed) {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                        }
+                        Ok(Default::default())
+                    });
+                    ops_ui::run_queued(&window, &queue, "Moving slowly", slow, |_| {});
+                    ops_ui::run(&window, &queue, OpKind::Copy, vec![dir.join("A.txt")], dir.join("dest/sub2"), Conflict::Skip, false, || {});
+                    let modal = gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok()).any(|w| w.is_modal());
+                    r.check("a running task does not block the window", !modal && window.is_sensitive(), || format!("modal={modal}"));
+                    r.check("a second task waits in the queue", queue.active_count() == 2, || format!("{} active", queue.active_count()));
+                    tab.navigate(dir.join("dest"));
+                    phase = 1;
+                    false
+                }
+                1 => {
+                    tab.select_all();
+                    if !names(tab.selected_paths()).contains(&"A.txt".to_string()) {
+                        return false;
+                    }
+                    r.check("folders can be opened while a task runs", queue.active_count() == 2, || format!("{} active", queue.active_count()));
+                    release.store(true, Ordering::Relaxed);
+                    tab.navigate(dir.clone());
+                    phase = 2;
+                    false
+                }
+                _ => {
+                    if queue.active_count() > 0 {
+                        return false;
+                    }
+                    r.check("the waiting task runs when the first one is done", dir.join("dest/sub2/A.txt").exists(), || "not copied".into());
+                    fs::remove_dir_all(dir.join("dest/sub2")).is_ok()
+                }
+            }
+        }));
+    }
+    {
+        // Cancel closes the progress window at once, also when the task needs a while to stop.
+        let (window, queue) = (ctx.window.clone(), ctx.layout.queue_for_pane(0));
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut started = false;
+        steps.push_back(step("cancel closes the progress window", 80, move |r| {
+            use std::sync::atomic::Ordering;
+            if !started {
+                started = true;
+                let stop_job = stop.clone();
+                let job: crate::ops_ui::Job = Box::new(move |cancel, _| {
+                    while !(cancel.load(Ordering::Relaxed) && stop_job.load(Ordering::Relaxed)) {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(core_ops::OpError::Cancelled)
+                });
+                ops_ui::run_queued(&window, &queue, "Stops slowly", job, |_| {});
+                let progress = || gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok()).find(|w| w.title().is_some_and(|t| t == "Stops slowly"));
+                let shown = progress();
+                let button = shown.as_ref().and_then(|w| find_label_button(w.upcast_ref(), "Cancel"));
+                if let Some(button) = &button {
+                    button.emit_clicked();
+                }
+                r.check(
+                    "Cancel closes the progress window at once",
+                    button.is_some() && progress().is_none() && queue.active_count() == 1,
+                    || format!("window={} button={} active={}", shown.is_some(), button.is_some(), queue.active_count()),
+                );
+                stop.store(true, Ordering::Relaxed);
+                return false;
+            }
+            if queue.active_count() > 0 {
+                return false;
+            }
+            r.check("a cancelled task ends", true, String::new);
+            true
         }));
     }
     {
@@ -1524,14 +1617,72 @@ pub fn start(app: &gtk::Application, state: &Rc<AppState>) {
         }));
     }
     {
+        // Moving and duplicating tabs between the panes of a pair.
+        let (layout, dir) = (layout.clone(), dir.clone());
+        steps.push_back(step("tabs across panes", 1, move |r| {
+            let (left, right) = (layout.panes()[0].clone(), layout.panes()[1].clone());
+            let (lefts, rights) = (left.tab_count(), right.tab_count());
+            while left.tab_count() > 1 {
+                left.close_tab();
+            }
+            r.check("the last tab of a pane cannot be moved", !left.move_tab_to(0, &right) && left.tab_count() == 1 && right.tab_count() == rights, || format!("before {lefts}/{rights}, after {}/{}", left.tab_count(), right.tab_count()));
+            let single = left.is_tab_detachable(0);
+            left.add_tab(dir.clone());
+            let tab = left.current();
+            tab.navigate(dir.join("sub"));
+            tab.set_sort_key("size:desc");
+            r.check("tabs can be dragged only while others stay behind", !single && left.is_tab_detachable(0) && left.is_tab_detachable(1), || format!("single={single}"));
+            let moved = left.move_tab_to(1, &right);
+            let now = right.current();
+            r.check(
+                "a moved tab is the same tab with its history and sort order",
+                moved && left.tab_count() == 1 && right.tab_count() == rights + 1 && Rc::ptr_eq(&now, &tab) && now.can_go_back() && now.sort_key() == "size:desc" && !left.is_tab_detachable(0),
+                || format!("moved={moved} left={} right={}", left.tab_count(), right.tab_count()),
+            );
+            now.go_history(-1);
+            r.check("a moved tab still navigates", *now.cwd.borrow() == dir, || format!("{:?}", now.cwd.borrow()));
+            now.set_thumbs(true);
+            let from = right.current_tab_index();
+            right.duplicate_tab_to(from, &left);
+            let copy = left.current();
+            r.check(
+                "a duplicate in the other pane has the folder, sort order and view",
+                left.tab_count() == 2 && right.tab_count() == rights + 1 && !Rc::ptr_eq(&copy, &now) && copy.persistent_dir() == dir && copy.sort_key() == "size:desc" && copy.thumbs() && !copy.can_go_back(),
+                || format!("left={} dir={:?} sort={} thumbs={}", left.tab_count(), copy.persistent_dir(), copy.sort_key(), copy.thumbs()),
+            );
+            left.duplicate_tab_to(0, &left);
+            r.check("a duplicate in this pane is next to the original", left.tab_count() == 3 && left.current_tab_index() == 1 && left.tab_at(1).is_some_and(|t| t.persistent_dir() == left.tab_at(0).unwrap().persistent_dir()), || format!("count={} index={}", left.tab_count(), left.current_tab_index()));
+            left.close_tab_at(2);
+            left.close_tab_at(1);
+            right.close_tab_at(from);
+            r.check("closing a moved tab works in its new pane", left.tab_count() == 1 && right.tab_count() == rights, || format!("{}/{}", left.tab_count(), right.tab_count()));
+            left.current().view.grab_focus();
+            true
+        }));
+    }
+    {
         // A server's share list is shown in the pane like a folder; file operations are refused there.
-        let layout = layout.clone();
+        let (layout, make_ctx) = (layout.clone(), make_ctx.clone());
         steps.push_back(step("share list in the pane", 1, move |r| {
             let tab = layout.panes()[0].current();
             let before = tab.address.text().to_string();
             tab.show_uri("smb://example-server/".to_owned());
             r.check("a server address is shown as the pane's address", tab.address.text() == "smb://example-server/" && tab.is_virtual(), || tab.address.text().to_string());
             r.check("a share list has no selected files", tab.selected_paths().is_empty(), || "paths".into());
+            // Runs a command and returns the titles of the dialogs it opened, which are closed again.
+            let titles = |action: Action, pane: usize| {
+                let windows = || gtk::Window::list_toplevels().into_iter().filter_map(|w| w.downcast::<gtk::Window>().ok()).collect::<Vec<_>>();
+                let before = windows();
+                perform(action, &make_ctx(pane));
+                let opened: Vec<_> = windows().into_iter().filter(|w| !before.contains(w)).collect();
+                let titles: Vec<String> = opened.iter().filter_map(|w| w.title()).map(|t| t.to_string()).collect();
+                opened.iter().for_each(|w| w.destroy());
+                titles
+            };
+            let (beside, inside, copy) = (titles(Action::MakeDir, 1), titles(Action::MakeDir, 0), titles(Action::Copy, 1));
+            r.check("a folder can be created while the other pane lists shares", beside == ["New folder"], || format!("{beside:?}"));
+            r.check("a folder cannot be created in a share list", inside == ["Open a share first"], || format!("{inside:?}"));
+            r.check("nothing can be copied to a share list", copy == ["Open a share first"], || format!("{copy:?}"));
             tab.navigate(std::path::PathBuf::from(&before));
             r.check("navigating leaves the share list", !tab.is_virtual() && tab.address.text() == before.as_str(), || tab.address.text().to_string());
             true

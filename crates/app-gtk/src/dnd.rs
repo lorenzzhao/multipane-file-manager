@@ -5,7 +5,7 @@
 //! when it is released (see `decide`).
 
 use crate::ops_ui::{self, OpKind};
-use crate::pane::Tab;
+use crate::pane::{Pane, Tab};
 use gtk::prelude::*;
 use gtk::{gdk, gio, glib};
 use std::cell::{Cell, RefCell};
@@ -215,6 +215,42 @@ pub fn install_tab(label: &gtk::Widget, tab: Weak<Tab>) {
         let tab = tab.upgrade()?;
         Some((tab.clone(), tab.drop_destination(None)?, u32::MAX))
     }, false);
+}
+
+/// The whole pane: a tab of another pane dropped on it becomes its last tab. (Dropped on the tab
+/// row, GTK itself puts it at that place.)
+pub fn install_pane(pane: &Rc<Pane>) {
+    /// The pane and index of the dragged tab, if it may move to `dest`.
+    fn dragged(value: Option<glib::Value>, dest: &Rc<Pane>) -> Option<(Rc<Pane>, usize)> {
+        let page = value?.get::<gtk::NotebookPage>().ok()?.child();
+        let (from, index) = dest.find_page(&page)?;
+        from.can_move_tab_to(index, dest).then_some((from, index))
+    }
+    let target = gtk::DropTarget::new(gtk::NotebookPage::static_type(), gdk::DragAction::MOVE);
+    target.set_preload(true);
+    let weak = Rc::downgrade(pane);
+    target.connect_motion(move |target, _, _| {
+        let Some(pane) = weak.upgrade() else { return gdk::DragAction::empty() };
+        if dragged(target.value(), &pane).is_none() {
+            return gdk::DragAction::empty();
+        }
+        pane.root.add_css_class("pane-tab-drop");
+        gdk::DragAction::MOVE
+    });
+    let weak = Rc::downgrade(pane);
+    target.connect_leave(move |_| {
+        if let Some(pane) = weak.upgrade() {
+            pane.root.remove_css_class("pane-tab-drop");
+        }
+    });
+    let weak = Rc::downgrade(pane);
+    target.connect_drop(move |_, value, _, _| {
+        let Some(pane) = weak.upgrade() else { return false };
+        pane.root.remove_css_class("pane-tab-drop");
+        let Some((from, index)) = dragged(Some(value.clone()), &pane) else { return false };
+        from.move_tab_to(index, &pane)
+    });
+    pane.root.add_controller(target);
 }
 
 /// `resolve` names the pane and destination folder for a drop on `widget` (None: not a target).

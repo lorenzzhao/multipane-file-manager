@@ -49,6 +49,17 @@ pub fn can_close_tab(count: usize, index: usize) -> bool {
     count > 1 && index < count
 }
 
+/// Whether a pane with `count` tabs has room for one more.
+pub fn can_add_tab(count: usize, max: usize) -> bool {
+    count < max
+}
+
+/// Whether tab `index` of a pane with `from` tabs may move to a pane with `to` tabs: a pane is
+/// never left without a tab.
+pub fn can_move_tab(from: usize, index: usize, to: usize, max: usize) -> bool {
+    can_close_tab(from, index) && can_add_tab(to, max)
+}
+
 /// The tab reached by moving `step` tabs from `current`, wrapping around. `count` must be > 0.
 pub fn cycle_index(current: usize, step: isize, count: usize) -> usize {
     (current as isize + step).rem_euclid(count as isize) as usize
@@ -82,6 +93,15 @@ mod tests {
         assert!(!can_close_tab(1, 0));
         assert!(can_close_tab(2, 1));
         assert!(!can_close_tab(2, 2));
+    }
+
+    #[test]
+    fn only_a_tab_that_leaves_others_behind_can_move_to_a_pane_with_room() {
+        assert!(can_move_tab(2, 0, 1, 16));
+        assert!(!can_move_tab(1, 0, 1, 16));
+        assert!(!can_move_tab(2, 2, 1, 16));
+        assert!(can_move_tab(2, 1, 15, 16));
+        assert!(!can_move_tab(2, 1, 16, 16));
     }
 
     #[test]

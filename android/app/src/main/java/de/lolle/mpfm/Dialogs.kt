@@ -375,6 +375,6 @@ fun JobDialog(j: XferJob) {
         title = { Text(j.title) },
         text = { Column { Text(j.text, maxLines = 1); Spacer(Modifier.height(8.dp)); LinearProgressIndicator(progress = { j.fraction }, modifier = Modifier.fillMaxWidth()) } },
         confirmButton = { TextButton(onClick = { j.hidden = true }) { Text("Hide") } },
-        dismissButton = { TextButton(onClick = { j.cancel = true }) { Text("Cancel") } },
+        dismissButton = { TextButton(onClick = { j.cancel = true; j.hidden = true }) { Text("Cancel") } },
     )
 }

@@ -472,6 +472,8 @@ pub struct Tab {
     history: RefCell<core_app::history::History<Location>>,
     /// True while Back/Forward itself navigates, so that it does not add history entries.
     walking: Cell<bool>,
+    /// The pane the tab is in; it changes when the tab moves to another pane.
+    owner: RefCell<Weak<Pane>>,
     /// Called when the history changed (updates the Back/Forward buttons).
     history_changed: RefCell<Option<Box<dyn Fn()>>>,
     /// After navigating with the keyboard focus in the list: put it back once the new listing
@@ -723,6 +725,7 @@ impl Tab {
             virtual_uri: RefCell::new(None),
             history: RefCell::new(core_app::history::History::new(Location::Path(start.clone()))),
             walking: Cell::new(false),
+            owner: RefCell::default(),
             history_changed: RefCell::new(None),
             refocus: Cell::new(false),
             left_rows: RefCell::default(),
@@ -2378,6 +2381,15 @@ pub struct Pane {
 
 use core_app::tabs::ClosedTab;
 
+/// Notebooks of the same group exchange their tabs by drag and drop.
+const TAB_GROUP: &str = "mpfm-tabs";
+
+thread_local! {
+    /// The tab that just left a pane, until the pane it moves to takes it. GTK moves a dragged tab
+    /// by removing its page from one notebook and adding it to the other within one call.
+    static MOVING_TAB: RefCell<Option<Rc<Tab>>> = const { RefCell::new(None) };
+}
+
 impl Pane {
     pub fn new(start: PathBuf, state: Rc<AppState>) -> Rc<Self> {
         let root = gtk::Notebook::new();
@@ -2385,6 +2397,7 @@ impl Pane {
         // Always shown, also for a single tab: the two panes of a pair then line up.
         root.set_show_tabs(true);
         root.add_css_class("pane-frame");
+        root.set_group_name(Some(TAB_GROUP));
         // A click anywhere in the pane (the empty part of the list, the status line, the tab row)
         // moves the keyboard focus here, if it is in another pane. The click itself goes on.
         {
@@ -2437,6 +2450,28 @@ impl Pane {
                 }
             });
         }
+        {
+            let weak = Rc::downgrade(&pane);
+            pane.root.connect_page_removed(move |_, child, _| {
+                let Some(pane) = weak.upgrade() else { return };
+                let from = pane.tabs.borrow().iter().position(|t| t.root.upcast_ref::<gtk::Widget>() == child);
+                if let Some(from) = from {
+                    let tab = pane.tabs.borrow_mut().remove(from);
+                    MOVING_TAB.set(Some(tab));
+                    pane.update_detachable();
+                }
+            });
+            let weak = Rc::downgrade(&pane);
+            pane.root.connect_page_added(move |_, child, index| {
+                let Some(pane) = weak.upgrade() else { return };
+                // None: a new tab, which add_tab_with_focus handles itself.
+                let Some(tab) = MOVING_TAB.take() else { return };
+                if tab.root.upcast_ref::<gtk::Widget>() == child {
+                    pane.adopt(tab, index as usize);
+                }
+            });
+        }
+        crate::dnd::install_pane(&pane);
         pane.install_history_buttons();
         pane.install_favorites_button();
         pane
@@ -2494,39 +2529,137 @@ impl Pane {
     /// request and the last one built would win.
     fn add_tab_with_focus(self: &Rc<Self>, path: PathBuf, focus: bool) {
         let tab = Tab::new(path, self.state.clone());
-        let label = self.tab_label(&tab);
-        {
-            let weak = Rc::downgrade(self);
-            *tab.history_changed.borrow_mut() = Some(Box::new(move || {
-                if let Some(pane) = weak.upgrade() {
-                    pane.update_history_buttons();
-                }
-            }));
-        }
+        let label = Self::tab_label(&tab);
         let index = self.root.append_page(&tab.root, Some(&label));
-        // The tabs of a pane share its whole width, so the folder names are as readable as possible.
-        if let Some(page) = Some(self.root.page(&tab.root)) {
-            page.set_tab_expand(true);
-            page.set_tab_fill(true);
-            page.set_reorderable(true);
-        }
         self.tabs.borrow_mut().push(tab.clone());
+        self.own(&tab);
         self.root.set_current_page(Some(index));
         if focus {
-            // The page is only mapped after this call returns. Weak: the tab may be
-            // closed before the callback runs, and it must not be kept alive (and
-            // freed) inside the callback.
-            let weak = Rc::downgrade(&tab);
-            glib::idle_add_local_once(move || {
-                if let Some(tab) = weak.upgrade() {
-                    tab.focus_list_if_in_window();
-                }
-            });
+            Self::focus_later(&tab);
         }
     }
 
+    /// Ties `tab`, whose page is already in the notebook, to this pane.
+    fn own(self: &Rc<Self>, tab: &Rc<Tab>) {
+        *tab.owner.borrow_mut() = Rc::downgrade(self);
+        let weak = Rc::downgrade(self);
+        *tab.history_changed.borrow_mut() = Some(Box::new(move || {
+            if let Some(pane) = weak.upgrade() {
+                pane.update_history_buttons();
+            }
+        }));
+        // The tabs of a pane share its whole width, so the folder names are as readable as possible.
+        let page = self.root.page(&tab.root);
+        page.set_tab_expand(true);
+        page.set_tab_fill(true);
+        page.set_reorderable(true);
+        self.update_detachable();
+    }
+
+    /// The page is only mapped after the current call returns. Weak: the tab may be closed before
+    /// the callback runs, and it must not be kept alive (and freed) inside the callback.
+    fn focus_later(tab: &Rc<Tab>) {
+        let weak = Rc::downgrade(tab);
+        glib::idle_add_local_once(move || {
+            if let Some(tab) = weak.upgrade() {
+                tab.focus_list_if_in_window();
+            }
+        });
+    }
+
+    /// Takes over a tab of another pane; its page was just added to this notebook.
+    fn adopt(self: &Rc<Self>, tab: Rc<Tab>, index: usize) {
+        {
+            let mut tabs = self.tabs.borrow_mut();
+            let at = index.min(tabs.len());
+            tabs.insert(at, tab.clone());
+        }
+        self.own(&tab);
+        self.show_new_tab(&tab);
+    }
+
+    /// Shows `tab`, and this pane if it is hidden, and moves the focus there.
+    fn show_new_tab(self: &Rc<Self>, tab: &Rc<Tab>) {
+        self.root.set_current_page(self.root.page_num(&tab.root));
+        if let Some((layout, index)) = self.place() {
+            layout.show_pane(index);
+        }
+        Self::focus_later(tab);
+    }
+
+    /// The last tab of a pane stays there, so it cannot be dragged away.
+    fn update_detachable(&self) {
+        let many = self.tabs.borrow().len() > 1;
+        for tab in self.tabs.borrow().iter() {
+            self.root.set_tab_detachable(&tab.root, many);
+        }
+    }
+
+    /// Whether tab `index` can be dragged to another pane (for tests).
+    pub fn is_tab_detachable(&self, index: usize) -> bool {
+        self.tab_at(index).is_some_and(|t| self.root.tab_is_detachable(&t.root))
+    }
+
+    /// The layout and the position of this pane in it.
+    fn place(self: &Rc<Self>) -> Option<(Rc<Layout>, usize)> {
+        let layout = self.state.layout.borrow().upgrade()?;
+        let index = layout.panes().iter().position(|p| Rc::ptr_eq(p, self))?;
+        Some((layout, index))
+    }
+
+    /// The other pane of the same pair.
+    fn other_pane(self: &Rc<Self>) -> Option<Rc<Pane>> {
+        let (layout, index) = self.place()?;
+        layout.panes().get(index ^ 1).cloned()
+    }
+
+    /// Whether tab `index` may move to `dest`.
+    pub fn can_move_tab_to(self: &Rc<Self>, index: usize, dest: &Rc<Pane>) -> bool {
+        !Rc::ptr_eq(self, dest) && core_app::tabs::can_move_tab(self.tab_count(), index, dest.tab_count(), core_config::MAX_TABS)
+    }
+
+    /// Moves tab `index` with its whole state to the end of `dest`. False if that is not possible.
+    pub fn move_tab_to(self: &Rc<Self>, index: usize, dest: &Rc<Pane>) -> bool {
+        if !self.can_move_tab_to(index, dest) {
+            return false;
+        }
+        let Some(tab) = self.tab_at(index) else { return false };
+        let label = self.root.tab_label(&tab.root);
+        // The signals of the two notebooks hand the tab over (see MOVING_TAB).
+        self.root.detach_tab(&tab.root);
+        dest.root.append_page(&tab.root, label.as_ref());
+        true
+    }
+
+    /// Opens a tab like tab `index` in `dest`: next to the original in the same pane, otherwise last.
+    pub fn duplicate_tab_to(self: &Rc<Self>, index: usize, dest: &Rc<Pane>) -> bool {
+        if !core_app::tabs::can_add_tab(dest.tab_count(), core_config::MAX_TABS) {
+            return false;
+        }
+        let Some(tab) = self.tab_at(index) else { return false };
+        let at = if Rc::ptr_eq(self, dest) { index + 1 } else { dest.tab_count() };
+        let copy = dest.open_like(ClosedTab { dir: tab.persistent_dir(), index: at, sort: tab.sort_key(), thumbs: tab.thumbs(), preview: tab.preview() });
+        dest.show_new_tab(&copy);
+        true
+    }
+
+    /// The pane and tab index of the notebook page `page`, in any pane of the window.
+    pub fn find_page(&self, page: &gtk::Widget) -> Option<(Rc<Pane>, usize)> {
+        let layout = self.state.layout.borrow().upgrade()?;
+        layout.panes().into_iter().find_map(|pane| {
+            let index = pane.tabs.borrow().iter().position(|t| t.root.upcast_ref::<gtk::Widget>() == page)?;
+            Some((pane, index))
+        })
+    }
+
     /// The widget in the tab row for `tab`: middle click closes the tab, right click opens its menu.
-    fn tab_label(self: &Rc<Self>, tab: &Rc<Tab>) -> gtk::Box {
+    fn tab_label(tab: &Rc<Tab>) -> gtk::Box {
+        // The label moves with the tab, so the pane is looked up at every click.
+        fn owned(tab: &Weak<Tab>) -> Option<(Rc<Pane>, Rc<Tab>)> {
+            let tab = tab.upgrade()?;
+            let pane = tab.owner.borrow().upgrade()?;
+            Some((pane, tab))
+        }
         let label = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         label.add_css_class("tab-label");
         label.set_hexpand(true);
@@ -2538,12 +2671,12 @@ impl Pane {
         close.set_focus_on_click(false);
         close.set_tooltip_text(Some("Close tab (Ctrl+W)"));
         {
-            let (weak_pane, weak_tab) = (Rc::downgrade(self), Rc::downgrade(tab));
+            let weak_tab = Rc::downgrade(tab);
             close.connect_clicked(move |_| {
-                let (weak_pane, weak_tab) = (weak_pane.clone(), weak_tab.clone());
+                let weak_tab = weak_tab.clone();
                 // Not inside the handler: closing destroys the button that is handling the click.
                 glib::idle_add_local_once(move || {
-                    if let (Some(pane), Some(tab)) = (weak_pane.upgrade(), weak_tab.upgrade()) {
+                    if let Some((pane, tab)) = owned(&weak_tab) {
                         if let Some(index) = pane.index_of(&tab) {
                             pane.close_tab_at(index);
                         }
@@ -2552,11 +2685,11 @@ impl Pane {
             });
         }
         label.append(&close);
-        let (weak_pane, weak_tab) = (Rc::downgrade(self), Rc::downgrade(tab));
+        let weak_tab = Rc::downgrade(tab);
         let click = gtk::GestureClick::new();
         click.set_button(0);
         click.connect_pressed(move |gesture, _, x, y| {
-            let (Some(pane), Some(tab)) = (weak_pane.upgrade(), weak_tab.upgrade()) else { return };
+            let Some((pane, tab)) = owned(&weak_tab) else { return };
             let Some(index) = pane.index_of(&tab) else { return };
             match gesture.current_button() {
                 gdk::BUTTON_MIDDLE => {
@@ -2651,11 +2784,26 @@ impl Pane {
         popover.set_pointing_to(Some(&gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
         let menu = gtk::Box::new(gtk::Orientation::Vertical, 0);
         let many = self.tabs.borrow().len() > 1;
-        let entries: [(&str, bool, fn(&Rc<Pane>, usize)); 4] = [
+        let other = self.other_pane();
+        let room = |pane: &Rc<Pane>| core_app::tabs::can_add_tab(pane.tab_count(), core_config::MAX_TABS);
+        let entries: [(&str, bool, fn(&Rc<Pane>, usize)); 7] = [
             ("New tab here", true, |p, i| {
                 if let Some(tab) = p.tabs.borrow().get(i).cloned() {
                     p.add_tab(tab.persistent_dir());
                 }
+            }),
+            ("Move tab to other pane", other.as_ref().is_some_and(|o| self.can_move_tab_to(index, o)), |p, i| {
+                if let Some(other) = p.other_pane() {
+                    p.move_tab_to(i, &other);
+                }
+            }),
+            ("Duplicate tab to other pane", other.as_ref().is_some_and(room), |p, i| {
+                if let Some(other) = p.other_pane() {
+                    p.duplicate_tab_to(i, &other);
+                }
+            }),
+            ("Duplicate tab to this pane", room(self), |p, i| {
+                p.duplicate_tab_to(i, p);
             }),
             ("Close tab", many, |p, i| p.close_tab_at(i)),
             ("Close other tabs", many, |p, i| p.close_other_tabs(i)),
@@ -2845,8 +2993,8 @@ impl Pane {
     pub fn empty(&self) {
         while self.root.n_pages() > 0 {
             self.root.remove_page(Some(0));
+            drop(MOVING_TAB.take());
         }
-        self.tabs.borrow_mut().clear();
     }
 
     pub fn tab_count(&self) -> usize {
@@ -2891,8 +3039,9 @@ impl Pane {
                 preview: tab.preview(),
             });
         }
+        // The page-removed handler takes the tab out of `tabs`; it does not move to another pane.
         self.root.remove_page(Some(index as u32));
-        self.tabs.borrow_mut().remove(index);
+        drop(MOVING_TAB.take());
         if had_focus {
             self.current().view.grab_focus();
         }
@@ -2907,6 +3056,12 @@ impl Pane {
     /// sort order and view options. Returns false if there is none.
     pub fn reopen_closed_tab(self: &Rc<Self>) -> bool {
         let Some(closed) = self.closed.borrow_mut().pop() else { return false };
+        self.open_like(closed);
+        true
+    }
+
+    /// Opens a tab with the given folder, place, sort order and view options.
+    fn open_like(self: &Rc<Self>, closed: ClosedTab<PathBuf>) -> Rc<Tab> {
         self.add_tab(closed.dir);
         let tab = self.current();
         let last = self.tabs.borrow().len() - 1;
@@ -2919,7 +3074,7 @@ impl Pane {
         tab.set_sort_key(&closed.sort);
         tab.set_thumbs(closed.thumbs);
         tab.set_preview(closed.preview);
-        true
+        tab
     }
 
     /// Closes every tab except `keep`.
@@ -3153,6 +3308,7 @@ fn pane_css(p: &Palette) -> String {
         .pane-frame.pane-active .pane-status {{ background-color: alpha({accent_bg}, 0.18); color: currentColor; }}
         .empty-state {{ font-size: 110%; }}
         /* The folder (row) or pane that files being dragged would go into; blue = copy, purple = move. */
+        .pane-tab-drop {{ outline: 4px solid alpha({accent_bg}, 0.8); outline-offset: -4px; }}
         .drop-target {{ background-color: alpha({accent_bg}, 0.3); }}
         .drop-copy {{ background-color: alpha({copy}, 0.32); }}
         .drop-move {{ background-color: alpha({mv}, 0.32); }}

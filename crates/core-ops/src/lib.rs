@@ -484,6 +484,24 @@ pub fn copy_with(
     Ok(ctx.summary)
 }
 
+/// The network location (share, phone ...) of `path` if GVfs shows it in its FUSE folder:
+/// `/run/user/1000/gvfs/smb-share:server=nas,share=docs/a` is in `smb-share:server=nas,share=docs`.
+fn gvfs_mount(path: &Path) -> Option<OsString> {
+    let mut parts = path.components().map(|c| c.as_os_str());
+    parts.find(|c| *c == "gvfs" || *c == ".gvfs")?;
+    parts.next().filter(|mount| mount.to_string_lossy().contains(':')).map(OsString::from)
+}
+
+/// True if moving `src` into `dest_dir` goes from one GVfs location to another. All of them are on
+/// the same FUSE file system, so a rename does not fail there: GVfs copies the whole file within
+/// that one call, without progress or cancel, and every program that looks into the folders hangs
+/// (and cannot even be killed) until it is done.
+fn between_gvfs_mounts(src: &Path, dest_dir: &Path) -> bool {
+    let real = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let from = gvfs_mount(&real(src.parent().unwrap_or(src)));
+    from.is_some() && from != gvfs_mount(&real(dest_dir))
+}
+
 /// Moves `sources` into `dest_dir` (no verification).
 pub fn move_items(
     sources: &[PathBuf],
@@ -495,8 +513,8 @@ pub fn move_items(
     move_with(sources, dest_dir, Options { conflict, verify: false }, cancel, on_progress)
 }
 
-/// Moves `sources` into `dest_dir`: rename when possible, otherwise
-/// copy (verified if requested) and then delete the source, only if
+/// Moves `sources` into `dest_dir`: rename when possible, otherwise (another drive or
+/// another network location) copy (verified if requested) and then delete the source, only if
 /// nothing was skipped.
 pub fn move_with(
     sources: &[PathBuf],
@@ -523,7 +541,7 @@ pub fn move_with(
             continue;
         }
 
-        if !exists(&dst) {
+        if !exists(&dst) && !between_gvfs_mounts(src, dest_dir) {
             match fs::rename(src, &dst) {
                 Ok(()) => {
                     ctx.progress.items_done += items;
@@ -798,6 +816,45 @@ mod tests {
         assert_eq!(read(root.join("dest/src/sub/f")), "x");
         assert_eq!(s.processed, 3);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn moving_between_network_locations_copies_instead_of_renaming() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch("gvfs-move");
+        let (docs, photos) = (dir.join("gvfs/smb-share:server=nas,share=docs"), dir.join("gvfs/smb-share:server=nas,share=photos"));
+        fs::create_dir_all(docs.join("sub")).unwrap();
+        fs::create_dir_all(&photos).unwrap();
+        let big = vec![7u8; 3 * CHUNK];
+        fs::write(docs.join("big"), &big).unwrap();
+        let inode = |p: PathBuf| fs::metadata(p).unwrap().ino();
+        let original = inode(docs.join("big"));
+
+        // Within one share the file is renamed.
+        move_items(&[docs.join("big")], &docs.join("sub"), Conflict::Skip, &no_cancel(), &mut |_| {}).unwrap();
+        assert_eq!(inode(docs.join("sub/big")), original);
+
+        // To another share (here through a link to it) it is copied: cancelling in the middle keeps
+        // the source and leaves nothing behind.
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(&photos, &link).unwrap();
+        let cancel = no_cancel();
+        let result = move_items(&[docs.join("sub/big")], &link, Conflict::Skip, &cancel, &mut |p| {
+            if p.bytes_done > 0 {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        });
+        assert!(matches!(result, Err(OpError::Cancelled)), "{result:?}");
+        assert_eq!(inode(docs.join("sub/big")), original);
+        assert_eq!(fs::read_dir(&photos).unwrap().count(), 0);
+
+        let mut steps = 0;
+        move_items(&[docs.join("sub/big")], &link, Conflict::Skip, &no_cancel(), &mut |p| steps += u32::from(p.bytes_done > 0 && p.bytes_done < big.len() as u64)).unwrap();
+        assert!(steps > 0, "no progress within the file");
+        assert!(fs::read(photos.join("big")).unwrap() == big);
+        assert!(!docs.join("sub/big").exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

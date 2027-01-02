@@ -9,7 +9,7 @@
 
 use core_app::history::History;
 use core_app::listing::{compare_rows, format_size, status_text, Row};
-use core_app::tabs::{can_close_tab, cycle_index, ClosedTab, ClosedTabs};
+use core_app::tabs::{can_close_tab, can_move_tab, cycle_index, ClosedTab, ClosedTabs};
 use core_app::tasks::{spawn_worker, Job, Msg, TaskList, TaskState, TaskView};
 use core_config::{Bookmarks, Config, PaneSession, PairSession, Session, Sessions};
 use core_ops::{Conflict, OpError, Options};
@@ -281,6 +281,10 @@ impl Engine {
             "cycle" => {
                 let count: usize = arg(2).parse().unwrap_or(0);
                 if count == 0 { "0".into() } else { cycle_index(arg(0).parse().unwrap_or(0), arg(1).parse().unwrap_or(0), count).to_string() }
+            }
+            "can_move_tab" => {
+                let n = |i: usize| arg(i).parse().unwrap_or(0);
+                can_move_tab(n(0), n(1), n(2), core_config::MAX_TABS).to_string()
             }
             "max_tabs" => core_config::MAX_TABS.to_string(),
             "focus_share" => core_app::layout::focused_share(flag(a, 0)).to_string(),

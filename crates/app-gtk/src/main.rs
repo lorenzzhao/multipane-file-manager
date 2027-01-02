@@ -160,28 +160,8 @@ fn perform(action: Action, ctx: &ActionCtx) {
     let dst = ctx.dst();
 
     // A pane that lists the shares of a server has no folder to work in.
-    let needs_folder = matches!(
-        action,
-        Action::Copy
-            | Action::Move
-            | Action::Trash
-            | Action::Delete
-            | Action::MakeDir
-            | Action::Rename
-            | Action::Pack
-            | Action::Extract
-            | Action::AddToArchive
-            | Action::View
-            | Action::OpenWith
-            | Action::Edit
-            | Action::ExtractHere
-            | Action::Checksum
-            | Action::Find
-            | Action::Compare
-            | Action::ClipCut
-            | Action::Paste
-    );
-    if needs_folder && (src.is_virtual() || dst.is_virtual()) {
+    let needs = action.needs_folders();
+    if (needs.here && src.is_virtual()) || (needs.other && dst.is_virtual()) {
         return ops_ui::show_info(window, "Open a share first", "A pane lists the shares of a server. Open one of them (Enter) to work with its files.");
     }
 

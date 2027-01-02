@@ -194,10 +194,11 @@ impl TaskQueue {
         });
         cancel.connect_clicked({
             let queue = queue.clone();
-            move |button| {
-                button.set_sensitive(false);
+            // The window closes at once, even if the task needs a moment to stop (the queue still lists it).
+            move |_| {
                 if let Some(queue) = queue.upgrade() {
                     queue.cancel(id);
+                    queue.close_progress(id);
                 }
             }
         });
