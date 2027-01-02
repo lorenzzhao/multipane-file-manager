@@ -4,6 +4,11 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// One version number for all platforms (CR-69), set in the Cargo.toml of the workspace.
+val appVersion = providers.fileContents(rootProject.layout.projectDirectory.file("../Cargo.toml")).asText.get()
+    .lines().first { it.startsWith("version = ") }.substringAfter('"').substringBefore('"')
+val appVersionCode = appVersion.split(".").map { it.toInt() }.let { (major, minor, patch) -> major * 1_000_000 + minor * 1_000 + patch }
+
 android {
     // Package of the source code only; the app ID on devices and in stores is applicationId.
     namespace = "de.lolle.mpfm"
@@ -13,8 +18,8 @@ android {
         applicationId = "com.gluttonvulture.mpfm"
         minSdk = 26
         targetSdk = 36
-        versionCode = 24
-        versionName = "0.10.13"
+        versionCode = appVersionCode
+        versionName = appVersion
         ndk { abiFilters += listOf("x86_64", "arm64-v8a") }
     }
 

@@ -10,8 +10,8 @@ address shown in the store, and possibly the liability.
 3. Create the app: name from `listing-en.md`, language English (US), app, free. **The app ID `com.gluttonvulture.mpfm` is fixed
    with the first upload.**
 4. Accept Play App Signing: Google keeps the final key, the upload key only proves who uploads.
-5. Build the bundle: `packaging/build-play.sh` → `dist/mpfm-android_<version>_play.aab`. Every upload needs a higher
-   `versionCode`.
+5. Build the bundle: `packaging/build-play.sh` → `dist/mpfm-android_<version>_play.aab`. Every upload needs a
+   higher version in `Cargo.toml` (it sets name and code of the Android version too).
 6. Fill in the declarations (below) and the store listing (`listing-en.md`, `listing-de.md`, `graphics/`).
 7. Internal test, then closed test. Personal accounts created after 13 November 2023 need 12 testers who stay for 14 days in a
    row before they may apply for production.

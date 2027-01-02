@@ -36,7 +36,7 @@ for abi in arm64-v8a x86_64; do
 done
 # no daemon: it would keep the password in its environment
 (cd android && ./gradlew --no-daemon -q :app:bundlePlayRelease)
-VERSION=$(sed -n 's/.*versionName = "\(.*\)".*/\1/p' android/app/build.gradle.kts)
+VERSION=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
 OUT=dist/mpfm-android_${VERSION}_play$([ "${1:-}" = --unsigned ] && echo _unsigned || true).aab
 mkdir -p dist
 cp android/app/build/outputs/bundle/playRelease/app-play-release.aab "$OUT"
